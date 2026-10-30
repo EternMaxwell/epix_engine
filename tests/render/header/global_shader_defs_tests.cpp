@@ -9,6 +9,7 @@
 #include <epix/shader.hpp>
 #include <epix/task.hpp>
 #include <epix/time.hpp>
+#include <epix/transform.hpp>
 #include <epix/window.hpp>
 
 #include <string>
@@ -31,7 +32,7 @@ class GlobalShaderDefinitions : public testing::Test {
 
     void SetUp() override {
         app.add_events<epix::window::WindowClosed>();
-        app.add_plugins(epix::time::TimePlugin{}, epix::camera::CameraPlugin{}, assets::AssetPlugin{},
+        app.add_plugins(epix::time::TimePlugin{}, epix::transform::TransformPlugin{}, epix::camera::CameraPlugin{}, assets::AssetPlugin{},
                         epix::image::ImagePlugin{}, epix::mesh::MeshPlugin{}, shader::ShaderPlugin{},
                         render::FrameCountPlugin{});
         ASSERT_NO_THROW(app.add_plugins(render::RenderPlugin{.synchronous_pipeline_compilation = true}));

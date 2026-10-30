@@ -78,9 +78,7 @@ EPIX_EXPORT enum class WgpuSettingsPriority {
 EPIX_EXPORT EPIX_API std::optional<WgpuSettingsPriority> settings_priority_from_env() noexcept;
 
 /** @brief Backend bitmask used by automatic renderer creation (wgpu
- * `Backends`). It intentionally preserves every backend selected by callers;
- * the current Slang/Vulkan workaround is applied privately when the renderer
- * creates its native instance and adapter. */
+ * `Backends`). Its bit layout is translated to the native instance mask. */
 EPIX_EXPORT struct EPIX_API Backends {
     enum Bit : std::uint32_t {
         Noop          = 1u << 0,
@@ -129,10 +127,8 @@ EPIX_EXPORT struct EPIX_API Backends {
     std::uint32_t bits_ = 0;
 };
 
-/** @brief wgpu instance debugging flags (Bevy `InstanceFlags`). The native
- * wgpu version currently used by Epix accepts Debug, Validation, and
- * DiscardHalLabels; the remaining Bevy bits are retained in this public
- * value for forward-compatible configuration. */
+/** @brief wgpu instance debugging flags (Bevy `InstanceFlags`). The seven
+ * individual flags are supported by wgpu-native 29. */
 EPIX_EXPORT struct EPIX_API InstanceFlags {
     enum Bit : std::uint32_t {
         Debug                              = 1u << 0,
@@ -206,13 +202,10 @@ EPIX_EXPORT struct EPIX_API InstanceFlags {
 
    private:
     [[nodiscard]] constexpr std::uint32_t native_supported_bits() const noexcept {
-        auto native = bits_ & (static_cast<std::uint32_t>(Debug) | static_cast<std::uint32_t>(Validation) |
-                               static_cast<std::uint32_t>(DiscardHalLabels));
-        // Native wgpu v25 has no GPU-assisted validation flag. Its closest
-        // available behavior is ordinary backend validation.
-        if ((bits_ & static_cast<std::uint32_t>(GpuBasedValidation)) != 0)
-            native |= static_cast<std::uint32_t>(Validation);
-        return native;
+        // These individual flags share wgpu's bit positions. Do not pass the
+        // native Default/WithEnv aliases: settings already resolved defaults
+        // and environment overrides during construction.
+        return bits_ & all().bits();
     }
     friend struct RenderPlugin;
     std::uint32_t bits_ = 0;

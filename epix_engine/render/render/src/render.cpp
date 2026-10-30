@@ -62,11 +62,11 @@ wgpu::Limits constrain_limits(wgpu::Limits limits, const wgpu::Limits& constrain
  *
  *  The two bit layouts differ (`Backends` is wgpu's: Noop 1<<0, Vulkan 1<<1,
  *  Metal 1<<2, DX12 1<<3, GL 1<<4, BrowserWebGPU 1<<5; the native enum has no
- *  Noop bit, starts Vulkan at 1<<0 and adds DX11), so this is an explicit
+ *  Noop bit and starts Vulkan at 1<<0), so this is an explicit
  *  mapping rather than a cast. The native enum also encodes "every backend" as
  *  zero, which is why the all-backends case is returned directly: a native
- *  instance cannot express "no backend at all", and Epix has no DX11 backend. */
-[[maybe_unused]] wgpu::InstanceBackend to_instance_backend(const Backends& backends) {
+ *  instance cannot express "no backend at all" with a zero mask. */
+wgpu::InstanceBackend to_instance_backend(const Backends& backends) {
     if (backends == Backends::all()) return wgpu::InstanceBackend::eAll;
     std::uint32_t bits = 0;
     if (backends.contains(Backends::Vulkan)) bits |= WGPUInstanceBackend_Vulkan;
@@ -74,6 +74,10 @@ wgpu::Limits constrain_limits(wgpu::Limits limits, const wgpu::Limits& constrain
     if (backends.contains(Backends::Metal)) bits |= WGPUInstanceBackend_Metal;
     if (backends.contains(Backends::Dx12)) bits |= WGPUInstanceBackend_DX12;
     if (backends.contains(Backends::BrowserWebGpu)) bits |= WGPUInstanceBackend_BrowserWebGPU;
+    // Native zero means all, so an empty or Noop-only selection must not
+    // accidentally enable unrelated hardware backends. Bevy disables Noop
+    // in its backend options, and the native API exposes no Noop bit.
+    if (bits == 0) throw std::runtime_error("No supported WebGPU backend was enabled");
     return static_cast<wgpu::InstanceBackend>(bits);
 }
 
@@ -421,27 +425,23 @@ void RenderPlugin::attach(App& app) {
     std::optional<wgpu::DeviceDescriptor> automatic_device_descriptor;
 
     if (auto* settings = render_creation.automatic_settings()) {
-        // Bevy hands `WgpuSettings` straight to wgpu's instance descriptor
-        // (`renderer/mod.rs:30-60`: `backends`, `flags`, `backend_options`);
-        // the native API carries the same surface on the `WGPUInstanceExtras`
-        // chained struct. Converting the settings here is what makes
-        // `WGPU_BACKEND` (via `Backends::from_env`) plus `WGPU_VALIDATION` and
-        // `WGPU_DEBUG` (via `InstanceFlags::with_env`) reach the runtime.
-        //
-        // Bevy's `instance_memory_budget_thresholds` still has no counterpart in
-        // the conversion below, and `memory_hints` is a device field, so both
-        // stay in `WgpuSettings` for a runtime that exposes them.
+        // Bevy renderer/mod.rs:190-210 forwards backend, validation and backend
+        // options to the instance. wgpu-native carries them on InstanceExtras.
         wgpu::InstanceDescriptor instance_descriptor;
         install_wgpu_log_handler();
-        // SPIR-V shader assets are gated on an instance feature, and Epix still
-        // loads explicitly authored SPIR-V even though Slang now emits WGSL.
+        // Slang and explicitly authored SPIR-V both use validated ingestion.
         const std::array<wgpu::InstanceFeatureName, 1> required_instance_features{
             wgpu::InstanceFeatureName::eShaderSourceSPIRV};
         instance_descriptor.setRequiredFeatures(required_instance_features);
-        // The `InstanceExtras` chain is deliberately left unset: on this runtime
-        // `wgpuCreateInstance` crashes when the extras struct is chained at all
-        // (with or without field setters), so `backends`, `flags`, the DX12
-        // compiler and the GLES version cannot reach the instance yet.
+        instance_descriptor.setNextInChain(
+            wgpu::InstanceExtras()
+                .setBackends(to_instance_backend(settings->backends.value_or(Backends::all())))
+                .setFlags(static_cast<wgpu::InstanceFlag>(settings->instance_flags.native_supported_bits()))
+                .setDx12ShaderCompiler(settings->dx12_shader_compiler)
+                .setGles3MinorVersion(settings->gles3_minor_version)
+                .setGlFenceBehaviour(wgpu::GLFenceBehaviour::eNormal));
+        // Native29 currently reads the creation pointer for both memory-budget
+        // thresholds. Leave budgets unset until that conversion is fixed.
         instance = wgpu::createInstance(instance_descriptor);
         spdlog::debug("[render] WebGPU instance created.");
         wgpu::Surface surface = app.world()
@@ -491,10 +491,12 @@ void RenderPlugin::attach(App& app) {
             for (auto& candidate : adapters) {
                 wgpu::AdapterInfo info;
                 candidate.getInfo(&info);
-                // TEMPORARY: named-adapter selection must obey the same Vulkan
-                // coercion as the automatic path while Slang needs native SPIR-V
-                // passthrough. Remove this filter with that workaround.
-                if (info.backendType != wgpu::BackendType::eVulkan) continue;
+                if (surface) {
+                    wgpu::SurfaceCapabilities capabilities;
+                    if (surface.getCapabilities(candidate, &capabilities) != wgpu::Status::eSuccess ||
+                        capabilities.formats.empty())
+                        continue;
+                }
                 std::string device(info.device);
                 std::ranges::transform(device, device.begin(),
                                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -504,17 +506,11 @@ void RenderPlugin::attach(App& app) {
                 }
             }
         }
-        // TEMPORARY Slang compatibility requirement: authored Slang is compiled
-        // to SPIR-V and wgpu-native must pass it through to Vulkan. Keep this
-        // renderer-local coercion out of WgpuSettings so its public default stays
-        // Bevy-compatible; remove it when native SPIR-V ingestion is fixed.
-        const auto automatic_backend = wgpu::BackendType::eVulkan;
         if (!adapter) {
             adapter = instance.requestAdapter(
                 wgpu::RequestAdapterOptions()
                     .setCompatibleSurface(surface)
                     .setPowerPreference(settings->power_preference)
-                    .setBackendType(automatic_backend)
                     .setForceFallbackAdapter(force_fallback_adapter ? wgpu::Bool(true) : wgpu::Bool(false)));
         }
         surface = nullptr;  // release the temporary surface
@@ -526,8 +522,10 @@ void RenderPlugin::attach(App& app) {
         {
             wgpu::AdapterInfo adapterInfo;
             adapter.getInfo(&adapterInfo);
-            spdlog::info("[render] Acquired WebGPU adapter: vender={}, architecture={}, device={}, description={}",
-                         std::string_view(adapterInfo.vendor), std::string_view(adapterInfo.architecture),
+            spdlog::info("[render] Acquired WebGPU adapter: backend={}, vendor={}, architecture={}, "
+                         "device={}, description={}",
+                         wgpu::to_string(adapterInfo.backendType), std::string_view(adapterInfo.vendor),
+                         std::string_view(adapterInfo.architecture),
                          std::string_view(adapterInfo.device), std::string_view(adapterInfo.description));
         }
         adapter_info = RenderAdapterInfo::from_adapter(adapter);
