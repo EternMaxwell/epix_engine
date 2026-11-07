@@ -32,35 +32,35 @@ EPIX_EXPORT struct ComponentHooks {
     ComponentHooks& update_from_component(this ComponentHooks&) noexcept;
 
     bool try_on_add(HookFunc func) noexcept {
-        if (on_add) {
+        if (!on_add) {
             on_add = func;
             return true;
         }
         return false;
     }
     bool try_on_insert(HookFunc func) noexcept {
-        if (on_insert) {
+        if (!on_insert) {
             on_insert = func;
             return true;
         }
         return false;
     }
     bool try_on_replace(HookFunc func) noexcept {
-        if (on_replace) {
+        if (!on_replace) {
             on_replace = func;
             return true;
         }
         return false;
     }
     bool try_on_remove(HookFunc func) noexcept {
-        if (on_remove) {
+        if (!on_remove) {
             on_remove = func;
             return true;
         }
         return false;
     }
     bool try_on_despawn(HookFunc func) noexcept {
-        if (on_despawn) {
+        if (!on_despawn) {
             on_despawn = func;
             return true;
         }
