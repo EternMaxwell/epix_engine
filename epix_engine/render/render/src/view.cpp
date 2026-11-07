@@ -308,7 +308,7 @@ std::size_t getOffsetInUniform(std::size_t index, std::size_t size, std::size_t 
 void create_uniform_for_view(Commands cmd,
                              Query<Item<Entity,
                                         const view::ExtractedView&,
-                                        const camera::ExtractedCamera&,
+                                        Opt<const camera::ExtractedCamera&>,
                                         Opt<const camera::MipBias&>,
                                         Opt<const ::epix::camera::Frustum&>,
                                         Opt<const camera::TemporalJitter&>,
@@ -331,12 +331,18 @@ void create_uniform_for_view(Commands cmd,
         spdlog::error("Failed to create direct uniform writer for views");
         return;
     }
-    for (auto&& [entity, view, camera, opt_mip_bias, opt_frustum, opt_temporal_jitter, opt_resolution_override] :
+    for (auto&& [entity, view, opt_camera, opt_mip_bias, opt_frustum, opt_temporal_jitter, opt_resolution_override] :
          views.iter()) {
+        const glm::vec4 viewport_vec = glm::vec4(view.viewport);
+        glm::vec4 main_pass_viewport = viewport_vec;
+        if (opt_resolution_override) {
+            main_pass_viewport.z = static_cast<float>(opt_resolution_override->get().size.x);
+            main_pass_viewport.w = static_cast<float>(opt_resolution_override->get().size.y);
+        }
         const glm::mat4 unjittered_projection = view.clip_from_view;
         glm::mat4 clip_from_view              = unjittered_projection;
         if (opt_temporal_jitter) {
-            opt_temporal_jitter->get().jitter_projection(clip_from_view, glm::vec2(view.viewport.z, view.viewport.w));
+            opt_temporal_jitter->get().jitter_projection(clip_from_view, glm::vec2(main_pass_viewport.z, main_pass_viewport.w));
         }
         const glm::mat4 view_from_clip         = glm::inverse(clip_from_view);
         const glm::mat4 world_from_view_matrix = view.world_from_view.matrix;
@@ -344,12 +350,6 @@ void create_uniform_for_view(Commands cmd,
         const glm::mat4 clip_from_world        = opt_temporal_jitter
                                                      ? clip_from_view * view_from_world
                                                      : view.clip_from_world.value_or(clip_from_view * view_from_world);
-        const glm::vec4 viewport_vec           = glm::vec4(view.viewport);
-        glm::vec4 main_pass_viewport           = viewport_vec;
-        if (opt_resolution_override) {
-            main_pass_viewport.z = static_cast<float>(opt_resolution_override->get().size.x);
-            main_pass_viewport.w = static_cast<float>(opt_resolution_override->get().size.y);
-        }
         // The frustum holds its planes as half-spaces now (Bevy's `Frustum` does
         // too), while the uniform carries them as `(normal.xyz, d)`.
         std::array<glm::vec4, 6> frustum_planes{};
@@ -366,7 +366,7 @@ void create_uniform_for_view(Commands cmd,
             .clip_from_view             = clip_from_view,
             .view_from_clip             = view_from_clip,
             .world_position             = glm::vec3(world_from_view_matrix[3]),
-            .exposure                   = camera.exposure,
+            .exposure                   = opt_camera ? opt_camera->get().exposure : ::epix::camera::Exposure{}.exposure(),
             .viewport                   = viewport_vec,
             .main_pass_viewport         = main_pass_viewport,
             .frustum                    = frustum_planes,
