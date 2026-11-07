@@ -1,7 +1,9 @@
 // Top: one custom material type, three associated-data variants. A handle
 // selects the fragment, a path selects the lifted vertex, and the vertex uses
 // the shared mesh2d transform library. Bottom: three ordinary colour materials
-// share one pipeline while retaining their own tint and UV uniforms.
+// share one pipeline while retaining their own tint and UV uniforms. The custom
+// binding deliberately uses direct preparation; the scene's shaders/geometry
+// are unchanged and an ignored override cannot silently use the default path.
 #include <cstdint>
 #include <epix/app.hpp>
 #include <epix/assets.hpp>
@@ -48,12 +50,22 @@ struct epix::render::render_resource::AsBindGroup<VariantMaterial2d> : epix::ren
     using Data  = std::uint32_t;
     using Param = std::tuple<>;
     static constexpr std::string_view label() { return "custom 2d material variants"; }
-    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries() { return {}; }
+    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries(const wgpu::Device&, bool) { return {}; }
     static Data bind_group_data(const VariantMaterial2d& material) { return material.variant; }
     static std::expected<epix::render::render_resource::UnpreparedBindGroup,
                          epix::render::render_resource::AsBindGroupError>
-    unprepared_bind_group(const wgpu::Device&, const wgpu::BindGroupLayout&, const VariantMaterial2d&, Param&) {
-        return epix::render::render_resource::UnpreparedBindGroup{};
+    unprepared_bind_group(const wgpu::Device&, const wgpu::BindGroupLayout&, const VariantMaterial2d&, Param&, bool) {
+        return std::unexpected(epix::render::render_resource::AsBindGroupError{
+            epix::render::render_resource::CreateBindGroupDirectly{}});
+    }
+    static std::expected<epix::render::render_resource::PreparedBindGroup,
+                         epix::render::render_resource::AsBindGroupError>
+    as_bind_group(const wgpu::Device& device, const wgpu::BindGroupLayout& layout,
+                  const VariantMaterial2d&, Param&) {
+        namespace rr = epix::render::render_resource;
+        rr::PreparedBindGroup prepared;
+        prepared.bind_group = rr::create_bind_group(device, layout, std::span<const wgpu::BindGroupEntry>{}, label());
+        return prepared;
     }
 };
 

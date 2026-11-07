@@ -74,6 +74,15 @@ EPIX_EXPORT struct EPIX_API SkyboxPipelineKey {
     [[nodiscard]] bool operator==(const SkyboxPipelineKey&) const noexcept;
 };
 
+}  // namespace epix::core_graph
+
+template <>
+struct EPIX_API std::hash<epix::core_graph::SkyboxPipelineKey> {
+    std::size_t operator()(const epix::core_graph::SkyboxPipelineKey& key) const noexcept;
+};
+
+namespace epix::core_graph {
+
 /** @brief Draws a cubemap behind the scene (Bevy `SkyboxPipeline`).
  *
  *  Its single bind group holds the cube texture, a filtering sampler, the
@@ -135,6 +144,15 @@ EPIX_EXPORT struct EPIX_API SkyboxPrepassPipelineKey {
 
     [[nodiscard]] bool operator==(const SkyboxPrepassPipelineKey&) const noexcept;
 };
+
+}  // namespace epix::core_graph
+
+template <>
+struct EPIX_API std::hash<epix::core_graph::SkyboxPrepassPipelineKey> {
+    std::size_t operator()(const epix::core_graph::SkyboxPrepassPipelineKey& key) const noexcept;
+};
+
+namespace epix::core_graph {
 
 /** @brief Writes the skybox's motion vectors into the prepass targets, so TAA
  *  and motion blur treat the skybox correctly (Bevy `SkyboxPrepassPipeline`,
@@ -263,13 +281,3 @@ struct ExtractComponent<core_graph::Skybox> {
     static std::optional<Out> extract_component(const core_graph::Skybox& item) { return item; }
 };
 }  // namespace epix::render
-
-template <>
-struct EPIX_API std::hash<epix::core_graph::SkyboxPipelineKey> {
-    std::size_t operator()(const epix::core_graph::SkyboxPipelineKey& key) const noexcept;
-};
-
-template <>
-struct EPIX_API std::hash<epix::core_graph::SkyboxPrepassPipelineKey> {
-    std::size_t operator()(const epix::core_graph::SkyboxPrepassPipelineKey& key) const noexcept;
-};

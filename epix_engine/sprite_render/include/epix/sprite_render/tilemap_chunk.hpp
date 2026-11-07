@@ -213,7 +213,7 @@ struct EPIX_API AsBindGroup<epix::sprite_render::TilemapChunkMaterial> : AsBindG
 
     static constexpr std::string_view label() { return "tilemap_chunk_material"; }
 
-    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries() {
+    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries(const wgpu::Device&, bool) {
         const auto entries =
             BindGroupLayoutEntries<>::sequential(wgpu::ShaderStage::eVertex | wgpu::ShaderStage::eFragment,
                                                  binding_types::texture_2d_array(wgpu::TextureSampleType::eFloat),
@@ -231,6 +231,6 @@ struct EPIX_API AsBindGroup<epix::sprite_render::TilemapChunkMaterial> : AsBindG
         const wgpu::Device& device,
         const wgpu::BindGroupLayout& layout,
         const epix::sprite_render::TilemapChunkMaterial& material,
-        const Param& param);
+        const Param& param, bool);
 };
 }  // namespace epix::render::render_resource

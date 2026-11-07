@@ -2296,7 +2296,7 @@ struct epix::render::render_resource::AsBindGroup<TestMaterial> : render_resourc
     using Data  = TestMaterialData;
     using Param = std::tuple<>;
     static constexpr std::string_view label() { return "TestMaterial"; }
-    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries() {
+    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries(const wgpu::Device&, bool) {
         const auto entries = render_resource::BindGroupLayoutEntries<>::sequential(
             wgpu::ShaderStage::eFragment,
             render_resource::binding_types::uniform_buffer(false, sizeof(glm::vec4)),
@@ -2306,7 +2306,7 @@ struct epix::render::render_resource::AsBindGroup<TestMaterial> : render_resourc
     }
     static Data bind_group_data(const TestMaterial&) { return {}; }
     static std::expected<render_resource::UnpreparedBindGroup, render_resource::AsBindGroupError> unprepared_bind_group(
-        const wgpu::Device& device, const wgpu::BindGroupLayout& layout, const TestMaterial& material, Param& param) {
+        const wgpu::Device& device, const wgpu::BindGroupLayout& layout, const TestMaterial& material, Param& param, bool) {
         (void)device;
         (void)layout;
         (void)material;
@@ -2318,7 +2318,7 @@ static_assert(epix::render::render_resource::AsBindGroupImpl<TestMaterial>);
 
 // AsBindGroup returns raw layout entries, using the shared binding_types API.
 TEST(AsBindGroup, LayoutEntries) {
-    const auto entries = epix::render::render_resource::AsBindGroup<TestMaterial>::layout_entries();
+    const auto entries = epix::render::render_resource::AsBindGroup<TestMaterial>::layout_entries(wgpu::Device{}, false);
     ASSERT_EQ(entries.size(), 3u);
     EXPECT_EQ(entries[0].binding, 0u);
     EXPECT_EQ(entries[0].buffer.type, wgpu::BufferBindingType::eUniform);

@@ -48,11 +48,11 @@ struct TraitBindGroup : render::render_resource::AsBindGroupBase {
     using Data = D;
     using Param = std::tuple<>;
     static constexpr std::string_view label() { return "material trait test"; }
-    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries() { return {}; }
+    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries(const wgpu::Device&, bool) { return {}; }
     static Data bind_group_data(const M&) { return {}; }
     static std::expected<render::render_resource::UnpreparedBindGroup,
                          render::render_resource::AsBindGroupError>
-    unprepared_bind_group(const wgpu::Device&, const wgpu::BindGroupLayout&, const M&, Param&) {
+    unprepared_bind_group(const wgpu::Device&, const wgpu::BindGroupLayout&, const M&, Param&, bool) {
         return render::render_resource::UnpreparedBindGroup{};
     }
 };
@@ -1533,30 +1533,37 @@ namespace {
 /** @brief A material that never opted into bindless. */
 struct NonBindlessMaterial : pbr::Material<NonBindlessMaterial> {};
 
-/** @brief A material that opted in, hiding the default support answer with its own
- *  one-argument one - which is what a real bindless material does, since Bevy's derive bakes
- *  the counts into the generated method. */
-struct BindlessMaterial : pbr::Material<BindlessMaterial> {
+/** @brief The AsBindGroup specializations below own the opt-in, like Bevy's derive. */
+struct BindlessMaterial : pbr::Material<BindlessMaterial> {};
+struct SingleSlotMaterial : pbr::Material<SingleSlotMaterial> {};
+}  // namespace
+
+template <>
+struct epix::render::render_resource::AsBindGroup<NonBindlessMaterial>
+    : TraitBindGroup<NonBindlessMaterial, std::monostate> {};
+
+template <>
+struct epix::render::render_resource::AsBindGroup<BindlessMaterial>
+    : TraitBindGroup<BindlessMaterial, std::monostate> {
     [[nodiscard]] static std::optional<render::render_resource::BindlessSlabResourceLimit> bindless_slot_count() {
         return render::render_resource::BindlessSlabResourceLimit{.custom = 4};
     }
     [[nodiscard]] static bool bindless_supported(const wgpu::Device& device) {
-        return pbr::Material<BindlessMaterial>::bindless_supported(device, /*sampler_binding_count=*/1,
-                                                                  /*bindless_count=*/4);
+        return render::render_resource::AsBindGroupBase::bindless_supported(device, /*sampler_binding_count=*/1,
+                                                                          /*bindless_count=*/4);
     }
 };
 
-/** @brief A material whose slabs would hold a single slot. */
-struct SingleSlotMaterial : pbr::Material<SingleSlotMaterial> {
+template <>
+struct epix::render::render_resource::AsBindGroup<SingleSlotMaterial>
+    : TraitBindGroup<SingleSlotMaterial, std::monostate> {
     [[nodiscard]] static std::optional<render::render_resource::BindlessSlabResourceLimit> bindless_slot_count() {
         return render::render_resource::BindlessSlabResourceLimit{.custom = 1};
     }
     [[nodiscard]] static bool bindless_supported(const wgpu::Device& device) {
-        return pbr::Material<SingleSlotMaterial>::bindless_supported(device, 1, 1);
+        return render::render_resource::AsBindGroupBase::bindless_supported(device, 1, 1);
     }
 };
-}  // namespace
-
 /** @brief Whether a material ends up bindless (Bevy `material_uses_bindless_resources`,
  *  `bevy_pbr/src/material_bind_groups.rs:1681-1687`), on a real device.
  *
@@ -1648,11 +1655,11 @@ struct epix::render::render_resource::AsBindGroup<MaterialPrepMaterial>
     using Param = std::tuple<>;
 
     static constexpr std::string_view label() { return "material_prep_test"; }
-    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries() { return {}; }
+    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries(const wgpu::Device&, bool) { return {}; }
     static Data bind_group_data(const MaterialPrepMaterial&) { return {}; }
     static std::expected<epix::render::render_resource::UnpreparedBindGroup,
                          epix::render::render_resource::AsBindGroupError>
-    unprepared_bind_group(const wgpu::Device&, const wgpu::BindGroupLayout&, const MaterialPrepMaterial&, Param&) {
+    unprepared_bind_group(const wgpu::Device&, const wgpu::BindGroupLayout&, const MaterialPrepMaterial&, Param&, bool) {
         return epix::render::render_resource::UnpreparedBindGroup{};
     }
 };

@@ -7,6 +7,7 @@
 #include <epix/mesh.hpp>
 #include <epix/pbr/material.hpp>
 #include <epix/pbr/material_plugin.hpp>
+#include <epix/pbr/pipeline_specialization_cache.hpp>
 #include <epix/pbr/mesh_view_key.hpp>
 #include <epix/pbr/scattering_medium.hpp>
 #include <epix/pbr/scattering_medium_plugin.hpp>
@@ -23,11 +24,15 @@
 #include <epix/shader.hpp>
 #include <epix/task.hpp>
 #include <epix/time.hpp>
+#include <epix/transform.hpp>
 #include <epix/window.hpp>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <exception>
 #include <utility>
+
+#include "material_test_binding.hpp"
 
 using namespace epix::app;
 using namespace epix::assets;
@@ -47,12 +52,12 @@ struct IoTaskPoolInit {
 
 void add_render_prerequisites(App& app) {
     app.add_plugins(epix::time::TimePlugin{})
+        .add_plugins(epix::transform::TransformPlugin{})
         .add_plugins(AssetPlugin{})
         // Registers `Assets<Mesh>`, which the mesh-asset extraction reads; without it
         // that system is skipped on parameter validation.
         .add_plugins(epix::mesh::MeshPlugin{})
         .add_plugins(epix::image::ImagePlugin{})
-        .add_plugins(epix::shader::ShaderPlugin{})
         .add_plugins(epix::shader::ShaderPlugin{});
 }
 
@@ -93,6 +98,11 @@ void add_render_dependent_prerequisites(App& app) {
     if (auto render_app = app.get_sub_app_mut(Render); render_app.has_value()) {
         auto& world = render_app->get().world_mut();
         world.init_resource<pbr::RenderMaterialBindings>();
+        // This isolated fixture deliberately omits PbrPlugin so it can choose
+        // CPU/GPU mesh extraction below. Supply that plugin's shared sweep;
+        // zero/one/two-type ownership is tested with the real PbrPlugin in
+        // shadow_consumer_tests.cpp, not inferred from this prerequisite.
+        render_app->get().add_systems(ExtractSchedule, ecs::into(pbr::late_sweep_material_instances));
 
         // `MaterialPlugin` now also registers `init_material_pipeline` in
         // `RenderStartup` (Bevy `material.rs:300`), and that system takes
@@ -110,11 +120,14 @@ void add_render_dependent_prerequisites(App& app) {
     }
 }
 
-/** @brief A stand-in material type: the registry is untyped, as Bevy's is, so the
- *  systems can be driven before the 3D `Material` counterpart exists. */
+/** @brief A material used only to test extraction/registry behavior. */
 struct StandInMaterial : pbr::Material<StandInMaterial> {};
 
 }  // namespace
+
+template <>
+struct epix::render::render_resource::AsBindGroup<StandInMaterial>
+    : material_test::EmptyBinding<StandInMaterial> {};
 
 /** @brief Extraction fills the registry for visible meshes, empties it for
  *  invisible ones, and the sweeps keep the tick story straight (Bevy
@@ -253,6 +266,20 @@ TEST(MaterialExtract, VisibilityDecidesRecordsAndTheSweepsAdvanceTheTick) {
         << "the extraction records a tick for the new mesh";
 
     application.update();  // settle: the entity is no longer queued
+    auto& sweep_world = render_sub->world_mut();
+    sweep_world.init_resource<pbr::SpecializedPrepassMaterialPipelineCache>();
+    sweep_world.init_resource<pbr::SpecializedShadowMaterialPipelineCache>();
+    const sync_world::MainEntity lost_main{lost};
+    const std::array<view::RetainedViewEntity, 2> retained_views{
+        view::RetainedViewEntity{lost_main, std::nullopt, 0},
+        view::RetainedViewEntity{lost_main, std::nullopt, 1}};
+    for (const auto& retained : retained_views) {
+        sweep_world.spawn(view::ExtractedView{.retained_view_entity = retained});
+        const auto record = std::pair{ecs::Tick{1}, CachedRenderPipelineId{17}};
+        sweep_world.resource_mut<pbr::SpecializedMaterialPipelineCache>().map[retained].map.emplace(lost_main, record);
+        sweep_world.resource_mut<pbr::SpecializedPrepassMaterialPipelineCache>().map[retained].map.emplace(lost_main, record);
+        sweep_world.resource_mut<pbr::SpecializedShadowMaterialPipelineCache>().map[retained].map.emplace(lost_main, record);
+    }
     application.world_mut().entity_mut(lost).remove<pbr::MeshMaterial3d<Material>>();
     render_sub->extract(application);
     render_sub->resource_scope([](epix::ecs::Schedules& schedules, epix::ecs::World& world) {
@@ -262,6 +289,40 @@ TEST(MaterialExtract, VisibilityDecidesRecordsAndTheSweepsAdvanceTheTick) {
     EXPECT_FALSE(render_sub->world().resource<pbr::EntitySpecializationTicks>().entities.contains(
         sync_world::MainEntity{lost}))
         << "and the sweep clears it once the material is gone";
+    for (const auto& retained : retained_views) {
+        EXPECT_FALSE(sweep_world.resource<pbr::SpecializedMaterialPipelineCache>().map.at(retained).map.contains(lost_main));
+        EXPECT_FALSE(sweep_world.resource<pbr::SpecializedPrepassMaterialPipelineCache>().map.at(retained).map.contains(lost_main));
+        EXPECT_FALSE(sweep_world.resource<pbr::SpecializedShadowMaterialPipelineCache>().map.at(retained).map.contains(lost_main));
+    }
+
+    // Removing and re-inserting a material in one frame emits a removal too,
+    // but the newly extracted tick must retain all three live-view caches.
+    application.world_mut().entity_mut(lost).insert(pbr::MeshMaterial3d<Material>{handle});
+    application.update();
+    render_sub->extract(application);
+    render_sub->resource_scope([](ecs::Schedules& schedules, ecs::World& world) {
+        schedules.schedule_mut(ExtractSchedule).apply_deferred(world);
+    });
+    application.update();
+    for (const auto& retained : retained_views) {
+        const auto record = std::pair{ecs::Tick{1}, CachedRenderPipelineId{19}};
+        sweep_world.resource_mut<pbr::SpecializedMaterialPipelineCache>().map.at(retained).map.emplace(lost_main, record);
+        sweep_world.resource_mut<pbr::SpecializedPrepassMaterialPipelineCache>().map.at(retained).map.emplace(lost_main, record);
+        sweep_world.resource_mut<pbr::SpecializedShadowMaterialPipelineCache>().map.at(retained).map.emplace(lost_main, record);
+    }
+    application.world_mut().entity_mut(lost).remove<pbr::MeshMaterial3d<Material>>();
+    application.world_mut().entity_mut(lost).insert(pbr::MeshMaterial3d<Material>{handle});
+    ASSERT_TRUE(application.run_schedule(app::PostUpdate));
+    render_sub->extract(application);
+    render_sub->resource_scope([](ecs::Schedules& schedules, ecs::World& world) {
+        schedules.schedule_mut(ExtractSchedule).apply_deferred(world);
+    });
+    EXPECT_TRUE(sweep_world.resource<pbr::EntitySpecializationTicks>().entities.contains(lost_main));
+    for (const auto& retained : retained_views) {
+        EXPECT_TRUE(sweep_world.resource<pbr::SpecializedMaterialPipelineCache>().map.at(retained).map.contains(lost_main));
+        EXPECT_TRUE(sweep_world.resource<pbr::SpecializedPrepassMaterialPipelineCache>().map.at(retained).map.contains(lost_main));
+        EXPECT_TRUE(sweep_world.resource<pbr::SpecializedShadowMaterialPipelineCache>().map.at(retained).map.contains(lost_main));
+    }
 }
 /** @brief The CPU branch's extraction builds the instance records (Bevy
  *  `extract_meshes_for_cpu_building`, `render/mesh.rs:1346-1458`). */

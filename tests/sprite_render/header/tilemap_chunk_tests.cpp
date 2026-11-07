@@ -119,7 +119,7 @@ void probe_tilemap_bind_group(ecs::Res<render::RenderAssets<render::texture::Gpu
     using Material = sprite_render::TilemapChunkMaterial;
     using Group    = render::render_resource::AsBindGroup<Material>;
     typename Group::Param param{images};
-    const auto prepared = Group::unprepared_bind_group(wgpu::Device{}, wgpu::BindGroupLayout{}, Material{}, param);
+    const auto prepared = Group::unprepared_bind_group(wgpu::Device{}, wgpu::BindGroupLayout{}, Material{}, param, false);
 
     probe->ran     = true;
     probe->retried = !prepared.has_value() &&
@@ -171,7 +171,7 @@ TEST(TilemapChunkMaterialBindGroup, DeclaresBevyBindingLayout) {
 
     EXPECT_EQ(Group::label(), std::string_view{"tilemap_chunk_material"});
 
-    const auto entries = Group::layout_entries();
+    const auto entries = Group::layout_entries(wgpu::Device{}, false);
     ASSERT_EQ(entries.size(), 3u);
     const auto stages = wgpu::ShaderStage::eVertex | wgpu::ShaderStage::eFragment;
 

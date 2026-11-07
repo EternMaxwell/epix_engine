@@ -52,11 +52,11 @@ struct epix::render::render_resource::AsBindGroup<ShaderMaterial>
     using Data = std::monostate;
     using Param = std::tuple<>;
     static constexpr std::string_view label() { return "material shader test"; }
-    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries() { return {}; }
+    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries(const wgpu::Device&, bool) { return {}; }
     static Data bind_group_data(const ShaderMaterial&) { return {}; }
     static std::expected<epix::render::render_resource::UnpreparedBindGroup,
                          epix::render::render_resource::AsBindGroupError>
-    unprepared_bind_group(const wgpu::Device&, const wgpu::BindGroupLayout&, const ShaderMaterial&, Param&) {
+    unprepared_bind_group(const wgpu::Device&, const wgpu::BindGroupLayout&, const ShaderMaterial&, Param&, bool) {
         return epix::render::render_resource::UnpreparedBindGroup{};
     }
 };

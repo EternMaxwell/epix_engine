@@ -9,6 +9,7 @@
 #include <epix/common.hpp>
 #include <epix/ecs.hpp>
 #include <epix/render.hpp>
+#include <functional>
 #include <optional>
 #include <string_view>
 #include <webgpu/webgpu.hpp>
@@ -57,6 +58,17 @@ EPIX_EXPORT struct EPIX_API DownsampleDepthPipelineKey {
     friend constexpr bool operator==(const DownsampleDepthPipelineKey&,
                                      const DownsampleDepthPipelineKey&) noexcept = default;
 };
+
+}  // namespace epix::core_graph::mip_generation
+
+template <>
+struct std::hash<epix::core_graph::mip_generation::DownsampleDepthPipelineKey> {
+    std::size_t operator()(const epix::core_graph::mip_generation::DownsampleDepthPipelineKey& key) const noexcept {
+        return std::hash<std::uint8_t>{}(key.bits);
+    }
+};
+
+namespace epix::core_graph::mip_generation {
 
 /** @brief One depth downsample compute pipeline (Bevy
  *  `DownsampleDepthPipeline`). */
@@ -234,10 +246,3 @@ EPIX_EXPORT struct EPIX_API MipGenerationPlugin {
 };
 
 }  // namespace epix::core_graph::mip_generation
-
-template <>
-struct std::hash<epix::core_graph::mip_generation::DownsampleDepthPipelineKey> {
-    std::size_t operator()(const epix::core_graph::mip_generation::DownsampleDepthPipelineKey& key) const noexcept {
-        return std::hash<std::uint8_t>{}(key.bits);
-    }
-};

@@ -46,11 +46,11 @@ struct epix::render::render_resource::AsBindGroup<VariantMaterial> : epix::rende
     using Data  = std::uint32_t;
     using Param = std::tuple<>;
     static constexpr std::string_view label() { return "material specialization"; }
-    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries() { return {}; }
+    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries(const wgpu::Device&, bool) { return {}; }
     static Data bind_group_data(const VariantMaterial& material) { return material.variant; }
     static std::expected<epix::render::render_resource::UnpreparedBindGroup,
                          epix::render::render_resource::AsBindGroupError>
-    unprepared_bind_group(const wgpu::Device&, const wgpu::BindGroupLayout&, const VariantMaterial&, Param&) {
+    unprepared_bind_group(const wgpu::Device&, const wgpu::BindGroupLayout&, const VariantMaterial&, Param&, bool) {
         return epix::render::render_resource::UnpreparedBindGroup{};
     }
 };

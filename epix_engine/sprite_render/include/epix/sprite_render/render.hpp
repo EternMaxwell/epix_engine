@@ -153,6 +153,16 @@ EPIX_EXPORT namespace epix::sprite_render {
         return lhs;
     }
 
+}  // namespace epix::sprite_render
+
+template <>
+struct std::hash<epix::sprite_render::SpritePipelineKey> {
+    std::size_t operator()(epix::sprite_render::SpritePipelineKey key) const noexcept {
+        return std::hash<std::uint32_t>{}(key.bits());
+    }
+};
+
+EPIX_EXPORT namespace epix::sprite_render {
     struct EPIX_API SpritePipeline {
         using Key = SpritePipelineKey;
 
@@ -436,10 +446,3 @@ EPIX_EXPORT namespace epix::sprite_render {
         ecs::Res<SpriteAssetEvents> events, ecs::ResMut<SpriteBatches> batches,
         ecs::Res<render::PipelineServer> pipeline_server);
 }  // namespace epix::sprite_render
-
-template <>
-struct std::hash<epix::sprite_render::SpritePipelineKey> {
-    std::size_t operator()(epix::sprite_render::SpritePipelineKey key) const noexcept {
-        return std::hash<std::uint32_t>{}(key.bits());
-    }
-};

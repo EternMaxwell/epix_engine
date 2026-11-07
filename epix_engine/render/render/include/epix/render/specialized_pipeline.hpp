@@ -17,6 +17,14 @@
 #include <epix/render/pipeline_server.hpp>
 
 namespace epix::render {
+
+/** @brief Native specialization keys require Clone, Eq and Hash; neither
+ * default construction nor nonthrowing user operations are required. */
+template <typename K>
+concept PipelineSpecializationKey = std::copy_constructible<K> && std::equality_comparable<K> &&
+    requires(const K& key) {
+        { std::hash<K>{}(key) } -> std::convertible_to<std::size_t>;
+    };
 /**
  * @brief Trait specialization pattern for render pipelines that can be
  * specialized by key (Bevy `SpecializedRenderPipeline`). A pipeline exposes
@@ -25,6 +33,7 @@ namespace epix::render {
  */
 template <typename S>
 concept SpecializedRenderPipeline = requires(const S& pipeline, typename S::Key key) {
+    requires PipelineSpecializationKey<typename S::Key>;
     { pipeline.specialize(key) } -> std::same_as<RenderPipelineDescriptor>;
 };
 
@@ -56,6 +65,7 @@ struct SpecializedRenderPipelines {
  */
 template <typename S>
 concept SpecializedComputePipeline = requires(const S& pipeline, typename S::Key key) {
+    requires PipelineSpecializationKey<typename S::Key>;
     { pipeline.specialize(key) } -> std::same_as<ComputePipelineDescriptor>;
 };
 
@@ -96,6 +106,7 @@ EPIX_EXPORT using SpecializedMeshPipelineError = std::variant<::epix::mesh::Miss
 template <typename S>
 concept SpecializedMeshPipeline =
     requires(const S& pipeline, typename S::Key key, const ::epix::mesh::MeshVertexBufferLayoutRef& layout) {
+        requires PipelineSpecializationKey<typename S::Key>;
         {
             pipeline.specialize(key, layout)
         } -> std::same_as<std::expected<RenderPipelineDescriptor, SpecializedMeshPipelineError>>;

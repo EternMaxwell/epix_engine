@@ -42,7 +42,7 @@ using ::epix::render::render_resource::RetryBindGroupNextUpdate;
  *  pipeline shader untouched, handles are retained, and paths load from their
  *  original asset source (Bevy `material.rs:1722-1744`). */
 template <typename M>
-    requires std::derived_from<M, ::epix::pbr::Material<M>> && AsBindGroupImpl<M>
+    requires ::epix::pbr::MaterialImpl<M> && ::epix::render::render_resource::AsBindGroupDataKey<M>
 struct ErasedRenderAsset<::epix::pbr::MeshMaterial3d<M>> {
     using SourceAsset    = M;
     using ExtractedAsset = M;
@@ -154,20 +154,38 @@ struct ErasedRenderAsset<::epix::pbr::MeshMaterial3d<M>> {
         add_shader(ecs::intern(phase::ShaderLabel{::epix::pbr::DeferredVertexShader{}}), M::deferred_vertex_shader());
         add_shader(ecs::intern(phase::ShaderLabel{::epix::pbr::DeferredFragmentShader{}}), M::deferred_fragment_shader());
 
+        // Native captures selection and specialization data before layout/resource
+        // preparation, whose custom implementations may have observable effects.
+        const bool bindless = ::epix::pbr::material_uses_bindless_resources<M>(device.get());
+        auto material_key = ::epix::pbr::ErasedMaterialKey(AsBindGroup<M>::bind_group_data(material));
+
         const BindGroupLayoutDescriptor material_layout =
             BindGroupLayoutDescriptor()
                 .set_label(std::string(AsBindGroup<M>::label()))
-                .set_entries(AsBindGroup<M>::layout_entries());
+                .set_entries(AsBindGroup<M>::layout_entries(device.get(), false));
         const wgpu::BindGroupLayout bind_group_layout = pipeline_server->get_bind_group_layout(material_layout);
 
         auto unprepared = AsBindGroup<M>::unprepared_bind_group(device.get(), bind_group_layout, material,
-                                                                material_param);
+                                                                material_param, false);
+        std::optional<render_resource::PreparedBindGroup> direct_prepared;
         if (!unprepared) {
             auto error = std::move(unprepared.error());
             if (std::holds_alternative<RetryBindGroupNextUpdate>(error)) {
                 return std::unexpected(PrepareAssetError<M>{RetryNextUpdate<M>{std::move(material)}});
             }
-            return std::unexpected(PrepareAssetError<M>{std::move(error)});
+            if (!std::holds_alternative<render_resource::CreateBindGroupDirectly>(error)) {
+                return std::unexpected(PrepareAssetError<M>{std::move(error)});
+            }
+            auto prepared = render_resource::as_bind_group<M>(device.get(), bind_group_layout, material,
+                                                               material_param);
+            if (!prepared) {
+                auto prepared_error = std::move(prepared.error());
+                if (std::holds_alternative<RetryBindGroupNextUpdate>(prepared_error)) {
+                    return std::unexpected(PrepareAssetError<M>{RetryNextUpdate<M>{std::move(material)}});
+                }
+                return std::unexpected(PrepareAssetError<M>{std::move(prepared_error)});
+            }
+            direct_prepared = std::move(*prepared);
         }
 
         // Bevy unwraps here: a material whose type was never registered cannot be prepared.
@@ -177,14 +195,21 @@ struct ErasedRenderAsset<::epix::pbr::MeshMaterial3d<M>> {
 
         const assets::UntypedAssetId untyped_id{material_id};
         ::epix::pbr::MaterialBindingId binding{};
-        const auto existing = render_material_bindings->bindings.find(untyped_id);
-        if (existing != render_material_bindings->bindings.end()) {
-            allocator->free(existing->second);
-            binding          = allocator->allocate_unprepared(std::move(*unprepared), material_layout);
-            existing->second = binding;
-        } else {
-            binding = allocator->allocate_unprepared(std::move(*unprepared), material_layout);
+        if (direct_prepared) {
+            // Preserve native's direct branch allocation/map update order rather
+            // than substituting the automatic branch's free/reallocate policy.
+            binding = allocator->allocate_prepared(std::move(*direct_prepared));
             render_material_bindings->bindings.insert_or_assign(untyped_id, binding);
+        } else {
+            const auto existing = render_material_bindings->bindings.find(untyped_id);
+            if (existing != render_material_bindings->bindings.end()) {
+                allocator->free(existing->second);
+                binding          = allocator->allocate_unprepared(std::move(*unprepared), material_layout);
+                existing->second = binding;
+            } else {
+                binding = allocator->allocate_unprepared(std::move(*unprepared), material_layout);
+                render_material_bindings->bindings.insert_or_assign(untyped_id, binding);
+            }
         }
 
         auto properties                             = std::make_shared<::epix::pbr::MaterialProperties>();
@@ -196,7 +221,7 @@ struct ErasedRenderAsset<::epix::pbr::MeshMaterial3d<M>> {
         properties->render_phase_type               = render_phase_type;
         // Bevy builds the erased key from the material's own bind-group data
         // (`material.rs:1761`), which is what makes the specialization key material-specific.
-        properties->material_key = ::epix::pbr::ErasedMaterialKey(AsBindGroup<M>::bind_group_data(material));
+        properties->material_key = std::move(material_key);
         properties->specialize = +[](
             const ::epix::pbr::MaterialPipeline& pipeline, render::RenderPipelineDescriptor& descriptor,
             const ::epix::mesh::MeshVertexBufferLayoutRef& layout, const ::epix::pbr::ErasedMaterialPipelineKey& key)
@@ -207,7 +232,7 @@ struct ErasedRenderAsset<::epix::pbr::MeshMaterial3d<M>> {
             });
         };
         properties->material_layout                 = material_layout;
-        properties->bindless                        = ::epix::pbr::material_uses_bindless_resources<M>(device.get());
+        properties->bindless                        = bindless;
         properties->shadows_enabled                 = shadows_enabled;
         properties->prepass_enabled                 = prepass_enabled;
         properties->shaders                         = std::move(shaders);
@@ -257,18 +282,15 @@ namespace epix::pbr {
  *  groups - live in `MaterialsPlugin` (`material.rs:276-335`), which `PbrPlugin` installs,
  *  and the bindings map lives in `PbrPlugin` itself (`lib.rs:343`), as Bevy has both. */
 EPIX_EXPORT template <typename M>
-    requires std::derived_from<M, Material<M>>
+    requires MaterialImpl<M>
 struct MaterialPlugin {
-    void attach(app::App& app) {
+    void attach(app::App& app) requires render::render_resource::AsBindGroupDataKey<M> {
         assets::app_register_asset<M>(app);
         // Bevy registers the material through the erased render-asset pipeline in the same
         // plugin build: that is what prepares a material's bind group and records it in the
-        // untyped bindings map. Guarded for the same reason the allocator registration is -
-        // this plugin is instantiated for materials that specialize nothing, and those have
-        // no bind group to prepare.
-        if constexpr (render::render_resource::AsBindGroupImpl<M>) {
-            app.add_plugins(render::erased_render_asset::ErasedRenderAssetPlugin<MeshMaterial3d<M>>{});
-        }
+        // untyped bindings map. The declaration requires the native binding contract;
+        // an invalid material is not treated as an asset-only plugin.
+        app.add_plugins(render::erased_render_asset::ErasedRenderAssetPlugin<MeshMaterial3d<M>>{});
         // Bevy initialises the specialization queue in `build` too; without it the
         // PostUpdate system that fills it fails validation and the queue stays empty,
         // which is what the extraction then has nothing to read.
@@ -279,15 +301,9 @@ struct MaterialPlugin {
 
         // Bevy registers the allocator unconditionally, because every Bevy material derives
         // `AsBindGroup` and so has the label, the layout entries and the bindless members.
-        // This port's `MaterialPlugin` is instantiated for materials that specialize nothing
-        // - its own tests do - so the system is registered only where those pieces exist.
-        // Constraining the plugin itself, as Bevy's supertrait does, is the faithful
-        // alternative and is recorded as remaining work rather than assumed here.
-        if constexpr (render::render_resource::AsBindGroupImpl<M>) {
-            render_app->get().add_systems(
-                render::RenderStartup,
-                ecs::into(add_material_bind_group_allocator<M>).set_name("add material bind group allocator"));
-        }
+        render_app->get().add_systems(
+            render::RenderStartup,
+            ecs::into(add_material_bind_group_allocator<M>).set_name("add material bind group allocator"));
 
         // The set must be in the schedule before anything can be ordered against it:
         // the port warns and *ignores* a hierarchy or dependency whose set is absent,
@@ -309,8 +325,6 @@ struct MaterialPlugin {
                 .after(MaterialExtractionSystems::Extract)
                 .before(late_sweep_material_instances)
                 .set_name("early sweep material instances"));
-        render_app->get().add_systems(app::ScheduleInfo(render::ExtractSchedule),
-                                      ecs::into(late_sweep_material_instances).set_name("late sweep material instances"));
 
         // Bevy orders this set's systems after the mesh extraction and before the sweep;
         // the set has to be registered for the ordering to apply.

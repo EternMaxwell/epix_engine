@@ -44,6 +44,7 @@ class PrepassFoundation : public testing::Test {
     epix::app::App app       = epix::app::App::create();
     ecs::World* render_world = nullptr;
     virtual bool uniform_fallback() const { return false; }
+    virtual void add_material_plugins() {}
     void compile_branch_matrix(bool forward = false);
     void check_visibility_binding_sizes();
     void draw_and_check_outputs(bool visibility_probe = false, bool motion_vectors = true);
@@ -73,6 +74,7 @@ class PrepassFoundation : public testing::Test {
                                  .synchronous_pipeline_compilation = true}));
         app.add_plugins(epix::core_graph::CoreGraphPlugin{},
                         pbr::PbrPlugin{.supports_storage_buffers = !uniform_fallback()});
+        add_material_plugins();
         app.resource_scope([&](epix::app::internal::Plugins& plugins) { plugins.ready_all(app); });
         auto& render_app = app.get_sub_app_mut(render::Render)->get();
         render_world     = &render_app.world_mut();

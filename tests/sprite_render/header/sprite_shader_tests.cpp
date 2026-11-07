@@ -21,6 +21,7 @@
 #include <epix/sprite_render.hpp>
 #include <epix/task.hpp>
 #include <epix/time.hpp>
+#include <epix/transform.hpp>
 #include <epix/window.hpp>
 #include <gtest/gtest.h>
 
@@ -55,14 +56,14 @@ struct IoTaskPoolInit {
 void add_render_prerequisites(App& app) {
     app.add_events<epix::window::WindowClosed>();
     app.add_plugins(epix::time::TimePlugin{})
+        .add_plugins(epix::transform::TransformPlugin{})
         .add_plugins(epix::camera::CameraPlugin{})
         .add_plugins(epix::assets::AssetPlugin{})
         .add_plugins(epix::mesh::MeshPlugin{})
         .add_plugins(epix::image::ImagePlugin{})
         .add_plugins(epix::shader::ShaderPlugin{})
-        .add_plugins(render::FrameCountPlugin{})
-        .add_plugins(render::view::ViewPlugin{})
-        .add_plugins(render::GlobalsPlugin{});
+        .add_plugins(render::FrameCountPlugin{});
+    // RenderPlugin installs ViewPlugin/GlobalsPlugin after creating its sub-app.
 }
 
 }  // namespace

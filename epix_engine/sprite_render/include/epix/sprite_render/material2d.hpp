@@ -11,7 +11,9 @@
 #include <epix/render.hpp>
 #include <epix/shader.hpp>
 #include <expected>
+#include <functional>
 #include <optional>
+#include <utility>
 #include <variant>
 #endif
 #include <epix/sprite_render/mesh2d_pipeline.hpp>
@@ -60,6 +62,20 @@ struct Material2d {
     static std::expected<void, render::SpecializedMeshPipelineError> specialize(
         render::RenderPipelineDescriptor&, const mesh::MeshVertexBufferLayoutRef&, Material2dKey<M>) { return {}; }
 };
+
+/** @brief Native Material2d's binding, clone and callable method contracts. */
+EPIX_EXPORT template <typename M>
+concept Material2dImpl = render::render_resource::AsBindGroupImpl<M> &&
+    std::derived_from<M, Material2d<M>> && assets::Asset<M> && std::copy_constructible<M> &&
+    requires(const M& material, render::RenderPipelineDescriptor& descriptor,
+             const mesh::MeshVertexBufferLayoutRef& layout, Material2dKey<M> key) {
+        { M::vertex_shader() } -> std::same_as<shader::ShaderRef>;
+        { M::fragment_shader() } -> std::same_as<shader::ShaderRef>;
+        { material.alpha_mode() } -> std::same_as<AlphaMode2d>;
+        { material.depth_bias() } -> std::same_as<float>;
+        { M::specialize(descriptor, layout, std::move(key)) }
+            -> std::same_as<std::expected<void, render::SpecializedMeshPipelineError>>;
+    };
 
 /** @brief A 2D mesh's material handle (Bevy `MeshMaterial2d<M>`,
  *  `material.rs:197-233`).  It replaces the legacy fixed colour/texture
@@ -204,7 +220,7 @@ namespace epix::render::phase {
  *  type, every phase (Bevy `impl<P: PhaseItem, M: Material2d, const I: usize>
  *  RenderCommand<P> for SetMaterial2dBindGroup<M, I>`). */
 EPIX_EXPORT template <typename M, std::size_t I, PhaseItem P>
-    requires std::derived_from<M, ::epix::sprite_render::Material2d<M>>
+    requires ::epix::sprite_render::Material2dImpl<M>
 struct RenderCommand<::epix::sprite_render::SetMaterial2dBindGroup<M, I>, P> {
     using Param = std::tuple<epix::ecs::Res<::epix::render::RenderAssets<::epix::sprite_render::PreparedMaterial2d<M>>>,
                              epix::ecs::Res<::epix::sprite_render::RenderMaterial2dInstances<M>>>;
@@ -276,12 +292,14 @@ struct Material2dPipeline {
      *  which slot the material occupies, apply the material's shader overrides
      *  and lay out `[view, mesh, material]`. */
     std::expected<render::RenderPipelineDescriptor, render::SpecializedMeshPipelineError> specialize(
-        const Material2dKey<M>& key, const mesh::MeshVertexBufferLayoutRef& layout) const;
+        const Material2dKey<M>& key, const mesh::MeshVertexBufferLayoutRef& layout) const
+        requires Material2dImpl<M> && render::render_resource::AsBindGroupDataKey<M>;
 };
 
 /** @brief Insert the `Material2dPipeline<M>` resource (Bevy
  *  `init_material_2d_pipeline`, `material.rs:480-500`). */
 EPIX_EXPORT template <typename M>
+    requires Material2dImpl<M>
 void init_material_2d_pipeline(ecs::Commands commands,
                                ecs::Res<wgpu::Device> device,
                                ecs::Res<assets::AssetServer> asset_server,
@@ -292,6 +310,7 @@ void init_material_2d_pipeline(ecs::Commands commands,
  *  `material.rs:664-689`). Bevy fills its list from a parallel local; the
  *  result is the same collection. */
 EPIX_EXPORT template <typename M>
+    requires Material2dImpl<M>
 void check_entities_needing_specialization(
     ecs::Query<ecs::Item<ecs::Entity>,
                ecs::Filter<ecs::Or<ecs::Modified<mesh::Mesh2d>,
@@ -306,6 +325,7 @@ void check_entities_needing_specialization(
  *  add or remove the entity; a removed material component removes it too,
  *  unless the query already picked it up this frame. */
 EPIX_EXPORT template <typename M>
+    requires Material2dImpl<M>
 void extract_mesh_materials_2d(
     ecs::ResMut<RenderMaterial2dInstances<M>> material_instances,
     app::Extract<
@@ -317,6 +337,7 @@ void extract_mesh_materials_2d(
 /** @brief Specialize each visible 2D mesh's material pipeline for each view
  *  (Bevy `specialize_material2d_meshes<M>`, `material.rs:691-787`). */
 EPIX_EXPORT template <typename M>
+    requires Material2dImpl<M> && render::render_resource::AsBindGroupDataKey<M>
 void specialize_material2d_meshes(
     ecs::Res<Material2dPipeline<M>> material2d_pipeline,
     ecs::ResMut<render::PipelineServer> pipeline_server,
@@ -340,6 +361,7 @@ void specialize_material2d_meshes(
 /** @brief Queue each visible 2D mesh into the phase its material's alpha mode
  *  selects (Bevy `queue_material2d_meshes<M>`, `material.rs:789-926`). */
 EPIX_EXPORT template <typename M>
+    requires Material2dImpl<M> && render::render_resource::AsBindGroupDataKey<M>
 void queue_material2d_meshes(
     ecs::Res<render::RenderAssets<render::mesh::RenderMesh>> render_meshes,
     ecs::Res<render::RenderAssets<PreparedMaterial2d<M>>> render_materials,
@@ -357,9 +379,10 @@ void queue_material2d_meshes(
  *  `Material2dPlugin<M>`, `material.rs:263-319`). `attach` wires the main
  *  world, `ready` the render world, as the mesh2d plugin does. */
 EPIX_EXPORT template <typename M>
+    requires Material2dImpl<M>
 struct Material2dPlugin {
-    void attach(app::App& app);
-    void ready(app::App& app);
+    void attach(app::App& app) requires render::render_resource::AsBindGroupDataKey<M>;
+    void ready(app::App& app) requires render::render_resource::AsBindGroupDataKey<M>;
 };
 
 /** @brief Bevy `ColorMaterialPlugin` (`color_material.rs:11-33`): publishes the
@@ -379,6 +402,7 @@ EPIX_EXPORT struct EPIX_API ColorMaterialPlugin {
  *  component was removed (Bevy `extract_entities_needs_specialization<M>`,
  *  `material.rs:568-593`). */
 EPIX_EXPORT template <typename M>
+    requires Material2dImpl<M>
 void extract_entities_needs_specialization(
     app::Extract<ecs::Res<EntitiesNeedingSpecialization<M>>> entities_needing_specialization,
     ecs::ResMut<EntitySpecializationTickPair<M>> entity_specialization_ticks,
@@ -397,6 +421,7 @@ void extract_entities_needs_specialization(
  *  matching phase. A bind group that is not ready yet asks for a retry with the
  *  material handed back. */
 template <typename M>
+    requires epix::sprite_render::Material2dImpl<M>
 struct epix::render::RenderAsset<epix::sprite_render::PreparedMaterial2d<M>> {
     using SourceAsset    = M;
     using ExtractedAsset = M;
@@ -414,7 +439,7 @@ struct epix::render::RenderAsset<epix::sprite_render::PreparedMaterial2d<M>> {
         auto&& [device, pipeline_server, pipeline, opaque_draw_functions, alpha_mask_draw_functions,
                 transparent_draw_functions, material_param] = params;
 
-        const auto bind_group_data = epix::render::render_resource::AsBindGroup<M>::bind_group_data(material);
+        auto bind_group_data = epix::render::render_resource::AsBindGroup<M>::bind_group_data(material);
         auto prepared              = epix::render::render_resource::as_bind_group<M>(
             device.get(), pipeline_server->get_bind_group_layout(pipeline->material2d_layout), material,
             material_param);
@@ -456,7 +481,7 @@ struct epix::render::RenderAsset<epix::sprite_render::PreparedMaterial2d<M>> {
         return epix::sprite_render::PreparedMaterial2d<M>{
             .bindings   = std::move(*prepared),
             .bind_group = bind_group,
-            .key        = bind_group_data,
+            .key        = std::move(bind_group_data),
             .properties = {.depth_bias             = material.depth_bias(),
                            .alpha_mode             = alpha_mode,
                            .mesh_pipeline_key_bits = epix::sprite_render::alpha_mode_pipeline_key(alpha_mode),
@@ -476,6 +501,10 @@ struct epix::render::RenderAsset<epix::sprite_render::PreparedMaterial2d<M>> {
 };
 
 template <typename M>
+    requires requires(const typename epix::sprite_render::Material2dData<M>::type& data) {
+        { std::hash<typename epix::sprite_render::Material2dData<M>::type>{}(data) }
+            -> std::convertible_to<std::size_t>;
+    }
 struct std::hash<epix::sprite_render::Material2dKey<M>> {
     std::size_t operator()(const epix::sprite_render::Material2dKey<M>& key) const
         noexcept(noexcept(std::hash<typename epix::sprite_render::Material2dData<M>::type>{}(key.bind_group_data))) {

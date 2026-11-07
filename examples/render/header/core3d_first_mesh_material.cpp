@@ -61,11 +61,11 @@ struct epix::render::render_resource::AsBindGroup<FlatMaterial> : epix::render::
     using Param = std::tuple<>;
 
     static constexpr std::string_view label() { return "core3d_first_mesh_material"; }
-    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries() { return {}; }
+    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries(const wgpu::Device&, bool) { return {}; }
     static Data bind_group_data(const FlatMaterial&) { return {}; }
     static std::expected<epix::render::render_resource::UnpreparedBindGroup,
                          epix::render::render_resource::AsBindGroupError>
-    unprepared_bind_group(const wgpu::Device&, const wgpu::BindGroupLayout&, const FlatMaterial&, Param&) {
+    unprepared_bind_group(const wgpu::Device&, const wgpu::BindGroupLayout&, const FlatMaterial&, Param&, bool) {
         return epix::render::render_resource::UnpreparedBindGroup{};
     }
 };

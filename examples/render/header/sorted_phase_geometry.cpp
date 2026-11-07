@@ -103,7 +103,7 @@ struct epix::render::render_resource::AsBindGroup<sorted_phase_geometry::Preproc
     using Param = std::tuple<>;
 
     static constexpr std::string_view label() { return "sorted-phase-geometry-preprocess-bind-group"; }
-    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries() {
+    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries(const wgpu::Device&, bool) {
         const auto entries = BindGroupLayoutEntries<>::sequential(
             wgpu::ShaderStage::eCompute, binding_types::storage_buffer_read_only(false),
             binding_types::storage_buffer_read_only(false), binding_types::storage_buffer(false));
@@ -114,7 +114,7 @@ struct epix::render::render_resource::AsBindGroup<sorted_phase_geometry::Preproc
         const wgpu::Device&,
         const wgpu::BindGroupLayout&,
         const sorted_phase_geometry::PreprocessBindings& bindings,
-        Param&) {
+        Param&, bool) {
         return UnpreparedBindGroup{BindingResources{std::vector{
             std::pair{0u, BindingResources::buffer(bindings.input_indices)},
             std::pair{1u, BindingResources::buffer(bindings.work_items)},
@@ -129,7 +129,7 @@ struct epix::render::render_resource::AsBindGroup<sorted_phase_geometry::RenderB
     using Param = std::tuple<>;
 
     static constexpr std::string_view label() { return "sorted-phase-geometry-render-bind-group"; }
-    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries() {
+    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries(const wgpu::Device&, bool) {
         const auto entries = BindGroupLayoutEntries<>::with_indices(
             wgpu::ShaderStage::eVertex, std::pair{2u, binding_types::storage_buffer_read_only(false)});
         return {entries.begin(), entries.end()};
@@ -139,7 +139,7 @@ struct epix::render::render_resource::AsBindGroup<sorted_phase_geometry::RenderB
         const wgpu::Device&,
         const wgpu::BindGroupLayout&,
         const sorted_phase_geometry::RenderBindings& bindings,
-        Param&) {
+        Param&, bool) {
         return UnpreparedBindGroup{
             BindingResources{std::vector{std::pair{2u, BindingResources::buffer(bindings.output_indices)}}}};
     }

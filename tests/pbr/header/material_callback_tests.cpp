@@ -18,6 +18,7 @@
 #include <exception>
 #include <expected>
 #include <optional>
+#include <span>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -31,7 +32,13 @@ namespace pbr    = epix::pbr;
 namespace render = epix::render;
 
 struct CallbackMaterial : pbr::Material<CallbackMaterial> {
+    enum class Preparation { Automatic, Direct, Retry, InvalidSampler };
     int value                                                     = 7;
+    static inline Preparation preparation = Preparation::Automatic;
+    static inline unsigned unprepared_calls = 0;
+    static inline unsigned direct_calls = 0;
+    static inline int binding_data_epoch = 0;
+    static inline bool mutate_binding_data = false;
     static inline int calls                                       = 0;
     static inline int data                                        = 0;
     static inline const pbr::MaterialPipeline* seen_pipeline      = nullptr;
@@ -53,12 +60,35 @@ struct epix::render::render_resource::AsBindGroup<CallbackMaterial> : epix::rend
     using Data  = int;
     using Param = std::tuple<>;
     static constexpr std::string_view label() { return "callback material"; }
-    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries() { return {}; }
-    static Data bind_group_data(const CallbackMaterial& material) { return material.value; }
+    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries(const wgpu::Device&, bool) { return {}; }
+    static Data bind_group_data(const CallbackMaterial& material) {
+        return material.value + CallbackMaterial::binding_data_epoch;
+    }
     static std::expected<epix::render::render_resource::UnpreparedBindGroup,
                          epix::render::render_resource::AsBindGroupError>
-    unprepared_bind_group(const wgpu::Device&, const wgpu::BindGroupLayout&, const CallbackMaterial&, Param&) {
+    unprepared_bind_group(const wgpu::Device&, const wgpu::BindGroupLayout&, const CallbackMaterial&, Param&, bool) {
+        ++CallbackMaterial::unprepared_calls;
+        if (CallbackMaterial::mutate_binding_data) ++CallbackMaterial::binding_data_epoch;
+        if (CallbackMaterial::preparation != CallbackMaterial::Preparation::Automatic)
+            return std::unexpected(epix::render::render_resource::AsBindGroupError{
+                epix::render::render_resource::CreateBindGroupDirectly{}});
         return epix::render::render_resource::UnpreparedBindGroup{};
+    }
+    static std::expected<epix::render::render_resource::PreparedBindGroup,
+                         epix::render::render_resource::AsBindGroupError>
+    as_bind_group(const wgpu::Device& device, const wgpu::BindGroupLayout& layout,
+                  const CallbackMaterial& material, Param& param) {
+        namespace rr = epix::render::render_resource;
+        if (CallbackMaterial::preparation == CallbackMaterial::Preparation::Automatic)
+            return rr::AsBindGroupBase::as_bind_group(device, layout, material, param);
+        ++CallbackMaterial::direct_calls;
+        if (CallbackMaterial::preparation == CallbackMaterial::Preparation::Retry)
+            return std::unexpected(rr::AsBindGroupError{rr::RetryBindGroupNextUpdate{}});
+        if (CallbackMaterial::preparation == CallbackMaterial::Preparation::InvalidSampler)
+            return std::unexpected(rr::AsBindGroupError{rr::InvalidSamplerType{9, "custom", "filtering"}});
+        rr::PreparedBindGroup prepared;
+        prepared.bind_group = rr::create_bind_group(device, layout, std::span<const wgpu::BindGroupEntry>{}, label());
+        return prepared;
     }
 };
 
@@ -98,6 +128,10 @@ class MaterialCallback : public testing::Test {
     std::vector<assets::Handle<CallbackMaterial>> material_handles;
 
     void SetUp() override {
+        CallbackMaterial::preparation = CallbackMaterial::Preparation::Automatic;
+        CallbackMaterial::unprepared_calls = CallbackMaterial::direct_calls = 0;
+        CallbackMaterial::binding_data_epoch = 0;
+        CallbackMaterial::mutate_binding_data = false;
         CallbackMaterial::calls               = 0;
         CallbackMaterial::data                = 0;
         CallbackMaterial::seen_pipeline       = nullptr;
@@ -142,6 +176,20 @@ class MaterialCallback : public testing::Test {
         return prepared;
     }
 
+    template <typename Check>
+    void inspect_prepare(CallbackMaterial material, Check&& check) {
+        using Asset = render::erased_render_asset::ErasedRenderAsset<pbr::MeshMaterial3d<CallbackMaterial>>;
+        const auto id = material_handles.emplace_back(
+            app.resource_mut<assets::Assets<CallbackMaterial>>().emplace(material)).id();
+        auto system = ecs::make_system_unique([&](Asset::Param params) {
+            auto result = Asset::prepare_asset(std::move(material), id, params, nullptr);
+            check(result, id);
+        });
+        system->initialize(*world);
+        ASSERT_TRUE(system->run({}, *world));
+        system->apply_deferred(*world);
+    }
+
     static mesh::MeshVertexBufferLayoutRef cube_layout() {
         mesh::MeshVertexBufferLayouts layouts;
         return mesh::Cuboid(1.0f, 1.0f, 1.0f).mesh().build().get_mesh_vertex_buffer_layout(layouts);
@@ -170,6 +218,58 @@ TEST_F(MaterialCallback, PreparationRetainsTheMaterialSpecializationCallback) {
     EXPECT_TRUE(CallbackMaterial::saw_material_layout);
     EXPECT_TRUE(CallbackMaterial::saw_material_define);
     EXPECT_EQ(descriptor->label, "custom material callback 7");
+}
+
+TEST_F(MaterialCallback, DirectPreparationStoresAnImmediatelyUsableBinding) {
+    CallbackMaterial::preparation = CallbackMaterial::Preparation::Direct;
+    const auto prepared = prepare(CallbackMaterial{.value = 31});
+    ASSERT_TRUE(prepared);
+    EXPECT_EQ(CallbackMaterial::unprepared_calls, 1u);
+    EXPECT_EQ(CallbackMaterial::direct_calls, 1u);
+    const auto* allocator = world->resource<pbr::MaterialBindGroupAllocators>()
+                                .get(epix::meta::type_id<CallbackMaterial>());
+    ASSERT_NE(allocator, nullptr);
+    const auto slab = allocator->get(prepared->binding.group);
+    ASSERT_TRUE(slab);
+    ASSERT_NE(slab->bind_group(), nullptr);
+    EXPECT_TRUE(*slab->bind_group());
+    EXPECT_EQ(prepared->properties->material_key.to_key<int>(), 31);
+}
+
+TEST_F(MaterialCallback, DirectPreparationRetryReturnsTheMaterialWithoutAllocating) {
+    CallbackMaterial::preparation = CallbackMaterial::Preparation::Retry;
+    inspect_prepare(CallbackMaterial{.value = 43}, [&](const auto& result, const auto& id) {
+        ASSERT_FALSE(result);
+        const auto* retry = std::get_if<render::erased_render_asset::RetryNextUpdate<CallbackMaterial>>(&result.error());
+        ASSERT_NE(retry, nullptr);
+        EXPECT_EQ(retry->asset.value, 43);
+        EXPECT_FALSE(world->resource<pbr::RenderMaterialBindings>().bindings.contains(assets::UntypedAssetId{id}));
+    });
+    EXPECT_EQ(CallbackMaterial::direct_calls, 1u);
+}
+
+TEST_F(MaterialCallback, DirectPreparationPreservesSamplerErrorPayloads) {
+    CallbackMaterial::preparation = CallbackMaterial::Preparation::InvalidSampler;
+    inspect_prepare(CallbackMaterial{}, [&](const auto& result, const auto& id) {
+        ASSERT_FALSE(result);
+        const auto* binding = std::get_if<render::render_resource::AsBindGroupError>(&result.error());
+        ASSERT_NE(binding, nullptr);
+        const auto* sampler = std::get_if<render::render_resource::InvalidSamplerType>(binding);
+        ASSERT_NE(sampler, nullptr);
+        EXPECT_EQ(sampler->binding, 9u);
+        EXPECT_EQ(sampler->provided_sampler_type, "custom");
+        EXPECT_EQ(sampler->required_sampler_types, "filtering");
+        EXPECT_FALSE(world->resource<pbr::RenderMaterialBindings>().bindings.contains(assets::UntypedAssetId{id}));
+    });
+    EXPECT_EQ(CallbackMaterial::direct_calls, 1u);
+}
+
+TEST_F(MaterialCallback, BindingDataIsCapturedBeforeResourcePreparation) {
+    CallbackMaterial::mutate_binding_data = true;
+    const auto prepared = prepare(CallbackMaterial{.value = 17});
+    ASSERT_TRUE(prepared);
+    EXPECT_EQ(CallbackMaterial::binding_data_epoch, 1);
+    EXPECT_EQ(prepared->properties->material_key.to_key<int>(), 17);
 }
 
 TEST_F(MaterialCallback, CallbackErrorsArePropagatedAndNotCached) {

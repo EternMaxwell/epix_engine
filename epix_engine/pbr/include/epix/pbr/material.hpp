@@ -28,6 +28,7 @@
 #include <epix/pbr/mesh_material.hpp>
 #include <epix/pbr/material_bindings.hpp>
 #include <epix/pbr/material_bind_groups.hpp>
+#include <epix/pbr/pipeline_specialization_cache.hpp>
 
 namespace epix::pbr {
 
@@ -350,6 +351,38 @@ EPIX_EXPORT struct MaterialPipeline;
  *  absent: meshlets are a Bevy subsystem this port does not have. */
 EPIX_EXPORT template <typename M>
 struct Material : render::render_resource::AsBindGroupBase {
+    using BindGroup = render::render_resource::AsBindGroup<M>;
+
+    /** The specialization owns bindless metadata, like Rust's AsBindGroup supertrait. */
+    static std::optional<render::render_resource::BindlessSlabResourceLimit> bindless_slot_count()
+        requires requires {
+            {
+                BindGroup::bindless_slot_count()
+            } -> std::same_as<std::optional<render::render_resource::BindlessSlabResourceLimit>>;
+        }
+    {
+        return BindGroup::bindless_slot_count();
+    }
+    static std::optional<render::render_resource::BindlessDescriptor> bindless_descriptor()
+        requires requires {
+            {
+                BindGroup::bindless_descriptor()
+            } -> std::same_as<std::optional<render::render_resource::BindlessDescriptor>>;
+        }
+    {
+        return BindGroup::bindless_descriptor();
+    }
+    static bool bindless_supported(const wgpu::Device& device)
+        requires requires {
+            { BindGroup::bindless_supported(device) } -> std::same_as<bool>;
+        }
+    {
+        return BindGroup::bindless_supported(device);
+    }
+    static bool bindless_supported(const wgpu::Device& device, std::uint32_t sampler_count, std::uint32_t slot_count) {
+        return render::render_resource::AsBindGroupBase::bindless_supported(device, sampler_count, slot_count);
+    }
+
     /** @brief This material's vertex shader, or the default mesh vertex shader. */
     static shader::ShaderRef vertex_shader() { return {}; }
     /** @brief This material's fragment shader, or the default mesh fragment shader. */
@@ -382,10 +415,37 @@ struct Material : render::render_resource::AsBindGroupBase {
     static shader::ShaderRef deferred_fragment_shader() { return {}; }
     /** @brief Customize the specialized pipeline and propagate errors (Bevy
      *  `Material::specialize`, `material.rs:265-272`). */
-    static std::expected<void, render::SpecializedMeshPipelineError> specialize(
-        const MaterialPipeline&, render::RenderPipelineDescriptor&,
-        const mesh::MeshVertexBufferLayoutRef&, MaterialPipelineKey<M>) { return {}; }
+    static std::expected<void, render::SpecializedMeshPipelineError> specialize(const MaterialPipeline&,
+                                                                                render::RenderPipelineDescriptor&,
+                                                                                const mesh::MeshVertexBufferLayoutRef&,
+                                                                                MaterialPipelineKey<M>) {
+        return {};
+    }
 };
+
+/** @brief Native Material's binding, clone and method contracts. Pipeline-key
+ * Hash/Eq/Clone bounds belong to the plugin, not to the general binding trait. */
+EPIX_EXPORT template <typename M>
+concept MaterialImpl = render::render_resource::AsBindGroupImpl<M> &&
+    std::derived_from<M, Material<M>> && assets::Asset<M> && std::copy_constructible<M> &&
+    requires(const M& material, const MaterialPipeline& pipeline,
+             render::RenderPipelineDescriptor& descriptor, const mesh::MeshVertexBufferLayoutRef& layout,
+             MaterialPipelineKey<M> key) {
+        { M::vertex_shader() } -> std::same_as<shader::ShaderRef>;
+        { M::fragment_shader() } -> std::same_as<shader::ShaderRef>;
+        { M::prepass_vertex_shader() } -> std::same_as<shader::ShaderRef>;
+        { M::prepass_fragment_shader() } -> std::same_as<shader::ShaderRef>;
+        { M::deferred_vertex_shader() } -> std::same_as<shader::ShaderRef>;
+        { M::deferred_fragment_shader() } -> std::same_as<shader::ShaderRef>;
+        { material.alpha_mode() } -> std::same_as<render::AlphaMode>;
+        { material.opaque_render_method() } -> std::same_as<OpaqueRendererMethod>;
+        { material.depth_bias() } -> std::same_as<float>;
+        { material.reads_view_transmission_texture() } -> std::same_as<bool>;
+        { M::enable_prepass() } -> std::same_as<bool>;
+        { M::enable_shadows() } -> std::same_as<bool>;
+        { M::specialize(pipeline, descriptor, layout, std::move(key)) }
+            -> std::same_as<std::expected<void, render::SpecializedMeshPipelineError>>;
+    };
 
 /** @brief Whether this material ends up using bindless resources (Bevy
  *  `material_uses_bindless_resources`, `bevy_pbr/src/material_bind_groups.rs:1681-1687`):
@@ -396,10 +456,11 @@ struct Material : render::render_resource::AsBindGroupBase {
  *  group for one material. The first test short-circuits, which is why a material that never
  *  opted in is never asked whether the device could support it. */
 template <typename M>
-    requires std::derived_from<M, Material<M>>
+    requires MaterialImpl<M>
 [[nodiscard]] bool material_uses_bindless_resources(const wgpu::Device& render_device) {
-    const std::optional<render::render_resource::BindlessSlabResourceLimit> slot_count = M::bindless_slot_count();
-    return slot_count.has_value() && M::bindless_supported(render_device) && slot_count->resolve() > 1;
+    using Group           = render::render_resource::AsBindGroup<M>;
+    const auto slot_count = Group::bindless_slot_count();
+    return slot_count.has_value() && Group::bindless_supported(render_device) && slot_count->resolve() > 1;
 }
 
 /** @brief Register the bind-group allocator for one material type (Bevy
@@ -410,32 +471,31 @@ template <typename M>
  *  asks for the pieces explicitly - the material base, the `AsBindGroup<C>` specialization
  *  that supplies the label and the layout entries, and the bindless members the allocator
  *  reads. Bevy passes a derived `bind_group_layout_descriptor(device)`; the port builds the
- *  descriptor from the specialization's `label()` and `layout_entries()`, which is what the
+ *  descriptor from the specialization's label and device-selected entries, which is what the
  *  derive produces them from too.
  *
  *  The bindless descriptor is handed over only when the material actually ends up bindless;
  *  otherwise the allocator is the non-bindless one and never looks at it. */
 template <typename M>
-    requires std::derived_from<M, Material<M>> && render::render_resource::AsBindGroupImpl<M>
+    requires MaterialImpl<M>
 void add_material_bind_group_allocator(ecs::Commands,
                                        ecs::Res<wgpu::Device> render_device,
                                        ecs::ResMut<MaterialBindGroupAllocators> bind_group_allocators) {
-    const wgpu::Device& device = render_device.get();
-    const std::string_view label  = render::render_resource::AsBindGroup<M>::label();
+    const wgpu::Device& device   = render_device.get();
+    const std::string_view label = render::render_resource::AsBindGroup<M>::label();
 
     render::BindGroupLayoutDescriptor bind_group_layout =
         render::BindGroupLayoutDescriptor()
             .set_label(std::string(label))
-            .set_entries(render::render_resource::AsBindGroup<M>::layout_entries());
+            .set_entries(render::render_resource::AsBindGroup<M>::layout_entries(device, false));
 
     const bool bindless = material_uses_bindless_resources<M>(device);
     bind_group_allocators->insert(
         meta::type_id<M>(),
-        MaterialBindGroupAllocator::make(device, label,
-                                         bindless ? M::bindless_descriptor() : std::nullopt,
-                                         std::move(bind_group_layout), M::bindless_slot_count()));
+        MaterialBindGroupAllocator::make(
+            device, label, bindless ? render::render_resource::AsBindGroup<M>::bindless_descriptor() : std::nullopt,
+            std::move(bind_group_layout), render::render_resource::AsBindGroup<M>::bindless_slot_count()));
 }
-
 
 /** @brief The extraction systems that record specialization ticks, which the sweep
  *  then consumes (Bevy `MaterialExtractEntitiesNeedingSpecializationSystems`,
@@ -565,15 +625,14 @@ EPIX_EXPORT struct SpecializedMaterialPipelineCache {
  *  components list while also having been re-added, which is why this runs after
  *  `extract_entities_needs_specialization` and reads the tick it recorded.
  *
- *  **Bevy also clears the prepass and shadow pipeline caches here**, through two
- *  optional resources. Neither cache exists in the port - they belong to the prepass
- *  and shadow material features - so only the main cache is cleared, and the rows
- *  for those features carry the rest. */
+ *  Optional prepass and shadow caches are swept alongside the forward cache. */
 EPIX_EXPORT template <typename M>
 void sweep_entities_needing_specialization(
     ecs::ResMut<EntitySpecializationTicks> entity_specialization_ticks,
     app::Extract<ecs::RemovedComponents<MeshMaterial3d<M>>> removed_mesh_material_components,
     ecs::ResMut<SpecializedMaterialPipelineCache> specialized_material_pipeline_cache,
+    std::optional<ecs::ResMut<SpecializedPrepassMaterialPipelineCache>> prepass_cache,
+    std::optional<ecs::ResMut<SpecializedShadowMaterialPipelineCache>> shadow_cache,
     ecs::Res<RenderMaterialInstances> render_material_instances,
     ecs::Query<ecs::Item<const render::view::ExtractedView&>> views) {
     for (const ecs::Entity entity : removed_mesh_material_components.read()) {
@@ -592,6 +651,14 @@ void sweep_entities_needing_specialization(
             const auto cache = specialized_material_pipeline_cache->map.find(view.retained_view_entity);
             if (cache != specialized_material_pipeline_cache->map.end()) {
                 cache->second.map.erase(main_entity);
+            }
+            if (prepass_cache) {
+                const auto cache = (*prepass_cache)->map.find(view.retained_view_entity);
+                if (cache != (*prepass_cache)->map.end()) cache->second.map.erase(main_entity);
+            }
+            if (shadow_cache) {
+                const auto cache = (*shadow_cache)->map.find(view.retained_view_entity);
+                if (cache != (*shadow_cache)->map.end()) cache->second.map.erase(main_entity);
             }
         }
     }

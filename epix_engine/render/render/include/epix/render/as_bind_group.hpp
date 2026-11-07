@@ -1,12 +1,14 @@
 #pragma once
 
 #ifndef EPIX_CXX_MODULE
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <epix/common.hpp>
 #include <epix/ecs.hpp>
 #include <expected>
 #include <format>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
@@ -30,65 +32,15 @@ namespace epix::render::render_resource {
  * - `Data`      - associated data carried by the prepared bind group.
  * - `Param`     - system-param tuple of resources needed to build the group.
  * - `label()`   - stable label for the layout and bind group.
- * - `layout_entries()`  - raw declared layout entries, in binding order.
- * - `unprepared_bind_group(device, layout, component, param)` - owns the
- *   resources. The free `as_bind_group()` helper materializes them by default.
+ * - `layout_entries(device, force_no_bindless)` - device-selected entries.
+ * - `unprepared_bind_group(device, layout, component, param, force_no_bindless)` - owns the
+ *   resources.
+ * - `as_bind_group(device, layout, component, param)` - prepared factory. Inherit
+ *   `AsBindGroupBase` for the native default or supply a direct implementation.
  * @tparam C The component type.
  */
 EPIX_EXPORT template <typename C>
 struct AsBindGroup;
-
-/** @brief The bindless members Bevy's `AsBindGroup` derive generates for a type that opts in
- * (Bevy `bevy_render/macros/src/as_bind_group.rs:955-1040`), as defaults a type inherits.
- *
- * Bevy's derive emits these per type, only for one marked bindless, and bakes the type's two
- * counts into the generated `bindless_supported` - so its callers pass only the device. A C++
- * full specialization of `AsBindGroup` cannot inherit members from the primary template, so
- * the defaults live here and a type inherits this alongside its specialization. A type that
- * opts in hides `bindless_supported` with a one-argument overload calling the counted one
- * with its own values.
- *
- * The name is this port's: Bevy has no such type, the members belonging to `AsBindGroup`
- * there. The base is the carrier C++ needs for the defaults. */
-EPIX_EXPORT struct AsBindGroupBase {
-    /** @brief How many slots this type's bindless slabs hold, or nothing when it is not
-     *  bindless. Bevy's derive supplies `Some(Auto)` or `Some(Custom(n))` for a type marked
-     *  `#[bindless]` and nothing for one that is not. */
-    [[nodiscard]] static std::optional<BindlessSlabResourceLimit> bindless_slot_count() { return std::nullopt; }
-
-    /** @brief This type's bindless resources, or nothing when it has none. */
-    [[nodiscard]] static std::optional<BindlessDescriptor> bindless_descriptor() { return std::nullopt; }
-
-    /** @brief Whether the device can support this type's bindless arrays.
-     *
-     *  Bevy's derive bakes the type's two counts into the generated method, so its callers
-     *  pass only the device; a type that opts in hides this with an overload that calls the
-     *  counted one below with its own values. The default answers for a type that never
-     *  opted in - which is also the only answer it will ever be asked for, since the one call
-     *  site is guarded by `bindless_slot_count`. */
-    [[nodiscard]] static bool bindless_supported(const wgpu::Device& device) {
-        (void)device;
-        return false;
-    }
-
-    /** @brief Whether the device can support a bindless array with @p bindless_count slots
-     *  holding @p sampler_binding_count sampler bindings - the derive's condition verbatim:
-     *  the buffer and texture binding-array features, storage buffers, and enough samplers
-     *  for every sampler binding in the array. Bevy's macro knows the two counts at compile
-     *  time; with no derive they are parameters. */
-    [[nodiscard]] static bool bindless_supported(const wgpu::Device& device,
-                                                 std::uint32_t sampler_binding_count,
-                                                 std::uint32_t bindless_count) {
-        if (!device.hasFeature(wgpu::FeatureName::eBufferBindingArray) ||
-            !device.hasFeature(wgpu::FeatureName::eTextureBindingArray)) {
-            return false;
-        }
-        wgpu::Limits limits;
-        if (device.getLimits(&limits) != wgpu::Status::eSuccess) return false;
-        return limits.maxStorageBuffersPerShaderStage > 0 &&
-               limits.maxSamplersPerShaderStage >= sampler_binding_count * bindless_count;
-    }
-};
 
 /** @brief The bind group cannot be generated yet. Retry on the next update
  * (Bevy `AsBindGroupError::RetryNextUpdate`). */
@@ -203,18 +155,21 @@ EPIX_EXPORT struct PreparedBindGroup {
     BindingResources bindings;
 };
 
-/** @brief Concept satisfied by valid `AsBindGroup` specializations. */
+namespace detail {
 EPIX_EXPORT template <typename C>
-concept AsBindGroupImpl = requires {
+concept AsBindGroupSource = requires {
     typename AsBindGroup<C>::Data;
     typename AsBindGroup<C>::Param;
+    requires ecs::system_param<typename AsBindGroup<C>::Param>;
     { AsBindGroup<C>::label() } -> std::convertible_to<std::string_view>;
-    { AsBindGroup<C>::layout_entries() } -> std::same_as<std::vector<wgpu::BindGroupLayoutEntry>>;
+    {
+        AsBindGroup<C>::layout_entries(std::declval<const wgpu::Device&>(), false)
+    } -> std::same_as<std::vector<wgpu::BindGroupLayoutEntry>>;
     { AsBindGroup<C>::bind_group_data(std::declval<const C&>()) } -> std::same_as<typename AsBindGroup<C>::Data>;
     {
         AsBindGroup<C>::unprepared_bind_group(std::declval<const wgpu::Device&>(),
                                               std::declval<const wgpu::BindGroupLayout&>(), std::declval<const C&>(),
-                                              std::declval<typename AsBindGroup<C>::Param&>())
+                                              std::declval<typename AsBindGroup<C>::Param&>(), false)
     } -> std::same_as<std::expected<UnpreparedBindGroup, AsBindGroupError>>;
     // The bindless surface, which Bevy's derive emits for every type deriving `AsBindGroup`.
     // Defaulted there, and a specialization cannot inherit the primary template's members,
@@ -223,6 +178,89 @@ concept AsBindGroupImpl = requires {
     { AsBindGroup<C>::bindless_descriptor() } -> std::same_as<std::optional<BindlessDescriptor>>;
     { AsBindGroup<C>::bindless_supported(std::declval<const wgpu::Device&>()) } -> std::same_as<bool>;
 };
+
+}  // namespace detail
+
+/** @brief The default members of Bevy's `AsBindGroup` trait, carried by
+ * a C++ specialization through inheritance.
+ *
+ * Bevy's derive emits these per type, only for one marked bindless, and bakes the type's two
+ * counts into the generated `bindless_supported` - so its callers pass only the device. A C++
+ * full specialization of `AsBindGroup` cannot inherit members from the primary template, so
+ * the defaults live here and the specialization inherits them. A type that
+ * opts in hides `bindless_supported` with a one-argument overload calling the counted one
+ * with its own values.
+ *
+ * The name is this port's: Bevy has no such type, the members belonging to `AsBindGroup`
+ * there. The base is the carrier C++ needs for the defaults. */
+EPIX_EXPORT struct AsBindGroupBase {
+    /** @brief How many slots this type's bindless slabs hold, or nothing when it is not
+     *  bindless. Bevy's derive supplies `Some(Auto)` or `Some(Custom(n))` for a type marked
+     *  `#[bindless]` and nothing for one that is not. */
+    [[nodiscard]] static std::optional<BindlessSlabResourceLimit> bindless_slot_count() { return std::nullopt; }
+
+    /** @brief This type's bindless resources, or nothing when it has none. */
+    [[nodiscard]] static std::optional<BindlessDescriptor> bindless_descriptor() { return std::nullopt; }
+
+    /** @brief Whether the device can support this type's bindless arrays.
+     *
+     *  Bevy's derive bakes the type's two counts into the generated method, so its callers
+     *  pass only the device; a type that opts in hides this with an overload that calls the
+     *  counted one below with its own values. The trait's default is true, not a
+     *  hardware query or an opt-in: a type still needs a bindless slot count.
+     *  Handwritten implementations may retain this default, as in native Bevy. */
+    [[nodiscard]] static bool bindless_supported(const wgpu::Device& device) {
+        (void)device;
+        return true;
+    }
+
+    /** @brief Whether the device can support a bindless array with @p bindless_count slots
+     *  holding @p sampler_binding_count sampler bindings - the derive's condition verbatim:
+     *  the buffer and texture binding-array features, storage buffers, and enough samplers
+     *  for every sampler binding in the array. Bevy's macro knows the two counts at compile
+     *  time; with no derive they are parameters. */
+    [[nodiscard]] static bool bindless_supported(const wgpu::Device& device,
+                                                 std::uint32_t sampler_binding_count,
+                                                 std::uint32_t bindless_count) {
+        if (!device.hasFeature(wgpu::FeatureName::eBufferBindingArray) ||
+            !device.hasFeature(wgpu::FeatureName::eTextureBindingArray)) {
+            return false;
+        }
+        wgpu::Limits limits;
+        if (device.getLimits(&limits) != wgpu::Status::eSuccess) return false;
+        return limits.maxStorageBuffersPerShaderStage > 0 &&
+               limits.maxSamplersPerShaderStage >= sampler_binding_count * bindless_count;
+    }
+
+    /** @brief Native AsBindGroup's default preparation. Specializations may
+     * hide this with their own prepared factory, including direct bind-group
+     * creation when unprepared_bind_group cannot describe the resources. */
+    template <typename C>
+        requires detail::AsBindGroupSource<C>
+    static std::expected<PreparedBindGroup, AsBindGroupError> as_bind_group(
+        const wgpu::Device& device, const wgpu::BindGroupLayout& layout,
+        const C& component, typename AsBindGroup<C>::Param& param);
+};
+
+/** @brief Complete native AsBindGroup contract, including the prepared
+ * factory that the default helper or consumer actually invokes. */
+EPIX_EXPORT template <typename C>
+concept AsBindGroupImpl = detail::AsBindGroupSource<C> && requires(
+    const wgpu::Device& device, const wgpu::BindGroupLayout& layout,
+    const C& component, typename AsBindGroup<C>::Param& param) {
+    { AsBindGroup<C>::as_bind_group(device, layout, component, param) }
+        -> std::same_as<std::expected<PreparedBindGroup, AsBindGroupError>>;
+};
+
+/** @brief The additional Clone/Eq/Hash bound used by material plugin pipeline
+ * keys. General AsBindGroup data deliberately need not satisfy this concept. */
+EPIX_EXPORT template <typename C>
+concept AsBindGroupDataKey = AsBindGroupImpl<C> &&
+    std::copy_constructible<typename AsBindGroup<C>::Data> &&
+    std::equality_comparable<typename AsBindGroup<C>::Data> &&
+    requires(const typename AsBindGroup<C>::Data& data) {
+        { std::hash<typename AsBindGroup<C>::Data>{}(data) } -> std::convertible_to<std::size_t>;
+    };
 
 /** @brief Create a bind group layout from the declared entries. */
 EPIX_EXPORT inline wgpu::BindGroupLayout create_bind_group_layout(const wgpu::Device& device,
@@ -245,20 +283,16 @@ EPIX_EXPORT inline wgpu::BindGroup create_bind_group(const wgpu::Device& device,
  * `AsBindGroup::bind_group_layout`). */
 EPIX_EXPORT template <AsBindGroupImpl C>
 wgpu::BindGroupLayout bind_group_layout(const wgpu::Device& device) {
-    const auto entries = AsBindGroup<C>::layout_entries();
+    const auto entries = AsBindGroup<C>::layout_entries(device, false);
     return create_bind_group_layout(device, entries, AsBindGroup<C>::label());
 }
 
-/** @brief Create a prepared bind group from a specialization's unprepared
- * owned resources (Bevy's default `AsBindGroup::as_bind_group`). A C++ free
- * function provides the default without forcing every specialization to
- * duplicate it. */
-EPIX_EXPORT template <AsBindGroupImpl C>
-std::expected<PreparedBindGroup, AsBindGroupError> as_bind_group(const wgpu::Device& device,
-                                                                 const wgpu::BindGroupLayout& layout,
-                                                                 const C& component,
-                                                                 typename AsBindGroup<C>::Param& param) {
-    auto unprepared = AsBindGroup<C>::unprepared_bind_group(device, layout, component, param);
+template <typename C>
+    requires detail::AsBindGroupSource<C>
+std::expected<PreparedBindGroup, AsBindGroupError> AsBindGroupBase::as_bind_group(
+    const wgpu::Device& device, const wgpu::BindGroupLayout& layout,
+    const C& component, typename AsBindGroup<C>::Param& param) {
+    auto unprepared = AsBindGroup<C>::unprepared_bind_group(device, layout, component, param, false);
     if (!unprepared) {
         return std::unexpected(std::move(unprepared.error()));
     }
@@ -270,6 +304,16 @@ std::expected<PreparedBindGroup, AsBindGroupError> as_bind_group(const wgpu::Dev
     prepared.bind_group = create_bind_group(device, layout, *entries, AsBindGroup<C>::label());
     prepared.bindings   = std::move(unprepared->bindings);
     return prepared;
+}
+
+/** @brief Dispatch the specialization's prepared factory, or the inherited
+ * native default. In particular, CreateBindGroupDirectly is not consumed by a
+ * default fallback when a specialization supplies its own as_bind_group. */
+EPIX_EXPORT template <AsBindGroupImpl C>
+std::expected<PreparedBindGroup, AsBindGroupError> as_bind_group(
+    const wgpu::Device& device, const wgpu::BindGroupLayout& layout,
+    const C& component, typename AsBindGroup<C>::Param& param) {
+    return AsBindGroup<C>::as_bind_group(device, layout, component, param);
 }
 
 }  // namespace epix::render::render_resource

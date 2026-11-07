@@ -159,7 +159,7 @@ struct AsBindGroup<epix::sprite_render::ColorMaterial> : AsBindGroupBase {
 
     static constexpr std::string_view label() { return "color_material"; }
 
-    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries() {
+    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries(const wgpu::Device&, bool) {
         const auto entries = BindGroupLayoutEntries<>::sequential(
             wgpu::ShaderStage::eVertex | wgpu::ShaderStage::eFragment,
             binding_types::uniform_buffer(
@@ -180,7 +180,7 @@ struct AsBindGroup<epix::sprite_render::ColorMaterial> : AsBindGroupBase {
         const wgpu::Device& device,
         const wgpu::BindGroupLayout& layout,
         const epix::sprite_render::ColorMaterial& material,
-        const Param& param) {
+        const Param& param, bool) {
         (void)layout;
         const auto& [images, fallback_image] = param;
 

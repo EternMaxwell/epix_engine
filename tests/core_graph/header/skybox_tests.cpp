@@ -5,6 +5,7 @@
 #include <epix/render.hpp>
 #include <epix/task.hpp>
 #include <epix/time.hpp>
+#include <epix/transform.hpp>
 #include <epix/window.hpp>
 #include <epix/core_graph/core3d.hpp>
 #include <gtest/gtest.h>
@@ -24,6 +25,7 @@ struct SkyboxTaskPoolInit {
 void add_skybox_test_prerequisites(epix::app::App& app) {
     app.add_events<epix::window::WindowClosed>();
     app.add_plugins(epix::time::TimePlugin{})
+        .add_plugins(epix::transform::TransformPlugin{})
         .add_plugins(epix::camera::CameraPlugin{})
         .add_plugins(epix::assets::AssetPlugin{})
         .add_plugins(epix::mesh::MeshPlugin{})

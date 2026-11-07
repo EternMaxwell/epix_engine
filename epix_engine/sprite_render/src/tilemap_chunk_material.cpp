@@ -147,7 +147,7 @@ epix::render::render_resource::AsBindGroup<epix::sprite_render::TilemapChunkMate
     const wgpu::Device& device,
     const wgpu::BindGroupLayout& layout,
     const epix::sprite_render::TilemapChunkMaterial& material,
-    const Param& param) {
+    const Param& param, bool) {
     (void)device;
     (void)layout;
     const auto& [images] = param;

@@ -96,6 +96,10 @@ void PbrPlugin::attach(epix::app::App& app) {
         // (`lib.rs:325`): the two together are what the lighting prepare consumes.
         render_app->get().add_systems(app::ScheduleInfo(render::ExtractSchedule),
                                       ecs::into(extract_lights).set_name("extract lights"));
+        // Shared across all typed material plugins, including the zero-type
+        // case (Bevy lib.rs:323-330). Early sweeps order themselves before it.
+        render_app->get().add_systems(app::ScheduleInfo(render::ExtractSchedule),
+                                      ecs::into(late_sweep_material_instances).set_name("late sweep material instances"));
         // The scene-wide ambient light has to exist in the render world before the prepare
         // reads it, and Bevy extracts it in the same schedule (`lib.rs:326`).
         render_app->get().add_systems(app::ScheduleInfo(render::ExtractSchedule),

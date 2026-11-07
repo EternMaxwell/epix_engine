@@ -43,6 +43,9 @@ struct ConsumerMaterial2d : sprite_render::Material2d<ConsumerMaterial2d> {
     static inline std::array<shader::ShaderRef, 2> references{};
     static inline int calls     = 0;
     static inline int seen_data = 0;
+    static inline bool direct_preparation = false;
+    static inline unsigned direct_calls = 0;
+    static inline unsigned unprepared_calls = 0;
     static inline sprite_render::Mesh2dPipelineKey seen_mesh_key{};
     static inline const mesh::MeshVertexBufferLayout* seen_layout = nullptr;
     static inline bool saw_material_defines                       = false;
@@ -54,6 +57,13 @@ struct ConsumerMaterial2d : sprite_render::Material2d<ConsumerMaterial2d> {
         const mesh::MeshVertexBufferLayoutRef&,
         sprite_render::Material2dKey<ConsumerMaterial2d>);
 };
+
+// Native RenderAsset preparation moves Data; only the material plugin needs
+// a clonable specialization key. Exercise preparation without that plugin.
+struct MoveOnlyDataMaterial2d : sprite_render::Material2d<MoveOnlyDataMaterial2d> {
+    int value = 73;
+    static inline const int* produced_data = nullptr;
+};
 }  // namespace
 
 template <>
@@ -61,16 +71,56 @@ struct epix::render::render_resource::AsBindGroup<ConsumerMaterial2d> : epix::re
     using Data  = int;
     using Param = std::tuple<>;
     static constexpr std::string_view label() { return "consumer material2d"; }
-    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries() { return {}; }
+    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries(const wgpu::Device&, bool) { return {}; }
     static Data bind_group_data(const ConsumerMaterial2d& material) { return material.variant; }
     static std::expected<epix::render::render_resource::UnpreparedBindGroup,
                          epix::render::render_resource::AsBindGroupError>
-    unprepared_bind_group(const wgpu::Device&, const wgpu::BindGroupLayout&, const ConsumerMaterial2d&, Param&) {
+    unprepared_bind_group(const wgpu::Device&, const wgpu::BindGroupLayout&, const ConsumerMaterial2d&, Param&, bool) {
+        ++ConsumerMaterial2d::unprepared_calls;
+        if (ConsumerMaterial2d::direct_preparation)
+            return std::unexpected(epix::render::render_resource::AsBindGroupError{
+                epix::render::render_resource::CreateBindGroupDirectly{}});
+        return epix::render::render_resource::UnpreparedBindGroup{};
+    }
+    static std::expected<epix::render::render_resource::PreparedBindGroup,
+                         epix::render::render_resource::AsBindGroupError>
+    as_bind_group(const wgpu::Device& device, const wgpu::BindGroupLayout& layout,
+                  const ConsumerMaterial2d& material, Param& param) {
+        namespace rr = epix::render::render_resource;
+        if (!ConsumerMaterial2d::direct_preparation)
+            return rr::AsBindGroupBase::as_bind_group(device, layout, material, param);
+        ++ConsumerMaterial2d::direct_calls;
+        rr::PreparedBindGroup prepared;
+        prepared.bind_group = rr::create_bind_group(device, layout, std::span<const wgpu::BindGroupEntry>{}, label());
+        return prepared;
+    }
+};
+
+template <>
+struct epix::render::render_resource::AsBindGroup<MoveOnlyDataMaterial2d>
+    : epix::render::render_resource::AsBindGroupBase {
+    using Data = std::unique_ptr<int>;
+    using Param = std::tuple<>;
+    static constexpr std::string_view label() { return "move-only material2d data"; }
+    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries(const wgpu::Device&, bool) { return {}; }
+    static Data bind_group_data(const MoveOnlyDataMaterial2d& material) {
+        auto data = std::make_unique<int>(material.value);
+        MoveOnlyDataMaterial2d::produced_data = data.get();
+        return data;
+    }
+    static std::expected<epix::render::render_resource::UnpreparedBindGroup,
+                         epix::render::render_resource::AsBindGroupError>
+    unprepared_bind_group(const wgpu::Device&, const wgpu::BindGroupLayout&,
+                          const MoveOnlyDataMaterial2d&, Param&, bool) {
         return epix::render::render_resource::UnpreparedBindGroup{};
     }
 };
 
 namespace {
+static_assert(sprite_render::Material2dImpl<MoveOnlyDataMaterial2d>);
+static_assert(!render::render_resource::AsBindGroupDataKey<MoveOnlyDataMaterial2d>);
+static_assert(!std::copy_constructible<render::render_resource::AsBindGroup<MoveOnlyDataMaterial2d>::Data>);
+
 std::expected<void, render::SpecializedMeshPipelineError> ConsumerMaterial2d::specialize(
     render::RenderPipelineDescriptor& descriptor,
     const mesh::MeshVertexBufferLayoutRef& layout,
@@ -122,6 +172,9 @@ class Material2dPipeline : public testing::Test {
     void SetUp() override {
         ConsumerMaterial2d::references           = {};
         ConsumerMaterial2d::calls                = 0;
+        ConsumerMaterial2d::direct_preparation   = false;
+        ConsumerMaterial2d::direct_calls         = 0;
+        ConsumerMaterial2d::unprepared_calls     = 0;
         ConsumerMaterial2d::seen_layout          = nullptr;
         ConsumerMaterial2d::saw_material_defines = false;
         ConsumerMaterial2d::saw_three_layouts    = false;
@@ -165,7 +218,10 @@ class Material2dPipeline : public testing::Test {
         render_app.run_schedule(render::RenderStartup);
     }
 
-    void TearDown() override { ConsumerMaterial2d::references = {}; }
+    void TearDown() override {
+        ConsumerMaterial2d::references = {};
+        ConsumerMaterial2d::direct_preparation = false;
+    }
 
     template <typename M>
     auto prepare(M material) -> std::optional<sprite_render::PreparedMaterial2d<M>> {
@@ -227,6 +283,38 @@ TEST_F(Material2dPipeline, StartupUsesDefaultShadersAndPreparationRetainsAssocia
     ASSERT_TRUE(prepared);
     EXPECT_EQ(prepared->key, 17);
     EXPECT_TRUE(prepared->bind_group);
+}
+
+TEST_F(Material2dPipeline, DirectPreparationOverrideIsUsedByTheActualRenderAsset) {
+    ConsumerMaterial2d::direct_preparation = true;
+    const auto prepared = prepare(ConsumerMaterial2d{.variant = 41});
+    ASSERT_TRUE(prepared);
+    EXPECT_TRUE(prepared->bind_group);
+    EXPECT_EQ(prepared->key, 41);
+    EXPECT_EQ(ConsumerMaterial2d::direct_calls, 1u);
+    EXPECT_EQ(ConsumerMaterial2d::unprepared_calls, 0u);
+}
+
+TEST_F(Material2dPipeline, GeneralRenderAssetPreparationMovesNoncopyableAssociatedData) {
+    assets::app_register_asset<MoveOnlyDataMaterial2d>(app);
+    auto& render_app = app.get_sub_app_mut(render::Render)->get();
+    render::phase::app_add_render_command<sprite_render::DrawMaterial2d<
+        MoveOnlyDataMaterial2d, epix::core_graph::core_2d::Opaque2D>>(render_app);
+    render::phase::app_add_render_command<sprite_render::DrawMaterial2d<
+        MoveOnlyDataMaterial2d, epix::core_graph::core_2d::AlphaMask2D>>(render_app);
+    render::phase::app_add_render_command<sprite_render::DrawMaterial2d<
+        MoveOnlyDataMaterial2d, epix::core_graph::core_2d::Transparent2D>>(render_app);
+    auto initialize = ecs::make_system_unique(sprite_render::init_material_2d_pipeline<MoveOnlyDataMaterial2d>);
+    initialize->initialize(*world);
+    ASSERT_TRUE(initialize->run({}, *world));
+    initialize->apply_deferred(*world);
+
+    const auto prepared = prepare(MoveOnlyDataMaterial2d{.value = 73});
+    ASSERT_TRUE(prepared);
+    ASSERT_TRUE(prepared->bind_group);
+    ASSERT_TRUE(prepared->key);
+    EXPECT_EQ(*prepared->key, 73);
+    EXPECT_EQ(prepared->key.get(), MoveOnlyDataMaterial2d::produced_data);
 }
 
 TEST_F(Material2dPipeline, InitializationRetainsBothShaderHandles) {

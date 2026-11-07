@@ -22,8 +22,8 @@ struct UserKey {
         return value == other.value;
     }
 };
-struct UserMaterial {};
-struct PlainMaterial {};
+struct UserMaterial : sprite_render::Material2d<UserMaterial> {};
+struct PlainMaterial : sprite_render::Material2d<PlainMaterial> {};
 }  // namespace
 
 template <>
@@ -33,14 +33,25 @@ struct std::hash<UserKey> {
         return std::hash<int>{}(key.value);
     }
 };
-template <>
-struct epix::render::render_resource::AsBindGroup<UserMaterial> {
-    using Data = UserKey;
+template <typename M, typename D>
+struct KeyTestBinding : epix::render::render_resource::AsBindGroupBase {
+    using Data = D;
+    using Param = std::tuple<>;
+    static constexpr std::string_view label() { return "material2d key contract"; }
+    static std::vector<wgpu::BindGroupLayoutEntry> layout_entries(const wgpu::Device&, bool) { return {}; }
+    static Data bind_group_data(const M&) { return {}; }
+    static std::expected<epix::render::render_resource::UnpreparedBindGroup,
+                         epix::render::render_resource::AsBindGroupError>
+    unprepared_bind_group(const wgpu::Device&, const wgpu::BindGroupLayout&, const M&, Param&, bool) {
+        return std::unexpected(epix::render::render_resource::AsBindGroupError{
+            epix::render::render_resource::RetryBindGroupNextUpdate{}});
+    }
 };
+
 template <>
-struct epix::render::render_resource::AsBindGroup<PlainMaterial> {
-    using Data = std::monostate;
-};
+struct epix::render::render_resource::AsBindGroup<UserMaterial> : KeyTestBinding<UserMaterial, UserKey> {};
+template <>
+struct epix::render::render_resource::AsBindGroup<PlainMaterial> : KeyTestBinding<PlainMaterial, std::monostate> {};
 
 namespace {
 using Key = sprite_render::Material2dKey<UserMaterial>;

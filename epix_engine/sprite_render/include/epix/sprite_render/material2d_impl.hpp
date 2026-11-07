@@ -29,7 +29,9 @@ inline std::optional<assets::Handle<shader::Shader>> load_material_shader(const 
 template <typename M>
 std::expected<epix::render::RenderPipelineDescriptor, epix::render::SpecializedMeshPipelineError>
 epix::sprite_render::Material2dPipeline<M>::specialize(const Material2dKey<M>& key,
-                                                       const mesh::MeshVertexBufferLayoutRef& layout) const {
+                                                       const mesh::MeshVertexBufferLayoutRef& layout) const
+    requires epix::sprite_render::Material2dImpl<M> &&
+             epix::render::render_resource::AsBindGroupDataKey<M> {
     // Bevy `SpecializedMeshPipeline for Material2dPipeline<M>`
     // (material.rs:446-477): specialize the mesh2d pipeline, then tell the
     // shader which slot the material occupies, apply the material's shader
@@ -55,6 +57,8 @@ epix::sprite_render::Material2dPipeline<M>::specialize(const Material2dKey<M>& k
 }
 
 template <typename M>
+    requires epix::sprite_render::Material2dImpl<M> &&
+             epix::render::render_resource::AsBindGroupDataKey<M>
 void epix::sprite_render::specialize_material2d_meshes(
     epix::ecs::Res<Material2dPipeline<M>> material2d_pipeline,
     epix::ecs::ResMut<epix::render::PipelineServer> pipeline_server,
@@ -133,6 +137,8 @@ void epix::sprite_render::specialize_material2d_meshes(
 }
 
 template <typename M>
+    requires epix::sprite_render::Material2dImpl<M> &&
+             epix::render::render_resource::AsBindGroupDataKey<M>
 void epix::sprite_render::queue_material2d_meshes(
     epix::ecs::Res<epix::render::RenderAssets<epix::render::mesh::RenderMesh>> render_meshes,
     epix::ecs::Res<epix::render::RenderAssets<PreparedMaterial2d<M>>> render_materials,
@@ -236,7 +242,9 @@ void epix::sprite_render::queue_material2d_meshes(
 }
 
 template <typename M>
-void epix::sprite_render::Material2dPlugin<M>::attach(epix::app::App& app) {
+    requires epix::sprite_render::Material2dImpl<M>
+void epix::sprite_render::Material2dPlugin<M>::attach(epix::app::App& app)
+    requires epix::render::render_resource::AsBindGroupDataKey<M> {
     // Bevy `Material2dPlugin::build`'s main-world half (material.rs:275-283):
     // `app.init_asset::<M>()` first, since every material is an `Asset`. Epix's
     // idiom for that is `assets::app_register_asset`, as `ShaderPlugin::attach`
@@ -254,7 +262,9 @@ void epix::sprite_render::Material2dPlugin<M>::attach(epix::app::App& app) {
 }
 
 template <typename M>
-void epix::sprite_render::Material2dPlugin<M>::ready(epix::app::App& app) {
+    requires epix::sprite_render::Material2dImpl<M>
+void epix::sprite_render::Material2dPlugin<M>::ready(epix::app::App& app)
+    requires epix::render::render_resource::AsBindGroupDataKey<M> {
     // Bevy `Material2dPlugin::build`'s render-world half (material.rs:285-316).
     auto render_app = app.get_sub_app_mut(epix::render::Render);
     if (!render_app) return;
@@ -299,6 +309,7 @@ void epix::sprite_render::Material2dPlugin<M>::ready(epix::app::App& app) {
 }
 
 template <typename M>
+    requires epix::sprite_render::Material2dImpl<M>
 void epix::sprite_render::extract_mesh_materials_2d(
     epix::ecs::ResMut<RenderMaterial2dInstances<M>> material_instances,
     epix::app::Extract<epix::ecs::Query<
@@ -325,6 +336,7 @@ void epix::sprite_render::extract_mesh_materials_2d(
 }
 
 template <typename M>
+    requires epix::sprite_render::Material2dImpl<M>
 void epix::sprite_render::check_entities_needing_specialization(
     epix::ecs::Query<epix::ecs::Item<epix::ecs::Entity>,
                      epix::ecs::Filter<epix::ecs::Or<epix::ecs::Modified<epix::mesh::Mesh2d>,
@@ -341,6 +353,7 @@ void epix::sprite_render::check_entities_needing_specialization(
 }
 
 template <typename M>
+    requires epix::sprite_render::Material2dImpl<M>
 void epix::sprite_render::extract_entities_needs_specialization(
     epix::app::Extract<epix::ecs::Res<EntitiesNeedingSpecialization<M>>> entities_needing_specialization,
     epix::ecs::ResMut<EntitySpecializationTickPair<M>> entity_specialization_ticks,
@@ -367,17 +380,17 @@ void epix::sprite_render::extract_entities_needs_specialization(
 }
 
 template <typename M>
+    requires epix::sprite_render::Material2dImpl<M>
 void epix::sprite_render::init_material_2d_pipeline(epix::ecs::Commands commands,
                                                     epix::ecs::Res<wgpu::Device> device,
                                                     epix::ecs::Res<epix::assets::AssetServer> asset_server,
                                                     epix::ecs::Res<Mesh2dPipeline> mesh2d_pipeline) {
     // Bevy `init_material_2d_pipeline` (material.rs:480-500).
-    (void)device;
     commands.insert_resource(Material2dPipeline<M>{
         .mesh2d_pipeline   = mesh2d_pipeline.get(),
         .material2d_layout = epix::render::BindGroupLayoutDescriptor()
                                  .set_label(std::string(epix::render::render_resource::AsBindGroup<M>::label()))
-                                 .set_entries(epix::render::render_resource::AsBindGroup<M>::layout_entries()),
+                                 .set_entries(epix::render::render_resource::AsBindGroup<M>::layout_entries(device.get(), false)),
         .vertex_shader     = detail::load_material_shader(M::vertex_shader(), asset_server.get()),
         .fragment_shader   = detail::load_material_shader(M::fragment_shader(), asset_server.get()),
     });
