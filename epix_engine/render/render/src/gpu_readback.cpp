@@ -4,6 +4,8 @@
 #include <epix/render.hpp>
 #include <string_view>
 
+#include "texture_upload.hpp"
+
 using namespace epix::ecs;
 using namespace epix::app;
 using namespace epix::render;
@@ -73,72 +75,24 @@ std::uint32_t get_aligned_size(const wgpu::Extent3D& extent, std::uint32_t pixel
 }
 
 std::uint32_t texture_format_pixel_size(wgpu::TextureFormat format) {
-    switch (format) {
-        case wgpu::TextureFormat::eR8Unorm:
-        case wgpu::TextureFormat::eR8Snorm:
-        case wgpu::TextureFormat::eR8Uint:
-        case wgpu::TextureFormat::eR8Sint:
-            return 1;
-        case wgpu::TextureFormat::eR16Uint:
-        case wgpu::TextureFormat::eR16Sint:
-        case wgpu::TextureFormat::eR16Float:
-        case wgpu::TextureFormat::eRG8Unorm:
-        case wgpu::TextureFormat::eRG8Snorm:
-        case wgpu::TextureFormat::eRG8Uint:
-        case wgpu::TextureFormat::eRG8Sint:
-            return 2;
-        case wgpu::TextureFormat::eR32Uint:
-        case wgpu::TextureFormat::eR32Sint:
-        case wgpu::TextureFormat::eR32Float:
-        case wgpu::TextureFormat::eRG16Uint:
-        case wgpu::TextureFormat::eRG16Sint:
-        case wgpu::TextureFormat::eRG16Float:
-        case wgpu::TextureFormat::eRGBA8Unorm:
-        case wgpu::TextureFormat::eRGBA8UnormSrgb:
-        case wgpu::TextureFormat::eRGBA8Snorm:
-        case wgpu::TextureFormat::eRGBA8Uint:
-        case wgpu::TextureFormat::eRGBA8Sint:
-        case wgpu::TextureFormat::eBGRA8Unorm:
-        case wgpu::TextureFormat::eBGRA8UnormSrgb:
-        case wgpu::TextureFormat::eRGB10A2Uint:
-        case wgpu::TextureFormat::eRGB10A2Unorm:
-        case wgpu::TextureFormat::eRG11B10Ufloat:
-            return 4;
-        case wgpu::TextureFormat::eRG32Uint:
-        case wgpu::TextureFormat::eRG32Sint:
-        case wgpu::TextureFormat::eRG32Float:
-        case wgpu::TextureFormat::eRGBA16Uint:
-        case wgpu::TextureFormat::eRGBA16Sint:
-        case wgpu::TextureFormat::eRGBA16Float:
-            return 8;
-        case wgpu::TextureFormat::eRGBA32Uint:
-        case wgpu::TextureFormat::eRGBA32Sint:
-        case wgpu::TextureFormat::eRGBA32Float:
-            return 16;
-        default:
-            return 0;  // compressed or unknown formats
-    }
+    // Bevy's prepare_buffers uses Image's pixel_size operation. Preserve its
+    // compressed-format error (skip) and no-all-aspect-size panic (exception).
+    return static_cast<std::uint32_t>(epix::image::texture_format_pixel_size(format).value_or(0));
 }
 
 wgpu::TexelCopyBufferLayout layout_data(const wgpu::Extent3D& extent, wgpu::TextureFormat format) {
-    // Bevy (`gpu_readback.rs:387-414`): `bytes_per_row` is only required when the
-    // copy is not tightly packed (height > 1 or multiple layers), and it is left
-    // **unset** when the format reports no pixel size at all - `pixel_size()` is
-    // `Err` for every block-compressed format, which is the case that produced
-    // Bevy's `None`. This API spells "unset" as the default 0, so the value is only
-    // written when there is a size to write.
+    // Bevy gpu_readback.rs:387-414 leaves both optional strides unset until
+    // needed. The C API's unset stride is WGPU_COPY_STRIDE_UNDEFINED, not0.
+    // A single-row copy does not evaluate pixel_size at all.
     wgpu::TexelCopyBufferLayout layout;
-    const std::uint32_t pixel_size = texture_format_pixel_size(format);
-    if ((extent.height > 1 || extent.depthOrArrayLayers > 1) && pixel_size != 0) {
-        layout.setBytesPerRow(align_byte_size(extent.width * pixel_size));
+    if (extent.height > 1 || extent.depthOrArrayLayers > 1) {
+        const auto pixel_size = texture_format_pixel_size(format);
+        if (pixel_size != 0) layout.setBytesPerRow(align_byte_size(extent.width * pixel_size));
     }
     if (extent.depthOrArrayLayers > 1) {
-        // Bevy divides by the format's `block_dimensions().1`, which is 1 for every
-        // format this path can see: the readback sources are `GpuImage`s, and the
-        // image module refuses block-compressed formats outright
-        // (`texture_format_pixel_size` returns `UnsupportedTextureFormat`,
-        // `epix_engine/image/include/epix/image/image.hpp:208-220`).
-        layout.setRowsPerImage(extent.height);
+        // The producer skips compressed images, but this general helper still
+        // reports rows in blocks, matching native layout_data for every format.
+        layout.setRowsPerImage(extent.height / detail::texture_copy_block(format).height);
     }
     return layout;
 }

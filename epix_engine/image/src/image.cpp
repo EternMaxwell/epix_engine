@@ -184,7 +184,7 @@ wgpu::AddressMode address_mode_cast(ImageAddressMode mode) noexcept {
             // instead of being silently downgraded to edge clamping. Bevy maps it the
             // same way, and the device requests every feature the adapter supports, so
             // where `AddressModeClampToBorder` is available the sampler is valid. The
-            // border *colour* is still dropped: the bindings have no field for it.
+            // border colour is carried separately by SamplerDescriptorExtras.
             return wgpu::AddressMode::eClampToBorder;
         default:
             return wgpu::AddressMode::eClampToEdge;
@@ -197,6 +197,21 @@ wgpu::FilterMode filter_mode_cast(ImageFilterMode mode) noexcept {
 
 wgpu::MipmapFilterMode mipmap_filter_mode_cast(ImageFilterMode mode) noexcept {
     return mode == ImageFilterMode::Linear ? wgpu::MipmapFilterMode::eLinear : wgpu::MipmapFilterMode::eNearest;
+}
+
+wgpu::SamplerBorderColor border_color_cast(ImageSamplerBorderColor color) noexcept {
+    switch (color) {
+        case ImageSamplerBorderColor::TransparentBlack:
+            return wgpu::SamplerBorderColor::eTransparentBlack;
+        case ImageSamplerBorderColor::OpaqueBlack:
+            return wgpu::SamplerBorderColor::eOpaqueBlack;
+        case ImageSamplerBorderColor::OpaqueWhite:
+            return wgpu::SamplerBorderColor::eOpaqueWhite;
+        case ImageSamplerBorderColor::Zero:
+            return wgpu::SamplerBorderColor::eZero;
+        default:
+            return wgpu::SamplerBorderColor::eTransparentBlack;
+    }
 }
 
 wgpu::CompareFunction compare_function_cast(ImageCompareFunction function) noexcept {
@@ -293,6 +308,7 @@ std::uint8_t texture_format_components(wgpu::TextureFormat format) noexcept {
         case wgpu::TextureFormat::eR8Uint:
         case wgpu::TextureFormat::eR8Sint:
         case wgpu::TextureFormat::eR16Unorm:
+        case wgpu::TextureFormat::eR16Snorm:
         case wgpu::TextureFormat::eR16Uint:
         case wgpu::TextureFormat::eR16Sint:
         case wgpu::TextureFormat::eR16Float:
@@ -313,6 +329,7 @@ std::uint8_t texture_format_components(wgpu::TextureFormat format) noexcept {
         case wgpu::TextureFormat::eRG8Uint:
         case wgpu::TextureFormat::eRG8Sint:
         case wgpu::TextureFormat::eRG16Unorm:
+        case wgpu::TextureFormat::eRG16Snorm:
         case wgpu::TextureFormat::eRG16Uint:
         case wgpu::TextureFormat::eRG16Sint:
         case wgpu::TextureFormat::eRG16Float:
@@ -327,6 +344,8 @@ std::uint8_t texture_format_components(wgpu::TextureFormat format) noexcept {
         case wgpu::TextureFormat::eEACRG11Snorm:
             return 2;
         case wgpu::TextureFormat::eRGB9E5Ufloat:
+        case wgpu::TextureFormat::eNV12:
+        case wgpu::TextureFormat::eP010:
         case wgpu::TextureFormat::eRG11B10Ufloat:
         case wgpu::TextureFormat::eBC6HRGBUfloat:
         case wgpu::TextureFormat::eBC6HRGBFloat:
@@ -341,6 +360,7 @@ std::uint8_t texture_format_components(wgpu::TextureFormat format) noexcept {
         case wgpu::TextureFormat::eBGRA8Unorm:
         case wgpu::TextureFormat::eBGRA8UnormSrgb:
         case wgpu::TextureFormat::eRGBA16Unorm:
+        case wgpu::TextureFormat::eRGBA16Snorm:
         case wgpu::TextureFormat::eRGBA16Uint:
         case wgpu::TextureFormat::eRGBA16Sint:
         case wgpu::TextureFormat::eRGBA16Float:
@@ -415,6 +435,7 @@ std::expected<std::size_t, TextureAccessError> texture_format_pixel_size(wgpu::T
         case wgpu::TextureFormat::eRG8Uint:
         case wgpu::TextureFormat::eRG8Sint:
         case wgpu::TextureFormat::eR16Unorm:
+        case wgpu::TextureFormat::eR16Snorm:
         case wgpu::TextureFormat::eR16Uint:
         case wgpu::TextureFormat::eR16Sint:
         case wgpu::TextureFormat::eR16Float:
@@ -428,6 +449,7 @@ std::expected<std::size_t, TextureAccessError> texture_format_pixel_size(wgpu::T
         case wgpu::TextureFormat::eBGRA8Unorm:
         case wgpu::TextureFormat::eBGRA8UnormSrgb:
         case wgpu::TextureFormat::eRG16Unorm:
+        case wgpu::TextureFormat::eRG16Snorm:
         case wgpu::TextureFormat::eRG16Uint:
         case wgpu::TextureFormat::eRG16Sint:
         case wgpu::TextureFormat::eRG16Float:
@@ -441,6 +463,7 @@ std::expected<std::size_t, TextureAccessError> texture_format_pixel_size(wgpu::T
         case wgpu::TextureFormat::eDepth32Float:
             return 4;
         case wgpu::TextureFormat::eRGBA16Unorm:
+        case wgpu::TextureFormat::eRGBA16Snorm:
         case wgpu::TextureFormat::eRGBA16Uint:
         case wgpu::TextureFormat::eRGBA16Sint:
         case wgpu::TextureFormat::eRGBA16Float:
@@ -458,6 +481,8 @@ std::expected<std::size_t, TextureAccessError> texture_format_pixel_size(wgpu::T
         case wgpu::TextureFormat::eDepth24Plus:
         case wgpu::TextureFormat::eDepth24PlusStencil8:
         case wgpu::TextureFormat::eDepth32FloatStencil8:
+        case wgpu::TextureFormat::eNV12:
+        case wgpu::TextureFormat::eP010:
             throw std::runtime_error("called `Option::unwrap()` on a `None` value");
 
         default:
@@ -684,6 +709,65 @@ Image Image::transparent() {
     return image;
 }
 
+Image Image::default_uninit() {
+    return Image{{1, 1, 1}, wgpu::TextureDimension::e2D, wgpu::TextureFormat::eRGBA8UnormSrgb,
+                 static_cast<assets::RenderAssetUsages>(assets::MAIN_WORLD | assets::RENDER_WORLD)};
+}
+
+Image Image::new_fill(wgpu::Extent3D size,
+                      wgpu::TextureDimension dimension,
+                      std::span<const std::byte> pixel,
+                      wgpu::TextureFormat format,
+                      assets::RenderAssetUsages asset_usage) {
+    Image image{size, dimension, format, asset_usage};
+    if (const auto pixel_size = texture_format_pixel_size(format); pixel_size && *pixel_size > 0) {
+        const std::size_t byte_length =
+            *pixel_size * static_cast<std::size_t>(size.width) * size.height * size.depthOrArrayLayers;
+#ifndef NDEBUG
+        if (pixel.size() % *pixel_size != 0) {
+            throw std::invalid_argument(
+                "Must not have incomplete pixel data (pixel size is " + std::to_string(*pixel_size) + "B).");
+        }
+        if (pixel.size() > byte_length) {
+            throw std::invalid_argument(
+                "Fill data must fit within pixel buffer (expected " + std::to_string(byte_length) + "B).");
+        }
+#endif
+        if (!pixel.empty()) {
+            image.data.resize(byte_length);
+            for (std::size_t offset = 0; offset < byte_length;) {
+                const auto count = std::min(pixel.size(), byte_length - offset);
+                std::copy_n(pixel.begin(), count, image.data.begin() + offset);
+                offset += count;
+            }
+        }
+        image.m_has_data = true;
+    }
+    return image;
+}
+
+Image Image::new_target_texture(std::uint32_t width,
+                                std::uint32_t height,
+                                wgpu::TextureFormat format,
+                                std::optional<wgpu::TextureFormat> view_format) {
+    const auto pixel_size = texture_format_pixel_size(format);
+    if (!pixel_size) {
+        throw std::invalid_argument("Failed to create Image: can't get pixel size for this TextureFormat");
+    }
+    Image image{{width, height, 1}, wgpu::TextureDimension::e2D, format,
+                static_cast<assets::RenderAssetUsages>(assets::MAIN_WORLD | assets::RENDER_WORLD)};
+    image.texture_descriptor.usage = static_cast<wgpu::TextureUsage>(
+        wgpu::TextureUsage::eTextureBinding | wgpu::TextureUsage::eCopyDst | wgpu::TextureUsage::eRenderAttachment);
+    if (view_format) {
+        image.texture_descriptor.setViewFormats(srgb_view_formats(format));
+        image.texture_view_descriptor = wgpu::TextureViewDescriptor{}.setFormat(*view_format);
+    }
+    image.data.assign(*pixel_size * static_cast<std::size_t>(width) * height, std::byte{0});
+    image.m_has_data       = true;
+    image.m_copy_on_resize = true;
+    return image;
+}
+
 Image Image::take_data() {
     Image extracted;
     extracted.texture_descriptor      = texture_descriptor;
@@ -720,6 +804,9 @@ wgpu::SamplerDescriptor ImageSamplerDescriptor::as_wgpu() const noexcept {
         .setLodMaxClamp(lod_max_clamp)
         .setMaxAnisotropy(anisotropy_clamp);
     if (compare.has_value()) out.setCompare(compare_function_cast(*compare));
+    if (border_color.has_value()) {
+        out.setNextInChain(wgpu::SamplerDescriptorExtras().setSamplerBorderColor(border_color_cast(*border_color)));
+    }
     return out;
 }
 
@@ -745,7 +832,7 @@ float Image::aspect_ratio() const {
 
 bool Image::is_compressed() const noexcept { return is_compressed_texture_format(texture_descriptor.format); }
 
-std::optional<std::size_t> Image::pixel_data_offset(const glm::uvec3& coords) const noexcept {
+std::optional<std::size_t> Image::pixel_data_offset(const glm::uvec3& coords) const {
     const auto pixel_size = texture_format_pixel_size(texture_descriptor.format);
     if (!pixel_size) return std::nullopt;
     if (texture_descriptor.dimension == wgpu::TextureDimension::e1D) {
@@ -810,7 +897,9 @@ void Image::resize_in_place(const wgpu::Extent3D& new_size) {
         for (std::size_t y = 0; y < copy_height; ++y) {
             const std::size_t old_offset = z * old_layer_stride + y * old_row_stride;
             const std::size_t new_offset = z * new_layer_stride + y * new_row_stride;
-            if (old_offset + copy_bytes > data.size()) break;
+            if (old_offset > data.size() || copy_bytes > data.size() - old_offset) {
+                throw std::out_of_range("Image::resize_in_place source row exceeds the initialized payload");
+            }
             std::copy_n(data.begin() + static_cast<std::ptrdiff_t>(old_offset), static_cast<std::ptrdiff_t>(copy_bytes),
                         resized.begin() + static_cast<std::ptrdiff_t>(new_offset));
         }
@@ -834,35 +923,50 @@ std::expected<void, TextureReinterpretationError> Image::reinterpret_stacked_2d_
     return reinterpret_size(wgpu::Extent3D{width(), height() / layers, layers});
 }
 
-std::optional<std::span<const std::byte>> Image::pixel_bytes(const glm::uvec3& coords) const noexcept {
+std::optional<std::span<const std::byte>> Image::pixel_bytes(const glm::uvec3& coords) const {
+    const auto pixel_size = texture_format_pixel_size(texture_descriptor.format);
+    if (!pixel_size || !m_has_data) return std::nullopt;
     const auto offset = pixel_data_offset(coords);
     if (!offset) return std::nullopt;
-    const auto pixel_size = texture_format_pixel_size(texture_descriptor.format);
-    if (!pixel_size || *offset + *pixel_size > data.size()) return std::nullopt;
+    if (*offset > data.size() || *pixel_size > data.size() - *offset) {
+        throw std::out_of_range("Image::pixel_bytes range exceeds the initialized payload");
+    }
     return std::span<const std::byte>(data.data() + *offset, *pixel_size);
 }
 
-std::optional<std::span<std::byte>> Image::pixel_bytes_mut(const glm::uvec3& coords) noexcept {
+std::optional<std::span<std::byte>> Image::pixel_bytes_mut(const glm::uvec3& coords) {
+    const auto pixel_size = texture_format_pixel_size(texture_descriptor.format);
+    if (!pixel_size || !m_has_data) return std::nullopt;
     const auto offset = pixel_data_offset(coords);
     if (!offset) return std::nullopt;
-    const auto pixel_size = texture_format_pixel_size(texture_descriptor.format);
-    if (!pixel_size || *offset + *pixel_size > data.size()) return std::nullopt;
+    if (*offset > data.size() || *pixel_size > data.size() - *offset) {
+        throw std::out_of_range("Image::pixel_bytes_mut range exceeds the initialized payload");
+    }
     return std::span<std::byte>(data.data() + *offset, *pixel_size);
 }
 
 void Image::clear(std::span<const std::byte> pixel) {
     const auto pixel_size = texture_format_pixel_size(texture_descriptor.format);
-    if (!pixel_size || *pixel_size == 0 || !m_has_data) return;
-    // Rust's `copy_from_slice` panics unless the supplied slice is exactly one texel.
-    // Throwing avoids an unchecked C++ copy while preserving that precondition.
-    if (pixel.size() != *pixel_size) {
-        throw std::invalid_argument("Image::clear requires exactly one complete pixel");
+    if (!pixel_size || *pixel_size == 0) return;
+#ifndef NDEBUG
+    if (pixel.size() % *pixel_size != 0) {
+        throw std::invalid_argument("Image::clear requires complete pixel pattern data");
     }
-    if (data.size() % *pixel_size != 0) {
-        throw std::invalid_argument("Image::clear cannot fill an incomplete trailing pixel");
+    const std::size_t byte_len = *pixel_size * static_cast<std::size_t>(width()) * height() * depth_or_layers();
+    if (pixel.size() > byte_len) {
+        throw std::invalid_argument("Image::clear pattern must fit within the declared image buffer");
     }
-    for (std::size_t offset = 0; offset + *pixel_size <= data.size(); offset += *pixel_size) {
+#endif
+    if (!m_has_data) return;
+    // Native chunks_mut/copy_from_slice checks each chunk when it is reached.
+    // A short final chunk must not suppress writes to preceding complete chunks.
+    for (std::size_t offset = 0; offset < data.size();) {
+        const auto chunk_size = std::min(*pixel_size, data.size() - offset);
+        if (chunk_size != pixel.size()) {
+            throw std::invalid_argument("Image::clear source and target chunk lengths differ");
+        }
         std::copy(pixel.begin(), pixel.end(), data.begin() + static_cast<std::ptrdiff_t>(offset));
+        offset += chunk_size;
     }
 }
 

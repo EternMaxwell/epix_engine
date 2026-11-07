@@ -212,8 +212,8 @@ EPIX_EXPORT EPIX_API std::string to_string(const TextureAccessError& error);
  * Bevy implements this on `wgpu::TextureFormat` through `block_dimensions()` and
  * `block_copy_size(None)`: any format whose block dimensions are not `(1, 1)` is
  * rejected, which is every BC/ETC2/ASTC format, and the rest report their
- * per-pixel byte size. Three formats that WebGPU defines without a copy size
- * (`Depth24Plus`, `Depth24PlusStencil8` and `Depth32FloatStencil8`) hit Bevy's
+ * per-pixel byte size. Formats without an all-aspect copy size (`Depth24Plus`,
+ * `Depth24PlusStencil8`, `Depth32FloatStencil8`, `NV12` and `P010`) hit Bevy's
  * `Option::unwrap()` on `None` and panic; Epix throws `std::runtime_error` with
  * the same message. */
 EPIX_EXPORT EPIX_API std::expected<std::size_t, TextureAccessError> texture_format_pixel_size(
@@ -222,7 +222,7 @@ EPIX_EXPORT EPIX_API std::expected<std::size_t, TextureAccessError> texture_form
 /** @brief The number of components one texel of `format` carries (wgpu-types
  * `TextureFormat::components`).
  *
- * The `aspect`-dependent formats (`Depth24PlusStencil8`, `Depth32FloatStencil8`) report the
+ * The `aspect`-dependent formats (`Depth24PlusStencil8`, `Depth32FloatStencil8`, `NV12`, `P010`) report the
  * `TextureAspect::All` count, which is what wgpu-types' `components()` forwards to
  * `components_with_aspect`. Formats WebGPU names but `wgpu-types` does not (`eUndefined`,
  * `eForce32`) report 0. */
@@ -463,6 +463,9 @@ EPIX_EXPORT enum class ImageSamplerBorderColor {
     OpaqueBlack,
     /** @brief RGBA color [1, 1, 1, 1]. */
     OpaqueWhite,
+    /** @brief Requires AddressModeClampToZero. Metal textures without alpha use
+     * opaque black; otherwise this behaves as transparent black. */
+    Zero,
 };
 
 /** @brief Sampler configuration for an image (Bevy `ImageSamplerDescriptor`,
@@ -865,6 +868,27 @@ EPIX_EXPORT class EPIX_API Image {
      * `Image::transparent`). */
     static Image transparent();
 
+    /** @brief Create Bevy's uninitialized 1x1x1 default image. */
+    static Image default_uninit();
+
+    /** @brief Fill an image by cycling a complete-texel byte pattern (Bevy
+     * `Image::new_fill`). Empty input produces present-but-empty data. Unknown
+     * pixel sizes leave data absent. Debug builds reject partial texels and a
+     * pattern larger than the destination; release builds cycle/truncate it. */
+    static Image new_fill(wgpu::Extent3D size,
+                          wgpu::TextureDimension dimension,
+                          std::span<const std::byte> pixel,
+                          wgpu::TextureFormat format,
+                          assets::RenderAssetUsages asset_usage);
+
+    /** @brief Create a zero-filled 2D render target (Bevy
+     * `Image::new_target_texture`). Enables copy-on-resize and optionally selects
+     * a view format. Throws std::invalid_argument if the pixel size is unknown. */
+    static Image new_target_texture(std::uint32_t width,
+                                    std::uint32_t height,
+                                    wgpu::TextureFormat format,
+                                    std::optional<wgpu::TextureFormat> view_format = std::nullopt);
+
     /** @brief Create a zero-initialized image with the given type and
      * dimensions.
      * @param type Image dimension type.
@@ -1192,7 +1216,9 @@ EPIX_EXPORT class EPIX_API Image {
     std::expected<void, TextureReinterpretationError> reinterpret_size(const wgpu::Extent3D& new_size);
 
     /** @brief Resizes the image keeping pixel data anchored at the top-left,
-     * growing with zeros or clipping (Bevy `Image::resize_in_place`). */
+     * growing with zeros or clipping (Bevy `Image::resize_in_place`).
+     * @throws std::out_of_range If a copied row exceeds the initialized payload.
+     * The descriptor is updated first; the original payload is retained on failure. */
     void resize_in_place(const wgpu::Extent3D& new_size);
 
     /** @brief Reinterprets a vertically stacked 2D image as a 2D array texture
@@ -1205,20 +1231,25 @@ EPIX_EXPORT class EPIX_API Image {
 
     /** @brief The byte offset of the given pixel, or `std::nullopt` when the
      * coordinates are outside the image or the format has no known pixel size
-     * (Bevy `Image::pixel_data_offset`). */
-    std::optional<std::size_t> pixel_data_offset(const glm::uvec3& coords) const noexcept;
+     * (Bevy `Image::pixel_data_offset`). Formats without an all-aspect copy size
+     * propagate Image's runtime_error translation of the native unwrap panic. */
+    std::optional<std::size_t> pixel_data_offset(const glm::uvec3& coords) const;
 
     // ─── Bevy `Image` pixel access surface (I3) ────────────────────────────────────────────────
 
     /** @brief The raw bytes of one pixel, or `std::nullopt` when the coordinates
      * are outside the image or the format has no known pixel size (Bevy
-     * `Image::pixel_bytes`). */
-    std::optional<std::span<const std::byte>> pixel_bytes(const glm::uvec3& coords) const noexcept;
-    /** @brief Mutable raw bytes of one pixel (Bevy `Image::pixel_bytes_mut`). */
-    std::optional<std::span<std::byte>> pixel_bytes_mut(const glm::uvec3& coords) noexcept;
+     * `Image::pixel_bytes`). Absent data returns nullopt; initialized short data
+     * throws out_of_range. Format errors are evaluated before data absence. */
+    std::optional<std::span<const std::byte>> pixel_bytes(const glm::uvec3& coords) const;
+    /** @brief Mutable raw bytes with the same bounds/format contract as pixel_bytes
+     * (Bevy `Image::pixel_bytes_mut`). */
+    std::optional<std::span<std::byte>> pixel_bytes_mut(const glm::uvec3& coords);
 
-    /** @brief Overwrite every pixel with one complete format-sized `pixel`
-     * (Bevy `Image::clear`). */
+    /** @brief Overwrite initialized data in format-sized chunks (Bevy `Image::clear`).
+     * A mismatched chunk throws invalid_argument after any preceding chunks have
+     * been written. Empty data has no chunks. Debug builds also check the native
+     * pattern-size preconditions before accessing the optional payload. */
     void clear(std::span<const std::byte> pixel);
 
     /** @brief Read a pixel as a `Color` (Bevy `Image::get_color_at`).

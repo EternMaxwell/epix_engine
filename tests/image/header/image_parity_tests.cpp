@@ -84,6 +84,42 @@ TEST(ImageSamplerDescriptor, FactoriesAndMutators) {
     EXPECT_EQ(wgpu_descriptor.compare, wgpu::CompareFunction::eLessEqual);
 }
 
+// Bevy image.rs:856-870 maps the optional border colour as well as core fields.
+// Native29 exposes that contract through SamplerDescriptorExtras, not a core field.
+TEST(ImageSamplerDescriptor, BorderColorsReachTheNativeExtension) {
+    using Color = epix::image::ImageSamplerBorderColor;
+    const std::array cases{
+        std::pair{Color::TransparentBlack, WGPUSamplerBorderColor_TransparentBlack},
+        std::pair{Color::OpaqueBlack, WGPUSamplerBorderColor_OpaqueBlack},
+        std::pair{Color::OpaqueWhite, WGPUSamplerBorderColor_OpaqueWhite},
+        std::pair{Color::Zero, WGPUSamplerBorderColor_Zero},
+    };
+    for (const auto& [color, expected] : cases) {
+        SCOPED_TRACE(static_cast<int>(color));
+        epix::image::ImageSamplerDescriptor descriptor;
+        descriptor.address_mode_u = epix::image::ImageAddressMode::ClampToBorder;
+        descriptor.border_color = color;
+        const auto converted = descriptor.as_wgpu();
+        WGPUSamplerDescriptor native{};
+        converted.to_cstruct(&native);
+        EXPECT_NE(native.nextInChain, nullptr);
+        if (!native.nextInChain) continue;
+        EXPECT_EQ(static_cast<std::uint32_t>(native.nextInChain->sType),
+                  static_cast<std::uint32_t>(WGPUSType_SamplerDescriptorExtras));
+        const auto* extras = reinterpret_cast<const WGPUSamplerDescriptorExtras*>(native.nextInChain);
+        EXPECT_EQ(extras->samplerBorderColor, expected);
+        EXPECT_EQ(native.addressModeU, static_cast<WGPUAddressMode>(wgpu::AddressMode::eClampToBorder));
+    }
+}
+
+TEST(ImageSamplerDescriptor, AbsentBorderColorKeepsTheCoreDescriptor) {
+    const auto converted = epix::image::ImageSamplerDescriptor{}.as_wgpu();
+    WGPUSamplerDescriptor native{};
+    converted.to_cstruct(&native);
+    EXPECT_EQ(native.nextInChain, nullptr);
+    EXPECT_EQ(native.addressModeU, WGPUAddressMode_ClampToEdge);
+}
+
 // ImageSampler carries its descriptor in the Descriptor alternative, exactly as
 // Bevy's enum does (Bevy ImageSampler, image.rs:618-660).
 TEST(ImageSampler, PayloadCarryingAlternatives) {

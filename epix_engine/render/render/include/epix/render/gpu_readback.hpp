@@ -22,6 +22,7 @@
 #endif
 
 #include <epix/render/extract.hpp>
+#include <epix/render/fallback_image.hpp>
 #include <epix/render/render_resource.hpp>
 #include <epix/render/storage.hpp>
 
@@ -214,7 +215,9 @@ constexpr std::uint32_t COPY_BYTES_PER_ROW_ALIGNMENT = 256;
 EPIX_EXPORT EPIX_API std::uint32_t align_byte_size(std::uint32_t value);
 /** @brief Size of a texture copy when rows are aligned to COPY_BYTES_PER_ROW_ALIGNMENT. */
 EPIX_EXPORT EPIX_API std::uint32_t get_aligned_size(const wgpu::Extent3D& extent, std::uint32_t pixel_size);
-/** @brief Bytes per texel for the given texture format; 0 if unknown. */
+/** @brief Image's pixel-size contract;0 for compressed or unknown formats.
+ * @throws std::runtime_error When the format has no all-aspect copy size,
+ * matching Image's translation of Bevy's Option::unwrap panic. */
 EPIX_EXPORT EPIX_API std::uint32_t texture_format_pixel_size(wgpu::TextureFormat format);
 /** @brief Aligned TexelCopyBufferLayout for copying an image into a buffer. */
 EPIX_EXPORT EPIX_API wgpu::TexelCopyBufferLayout layout_data(const wgpu::Extent3D& extent, wgpu::TextureFormat format);
