@@ -3,6 +3,7 @@
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
 #include <asio/io_context.hpp>
+#include <atomic>
 #include <epix/assets.hpp>
 #include <epix/async_channel.hpp>
 #include <epix/ecs.hpp>
@@ -10,6 +11,8 @@
 #include <epix/shader.hpp>
 #include <epix/task.hpp>
 #include <webgpu/webgpu.hpp>
+#include <memory>
+#include <stdexcept>
 
 using namespace epix::assets;
 using namespace epix::ecs;
@@ -25,6 +28,28 @@ struct IoTaskPoolInit {
 }  // namespace
 
 namespace {
+
+// Like Bevy's memory-backed processor fixture (processor/tests.rs:330-375),
+// these shader/metadata tests do not exercise persistent transaction recovery.
+// Do not let separate in-memory apps contend for the default on-disk log.
+struct FixtureTransactionLog final : ProcessorTransactionLog {
+    std::expected<void, std::string> begin_processing(const AssetPath&) override { return {}; }
+    std::expected<void, std::string> end_processing(const AssetPath&) override { return {}; }
+    std::expected<void, std::string> unrecoverable() override { return {}; }
+};
+
+struct FixtureTransactionLogFactory final : ProcessorTransactionLogFactory {
+    std::shared_ptr<std::atomic<unsigned>> created;
+
+    explicit FixtureTransactionLogFactory(std::shared_ptr<std::atomic<unsigned>> count)
+        : created(std::move(count)) {}
+
+    std::expected<std::vector<LogEntry>, std::string> read() const override { return std::vector<LogEntry>{}; }
+    std::expected<std::unique_ptr<ProcessorTransactionLog>, std::string> create_new_log() const override {
+        ++*created;
+        return std::make_unique<FixtureTransactionLog>();
+    }
+};
 
 static auto make_bytes(std::string_view text) {
     auto bytes = std::as_bytes(std::span(text));
@@ -67,6 +92,7 @@ AssetSourceBuilder make_processed_memory_source_builder(const memory::Directory&
 struct ProcessedShaderEnv {
     App app;
     memory::Directory processed_dir;
+    std::shared_ptr<std::atomic<unsigned>> transaction_logs_created;
 };
 
 ProcessedShaderEnv make_processed_shader_env(const memory::Directory& source_dir, bool watching = false) {
@@ -80,9 +106,14 @@ ProcessedShaderEnv make_processed_shader_env(const memory::Directory& source_dir
                                  make_processed_memory_source_builder(source_dir, processed_dir, watching));
     app.add_plugins(plugin);
 
+    auto created = std::make_shared<std::atomic<unsigned>>(0);
+    if (!app.resource<AssetProcessor>().get_data()->set_log_factory(
+            std::make_unique<FixtureTransactionLogFactory>(created)))
+        throw std::logic_error("Shader fixture must install its isolated transaction log before Startup");
+
     ShaderPlugin shader_plugin;
     app.add_plugins(shader_plugin);
-    return {std::move(app), processed_dir};
+    return {std::move(app), processed_dir, std::move(created)};
 }
 
 bool preprocess_shader_assets(ProcessedShaderEnv& env, std::initializer_list<std::string_view> paths) {
@@ -249,6 +280,20 @@ static void install_test_shader_cache(App& app, int& load_count) {
 }
 
 }  // namespace
+
+TEST(ShaderProcessingFixture, MemoryBackedAppsUseIndependentTransactionLogs) {
+    auto first = make_processed_shader_env(memory::Directory::create({}));
+    auto second = make_processed_shader_env(memory::Directory::create({}));
+    ASSERT_NE(first.transaction_logs_created, second.transaction_logs_created);
+    EXPECT_EQ(first.transaction_logs_created->load(), 0u);
+    EXPECT_EQ(second.transaction_logs_created->load(), 0u);
+    ASSERT_TRUE(preprocess_shader_assets(first, {}));
+    EXPECT_EQ(first.transaction_logs_created->load(), 1u);
+    EXPECT_EQ(second.transaction_logs_created->load(), 0u);
+    ASSERT_TRUE(preprocess_shader_assets(second, {}));
+    EXPECT_EQ(first.transaction_logs_created->load(), 1u);
+    EXPECT_EQ(second.transaction_logs_created->load(), 1u);
+}
 
 TEST(ShaderProcessingWgsl, WritesProcessedShaderAssetAndPreservesImports) {
     auto source      = memory::Directory::create({});
