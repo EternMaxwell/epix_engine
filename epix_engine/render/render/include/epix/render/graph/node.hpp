@@ -31,6 +31,8 @@ EPIX_EXPORT enum class NodeRunError : std::uint8_t {
  * per-frame state updates, and `run()` to issue GPU commands.
  */
 EPIX_EXPORT struct Node {
+    /** @brief Drop concrete node state when its type-erased graph owner is removed. */
+    virtual ~Node() = default;
     /** @brief Declare the input slots this node accepts. */
     virtual std::vector<SlotInfo> input() { return {}; }
     /** @brief Declare the output slots this node produces. */
