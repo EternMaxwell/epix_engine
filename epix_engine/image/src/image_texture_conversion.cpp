@@ -1,9 +1,11 @@
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <epix/image/image.hpp>
 #include <format>
+#include <limits>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -13,20 +15,20 @@
 namespace epix::image {
 
 namespace {
-/** @brief The `image` crate's sRGB-to-CIE-Y luminance coefficients
- * (`image-0.25.10/src/color.rs:605`). */
-constexpr std::uint32_t kSrgbLumaRed   = 2126;
-constexpr std::uint32_t kSrgbLumaGreen = 7152;
-constexpr std::uint32_t kSrgbLumaBlue  = 722;
-constexpr std::uint32_t kSrgbLumaDiv   = 10000;
+// Default BT.709/D65 XYZ Y row used by image0.25.10's DynamicImage casts
+// (CicpRgb::derived_luminance, moxcms0.8.1). These casts normalize and round,
+// unlike the older integer FromColor helper.
+constexpr float kSrgbLumaRed   = 0.2126478404f;
+constexpr float kSrgbLumaGreen = 0.7151792049f;
+constexpr float kSrgbLumaBlue  = 0.0721730366f;
 
-/** @brief `image::color::rgb_to_luma` for 8-bit samples.
- *
- * The crate accumulates in `u32` (`Enlargeable for u8 { type Larger = u32; }`) and truncates
- * through `clamp_from`, so the division is integer division clamped to the sample maximum. */
 std::uint8_t rgb_to_luma(std::uint8_t red, std::uint8_t green, std::uint8_t blue) noexcept {
-    const std::uint32_t luma = kSrgbLumaRed * red + kSrgbLumaGreen * green + kSrgbLumaBlue * blue;
-    return static_cast<std::uint8_t>(std::min<std::uint32_t>(luma / kSrgbLumaDiv, 255));
+    constexpr float normalize = 1.0f / 255.0f;
+    float luma                = 0.0f;
+    luma += (static_cast<float>(red) * normalize) * kSrgbLumaRed;
+    luma += (static_cast<float>(green) * normalize) * kSrgbLumaGreen;
+    luma += (static_cast<float>(blue) * normalize) * kSrgbLumaBlue;
+    return static_cast<std::uint8_t>(std::clamp(std::round(luma * 255.0f), 0.0f, 255.0f));
 }
 
 /** @brief `Primitive::DEFAULT_MAX_VALUE`, the value `image` widens a missing alpha to. */
@@ -275,10 +277,21 @@ std::expected<DynamicImage, IntoDynamicImageError> Image::try_into_dynamic() con
 
     const std::uint32_t width  = this->width();
     const std::uint32_t height = this->height();
-    const std::size_t pixels   = static_cast<std::size_t>(width) * height;
     const auto bytes           = raw_view();
 
-    // `ImageBuffer::from_raw` answers `None` when the payload does not match the dimensions.
+    // ImageBuffer::from_raw checks a minimum size and retains the whole container.
+    const auto has_minimum_size = [width, height, bytes](std::size_t channels) {
+        constexpr auto maximum = std::numeric_limits<std::size_t>::max();
+        if (width > maximum / channels) return false;
+        const auto row = static_cast<std::size_t>(width) * channels;
+        if (height != 0 && row > maximum / height) return false;
+        return bytes.size() >= row * height;
+    };
+    const auto copy_bytes = [bytes] {
+        std::vector<std::uint8_t> data(bytes.size());
+        if (!bytes.empty()) std::memcpy(data.data(), bytes.data(), bytes.size());
+        return data;
+    };
     const auto mismatched = [this]() -> std::expected<DynamicImage, IntoDynamicImageError> {
         return std::unexpected(
             IntoDynamicImageError{into_dynamic_image_error::UnknownConversionError{texture_descriptor.format}});
@@ -286,34 +299,23 @@ std::expected<DynamicImage, IntoDynamicImageError> Image::try_into_dynamic() con
 
     switch (texture_descriptor.format) {
         case wgpu::TextureFormat::eR8Unorm: {
-            if (bytes.size() != pixels) return mismatched();
-            Luma8Image image{width, height, {}};
-            image.data.resize(pixels);
-            std::memcpy(image.data.data(), bytes.data(), bytes.size());
-            return DynamicImage{std::move(image)};
+            if (!has_minimum_size(1)) return mismatched();
+            return DynamicImage{Luma8Image{width, height, copy_bytes()}};
         }
         case wgpu::TextureFormat::eRG8Unorm: {
-            if (bytes.size() != pixels * 2) return mismatched();
-            LumaA8Image image{width, height, {}};
-            image.data.resize(pixels * 2);
-            std::memcpy(image.data.data(), bytes.data(), bytes.size());
-            return DynamicImage{std::move(image)};
+            if (!has_minimum_size(2)) return mismatched();
+            return DynamicImage{LumaA8Image{width, height, copy_bytes()}};
         }
         case wgpu::TextureFormat::eRGBA8UnormSrgb: {
-            if (bytes.size() != pixels * 4) return mismatched();
-            Rgba8Image image{width, height, {}};
-            image.data.resize(pixels * 4);
-            std::memcpy(image.data.data(), bytes.data(), bytes.size());
-            return DynamicImage{std::move(image)};
+            if (!has_minimum_size(4)) return mismatched();
+            return DynamicImage{Rgba8Image{width, height, copy_bytes()}};
         }
         case wgpu::TextureFormat::eBGRA8UnormSrgb:
         case wgpu::TextureFormat::eBGRA8Unorm: {
-            if (bytes.size() != pixels * 4) return mismatched();
-            Rgba8Image image{width, height, {}};
-            image.data.resize(pixels * 4);
-            std::memcpy(image.data.data(), bytes.data(), bytes.size());
-            // `try_into_dynamic` swaps the blue and red channels of a BGRA payload.
-            for (std::size_t index = 0; index < pixels; ++index) {
+            if (!has_minimum_size(4)) return mismatched();
+            Rgba8Image image{width, height, copy_bytes()};
+            // Native swaps every complete BGRA chunk, including trailing pixels.
+            for (std::size_t index = 0; index < image.data.size() / 4; ++index) {
                 std::swap(image.data[index * 4 + 0], image.data[index * 4 + 2]);
             }
             return DynamicImage{std::move(image)};
