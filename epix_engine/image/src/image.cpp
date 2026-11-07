@@ -301,6 +301,78 @@ bool is_float_texture_format(wgpu::TextureFormat format) noexcept {
     return format == wgpu::TextureFormat::eR32Float || format == wgpu::TextureFormat::eRGBA32Float;
 }
 
+std::optional<wgpu::TextureSampleType> texture_format_sample_type(
+    wgpu::TextureFormat format,
+    std::optional<wgpu::TextureAspect> aspect,
+    std::span<const wgpu::FeatureName> device_features) noexcept {
+    if (is_compressed_texture_format(format)) return wgpu::TextureSampleType::eFloat;
+    switch (format) {
+        case wgpu::TextureFormat::eR8Unorm:
+        case wgpu::TextureFormat::eR8Snorm:
+        case wgpu::TextureFormat::eRG8Unorm:
+        case wgpu::TextureFormat::eRG8Snorm:
+        case wgpu::TextureFormat::eRGBA8Unorm:
+        case wgpu::TextureFormat::eRGBA8UnormSrgb:
+        case wgpu::TextureFormat::eRGBA8Snorm:
+        case wgpu::TextureFormat::eBGRA8Unorm:
+        case wgpu::TextureFormat::eBGRA8UnormSrgb:
+        case wgpu::TextureFormat::eR16Unorm:
+        case wgpu::TextureFormat::eR16Snorm:
+        case wgpu::TextureFormat::eR16Float:
+        case wgpu::TextureFormat::eRG16Unorm:
+        case wgpu::TextureFormat::eRG16Snorm:
+        case wgpu::TextureFormat::eRG16Float:
+        case wgpu::TextureFormat::eRGBA16Unorm:
+        case wgpu::TextureFormat::eRGBA16Snorm:
+        case wgpu::TextureFormat::eRGBA16Float:
+        case wgpu::TextureFormat::eRGB10A2Unorm:
+        case wgpu::TextureFormat::eRG11B10Ufloat:
+        case wgpu::TextureFormat::eRGB9E5Ufloat:
+            return wgpu::TextureSampleType::eFloat;
+        case wgpu::TextureFormat::eR32Float:
+        case wgpu::TextureFormat::eRG32Float:
+        case wgpu::TextureFormat::eRGBA32Float:
+            return std::ranges::find(device_features, wgpu::FeatureName::eFloat32Filterable) != device_features.end()
+                       ? wgpu::TextureSampleType::eFloat
+                       : wgpu::TextureSampleType::eUnfilterableFloat;
+        case wgpu::TextureFormat::eR8Uint:
+        case wgpu::TextureFormat::eRG8Uint:
+        case wgpu::TextureFormat::eRGBA8Uint:
+        case wgpu::TextureFormat::eR16Uint:
+        case wgpu::TextureFormat::eRG16Uint:
+        case wgpu::TextureFormat::eRGBA16Uint:
+        case wgpu::TextureFormat::eR32Uint:
+        case wgpu::TextureFormat::eRG32Uint:
+        case wgpu::TextureFormat::eRGBA32Uint:
+        case wgpu::TextureFormat::eRGB10A2Uint:
+        case wgpu::TextureFormat::eStencil8:
+            return wgpu::TextureSampleType::eUint;
+        case wgpu::TextureFormat::eR8Sint:
+        case wgpu::TextureFormat::eRG8Sint:
+        case wgpu::TextureFormat::eRGBA8Sint:
+        case wgpu::TextureFormat::eR16Sint:
+        case wgpu::TextureFormat::eRG16Sint:
+        case wgpu::TextureFormat::eRGBA16Sint:
+        case wgpu::TextureFormat::eR32Sint:
+        case wgpu::TextureFormat::eRG32Sint:
+        case wgpu::TextureFormat::eRGBA32Sint:
+            return wgpu::TextureSampleType::eSint;
+        case wgpu::TextureFormat::eDepth16Unorm:
+        case wgpu::TextureFormat::eDepth24Plus:
+        case wgpu::TextureFormat::eDepth32Float:
+            return wgpu::TextureSampleType::eDepth;
+        case wgpu::TextureFormat::eDepth24PlusStencil8:
+        case wgpu::TextureFormat::eDepth32FloatStencil8:
+            if (aspect == wgpu::TextureAspect::eDepthOnly) return wgpu::TextureSampleType::eDepth;
+            if (aspect == wgpu::TextureAspect::eStencilOnly) return wgpu::TextureSampleType::eUint;
+            return std::nullopt;
+        default:
+            // NV12/P010 need plane aspects absent from the native C API.
+            // Undefined/Force32 and values absent from the header are not formats.
+            return std::nullopt;
+    }
+}
+
 std::uint8_t texture_format_components(wgpu::TextureFormat format) noexcept {
     switch (format) {
         case wgpu::TextureFormat::eR8Unorm:

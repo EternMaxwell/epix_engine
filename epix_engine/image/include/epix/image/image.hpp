@@ -228,6 +228,15 @@ EPIX_EXPORT EPIX_API std::expected<std::size_t, TextureAccessError> texture_form
  * `eForce32`) report 0. */
 EPIX_EXPORT EPIX_API std::uint8_t texture_format_components(wgpu::TextureFormat format) noexcept;
 
+/** @brief wgpu's sample type for a format and aspect. Float32 filterability
+ * follows the device feature, rather than the presence of a filtering sampler.
+ * Combined depth/stencil and planar formats have no all-aspect sample type.
+ * The native C header does not expose Rust's planar aspect variants. */
+EPIX_EXPORT EPIX_API std::optional<wgpu::TextureSampleType> texture_format_sample_type(
+    wgpu::TextureFormat format,
+    std::optional<wgpu::TextureAspect> aspect = std::nullopt,
+    std::span<const wgpu::FeatureName> device_features = {}) noexcept;
+
 /** @brief True for the 32-bit float texture formats Epix's CPU-side extensions handle
  * (`Image::blur`, `Image::resize`, `Image::save`, `Image::sample`).
  *
