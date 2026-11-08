@@ -8,6 +8,7 @@
 #include <epix/image/texture_atlas.hpp>
 #include <map>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -17,6 +18,27 @@
 #include <vector>
 
 namespace epix::image {
+
+namespace {
+void copy_atlas_row(std::span<std::byte> destination,
+                    std::size_t destination_offset,
+                    std::span<const std::byte> source,
+                    std::size_t source_offset,
+                    std::size_t length) {
+    // Bevy slices each destination row before the source row. Check here, not
+    // before the loop: earlier rows and the allocator's consumed slot survive
+    // a later failure, while the caller adds no layout entry for that texture.
+    if (destination_offset > destination.size() || length > destination.size() - destination_offset) {
+        throw std::out_of_range("Texture atlas destination row exceeds the initialized payload");
+    }
+    if (source_offset > source.size() || length > source.size() - source_offset) {
+        throw std::out_of_range("Texture atlas source row exceeds the initialized payload");
+    }
+    if (length != 0) {
+        std::memcpy(destination.data() + destination_offset, source.data() + source_offset, length);
+    }
+}
+}  // namespace
 
 TextureAtlasLayout TextureAtlasLayout::from_grid(glm::uvec2 tile_size,
                                                  std::uint32_t columns,
@@ -123,13 +145,12 @@ std::expected<void, DynamicTextureAtlasBuilderError> DynamicTextureAtlasBuilder:
 
     auto atlas_data   = atlas_texture.raw_view_mut();
     const auto source = texture.raw_view();
+    const auto row_bytes = rect_width * *format_size;
     for (std::int32_t texture_y = rect.min.y, row = 0; texture_y < rect.max.y; ++texture_y, ++row) {
         const auto bound_y              = static_cast<std::size_t>(texture_y);
         const std::size_t begin         = (bound_y * atlas_width + static_cast<std::size_t>(rect.min.x)) * *format_size;
-        const std::size_t end           = begin + rect_width * *format_size;
-        const std::size_t texture_begin = static_cast<std::size_t>(row) * rect_width * *format_size;
-        const std::size_t texture_end   = texture_begin + rect_width * *format_size;
-        std::memcpy(atlas_data.data() + begin, source.data() + texture_begin, end - begin);
+        const std::size_t texture_begin = static_cast<std::size_t>(row) * row_bytes;
+        copy_atlas_row(atlas_data, begin, source, texture_begin, row_bytes);
     }
     return {};
 }
@@ -174,12 +195,11 @@ TextureAtlasBuilderResult<void> TextureAtlasBuilder::copy_texture_to_atlas(
 
     auto atlas_data   = atlas_texture.raw_view_mut();
     const auto source = texture.raw_view();
+    const auto row_bytes = rect_width * *format_size;
     for (std::size_t texture_y = 0, bound_y = rect_y; bound_y < rect_y + rect_height; ++texture_y, ++bound_y) {
         const std::size_t begin         = (bound_y * atlas_width + rect_x) * *format_size;
-        const std::size_t end           = begin + rect_width * *format_size;
-        const std::size_t texture_begin = texture_y * rect_width * *format_size;
-        const std::size_t texture_end   = texture_begin + rect_width * *format_size;
-        std::memcpy(atlas_data.data() + begin, source.data() + texture_begin, end - begin);
+        const std::size_t texture_begin = texture_y * row_bytes;
+        copy_atlas_row(atlas_data, begin, source, texture_begin, row_bytes);
     }
 
     return {};

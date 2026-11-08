@@ -1,0 +1,100 @@
+// Complete atlas / failed second row / recovery on the same allocator.
+// The failed source contains one full row and half of its second row. That
+// entire second row stays unwritten, and recovery uses the next allocated slot.
+#include <epix/app.hpp>
+#include <epix/assets.hpp>
+#include <epix/camera.hpp>
+#include <epix/core_graph.hpp>
+#include <epix/ecs.hpp>
+#include <epix/image.hpp>
+#include <epix/input.hpp>
+#include <epix/mesh.hpp>
+#include <epix/render.hpp>
+#include <epix/sdl3/core.hpp>
+#include <epix/sdl3/render.hpp>
+#include <epix/sprite.hpp>
+#include <epix/sprite_render.hpp>
+#include <epix/time.hpp>
+#include <epix/transform.hpp>
+#include <epix/window.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <spdlog/spdlog.h>
+#include <stdexcept>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+using namespace epix;
+using namespace epix::app;
+using namespace epix::ecs;
+
+namespace {
+void setup(Commands commands, ResMut<assets::Assets<image::Image>> images) {
+    constexpr auto format = wgpu::TextureFormat::eRGBA8UnormSrgb;
+    auto source = image::Image::create2d(2, 2, format);
+    constexpr std::array<std::uint8_t, 16> colors{
+        255, 0, 0, 255, 0, 255, 0, 255,
+        0, 0, 255, 255, 255, 255, 0, 255,
+    };
+    for (std::size_t i = 0; i < colors.size(); ++i) source.raw_view_mut()[i] = std::byte(colors[i]);
+    image::TextureAtlasBuilder complete_builder;
+    complete_builder.initial_size(glm::uvec2{4, 4}).max_size(glm::uvec2{4, 4})
+        .add_texture(std::nullopt, source);
+    auto complete = complete_builder.build();
+    if (!complete) throw std::runtime_error("complete atlas construction failed");
+
+    auto short_source = source;
+    auto bytes = *source.data_ref();
+    bytes.resize(12);
+    short_source.set_data(std::move(bytes));
+    auto atlas = image::Image::create2d(4, 4, format);
+    auto layout = image::TextureAtlasLayout::new_empty(glm::uvec2{4, 4});
+    image::DynamicTextureAtlasBuilder builder(glm::uvec2{4, 4}, 0);
+    bool failed = false;
+    try {
+        (void)builder.add_texture(layout, short_source, atlas);
+    } catch (const std::out_of_range&) {
+        failed = true;
+    }
+    const auto partial = atlas.raw_view();
+    const auto original = source.raw_view();
+    if (!failed || !layout.is_empty() || !std::equal(partial.begin(), partial.begin() + 8, original.begin()) ||
+        !std::all_of(partial.begin() + 8, partial.end(), [](std::byte value) { return value == std::byte{0}; })) {
+        throw std::runtime_error("failed atlas copy did not preserve the completed-row prefix");
+    }
+    auto failed_snapshot = atlas;
+    const auto recovered = builder.add_texture(layout, source, atlas);
+    if (!recovered || *recovered != 0 || layout.textures[*recovered] != image::URect{{0, 2}, {2, 4}}) {
+        throw std::runtime_error("atlas recovery did not retain the consumed allocation");
+    }
+
+    commands.spawn(camera::Camera2d{}, transform::Transform{}, core_graph::Tonemapping::None, render::view::Msaa::Off);
+    std::array panels{std::move(std::get<2>(*complete)), std::move(failed_snapshot), std::move(atlas)};
+    for (std::size_t i = 0; i < panels.size(); ++i) {
+        auto sprite = sprite::Sprite::from_image(images->emplace(std::move(panels[i])));
+        sprite.custom_size = glm::vec2{256, 256};
+        commands.spawn(std::move(sprite), transform::Transform::from_xyz(float(i) * 400.0f - 400.0f, 0, 0));
+    }
+    spdlog::info("[atlas-rows] CPU_READY: retained rows=1; layout before recovery=0; recovery rectangle=(0,2)-(2,4)");
+}
+}  // namespace
+
+int main() {
+    auto app = App::create();
+    window::Window primary;
+    primary.title = "Atlas rows: complete | failed second row | recovered allocator slot";
+    primary.size = {1280, 720};
+    app.add_plugins(TaskPoolPlugin{})
+        .add_plugins(window::WindowPlugin{.primary_window = primary, .exit_condition = window::ExitCondition::OnPrimaryClosed})
+        .add_plugins(input::InputPlugin{}, time::TimePlugin{}, sdl3::SDL3Plugin{}, sdl3::SDL3RenderPlugin{})
+        .add_plugins(transform::TransformPlugin{}, camera::CameraPlugin{}, assets::AssetPlugin{})
+        .add_plugins(image::ImagePlugin::default_nearest(), mesh::MeshPlugin{}, sprite::SpritePlugin{}, render::FrameCountPlugin{})
+        .add_plugins(render::RenderPlugin{}, core_graph::CoreGraphPlugin{}, sprite_render::SpriteRenderPlugin{});
+    app.world_mut().insert_resource(camera::ClearColor{color::Color::linear_rgba(0.12f, 0.12f, 0.12f, 1)});
+    app.add_systems(Startup, into(setup));
+    app.run();
+}
