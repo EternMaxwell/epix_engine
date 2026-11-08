@@ -140,6 +140,7 @@ void prepare_mesh_view_bind_groups(
         const auto add_probe_texture = [&](std::uint32_t binding, const wgpu::TextureView& texture, std::size_t slot) {
             auto entry = texture_entry(binding, texture);
             if (mesh_pipeline->binding_arrays_are_usable) {
+                entry = wgpu::BindGroupEntry().setBinding(binding);
                 array_extras[slot].setTextureViews(std::vector<wgpu::TextureView>(MAX_VIEW_LIGHT_PROBES, texture));
                 entry.setNextInChain(array_extras[slot]);
             }

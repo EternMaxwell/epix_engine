@@ -1438,14 +1438,9 @@ TEST(MaterialBindGroupAllocator, ThePrepareSystemsDriveEveryRegisteredAllocator)
     }
 }
 
-/** @brief A buffer array's base entry carries its first buffer as well as the chain (the
- *  minimal case behind BND-5).
- *
- *  wgpu-native validates an entry's own resource alongside `BindGroupEntryExtras`, so an
- *  entry carrying only the chain declares an empty array and is rejected with "Array binding
- *  provided zero elements" - while a bind group is still handed back, which is what let the
- *  fault go unnoticed until the bindless slab exposed it. */
-TEST(MaterialBindGroupAllocator, BufferArrayEntriesCarryTheirFirstElement) {
+/** @brief Native array entries use their extension without a scalar base resource.
+ * Empty sibling arrays must serialize as null pointers so native29 selects buffers. */
+TEST(MaterialBindGroupAllocator, BufferArrayEntriesUseTheirNativeExtension) {
     App app = App::create();
     app.add_events<epix::window::WindowClosed>();
     app.add_plugins(epix::time::TimePlugin{})
@@ -1464,6 +1459,7 @@ TEST(MaterialBindGroupAllocator, BufferArrayEntriesCarryTheirFirstElement) {
     const auto device = world.get_resource<wgpu::Device>();
     ASSERT_TRUE(device.has_value());
 
+    device->get().pushErrorScope(wgpu::ErrorFilter::eValidation);
     const auto buffer = device->get().createBuffer(
         wgpu::BufferDescriptor().setSize(16).setUsage(wgpu::BufferUsage::eStorage | wgpu::BufferUsage::eCopyDst));
 
@@ -1478,13 +1474,22 @@ TEST(MaterialBindGroupAllocator, BufferArrayEntriesCarryTheirFirstElement) {
     extras.buffers.clear();
     extras.buffers.push_back(buffer);
     const wgpu::BindGroupEntry entry =
-        wgpu::BindGroupEntry().setBinding(0).setBuffer(buffer).setNextInChain(extras);
+        wgpu::BindGroupEntry().setBinding(0).setSize(0).setNextInChain(extras);
 
     const auto group = device->get().createBindGroup(wgpu::BindGroupDescriptor()
                                                          .setLabel("base buffer array group")
                                                          .setLayout(layout)
                                                          .setEntries(std::array{entry}));
     EXPECT_TRUE(group);
+    struct Validation {bool done=false;wgpu::ErrorType type{};std::string message;};
+    const auto validation=std::make_shared<Validation>();
+    device->get().popErrorScope(wgpu::PopErrorScopeCallbackInfo().setMode(wgpu::CallbackMode::eAllowProcessEvents)
+        .setCallback(wgpu::PopErrorScopeCallback([validation](wgpu::PopErrorScopeStatus status,wgpu::ErrorType type,wgpu::StringView text) {
+            EXPECT_EQ(status,wgpu::PopErrorScopeStatus::eSuccess);
+            validation->done=true;validation->type=type;validation->message=std::string(std::string_view(text));
+        })));
+    for(unsigned i=0;i<1000 && !validation->done;++i)device->get().poll(wgpu::Bool(true));
+    ASSERT_TRUE(validation->done);EXPECT_EQ(validation->type,wgpu::ErrorType::eNoError)<<validation->message;
 }
 
 /** @brief The bindless defaults Bevy's `AsBindGroup` derive generates (Bevy

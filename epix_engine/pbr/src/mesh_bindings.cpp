@@ -92,11 +92,8 @@ wgpu::BindGroupEntry lightmaps_sampler(std::uint32_t binding, const wgpu::Sample
  *
  *  wgpu-native spells a binding array as the entry's chained extras carrying the
  *  views and their count, not as the slice Bevy passes; the extras are the
- *  caller's (`extras`) so they outlive the bind group's creation. The array's first
- *  view goes on the entry itself as well: wgpu-native validates the entry's own
- *  resource alongside the chain, and an entry carrying only the chain declares an
- *  empty array - reported as "Array binding provided zero elements" while a bind
- *  group is still handed back. */
+ *  caller's (`extras`) so they outlive the bind group's creation. Scalar resources
+ *  stay absent on an array entry, because they take precedence over the extension. */
 wgpu::BindGroupEntry lightmaps_texture_view_array(std::uint32_t binding,
                                                   const std::vector<const wgpu::TextureView*>& texture_views,
                                                   wgpu::BindGroupEntryExtras& extras) {
@@ -105,14 +102,12 @@ wgpu::BindGroupEntry lightmaps_texture_view_array(std::uint32_t binding,
     for (const wgpu::TextureView* view : texture_views) views.push_back(*view);
 
     wgpu::BindGroupEntry entry = wgpu::BindGroupEntry().setBinding(binding);
-    if (!views.empty()) entry.setTextureView(views.front());
     extras.setTextureViews(std::move(views));
     return entry.setNextInChain(extras);
 }
 
 /** @brief A lightmap binding array's samplers, laid out as the views above
- *  (Bevy `bind_group_entry::lightmaps_sampler_array`), with the first sampler on the
- *  entry itself for the reason given there. */
+ *  (Bevy `bind_group_entry::lightmaps_sampler_array`). */
 wgpu::BindGroupEntry lightmaps_sampler_array(std::uint32_t binding,
                                              const std::vector<const wgpu::Sampler*>& samplers,
                                              wgpu::BindGroupEntryExtras& extras) {
@@ -121,7 +116,6 @@ wgpu::BindGroupEntry lightmaps_sampler_array(std::uint32_t binding,
     for (const wgpu::Sampler* sampler : samplers) values.push_back(*sampler);
 
     wgpu::BindGroupEntry entry = wgpu::BindGroupEntry().setBinding(binding);
-    if (!values.empty()) entry.setSampler(values.front());
     extras.setSamplers(std::move(values));
     return entry.setNextInChain(extras);
 }
