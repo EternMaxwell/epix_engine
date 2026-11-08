@@ -59,14 +59,11 @@ PipelineStateRecoverableShaderError make_recoverable_shader_error_state(
 
 std::expected<wgpu::ShaderModule, ShaderCacheError> load_module(const wgpu::Device& device,
                                                                 const ShaderCacheSource& source,
-                                                                ValidateShader) {
+                                                                ValidateShader validate_shader) {
     wgpu::ShaderModuleDescriptor desc;
     if (std::holds_alternative<ShaderCacheSource::Wgsl>(source.data)) {
         const auto& code = std::get<ShaderCacheSource::Wgsl>(source.data).source;
         desc.setNextInChain(wgpu::ShaderSourceWGSL().setCode(wgpu::StringView(std::string_view(code))));
-        auto mod = device.createShaderModule(desc);
-        if (!mod) return std::unexpected(ShaderCacheError::create_module_failed("WebGPU createShaderModule failed"));
-        return mod;
     } else {
         // SPIR-V moved from its own descriptor and entry point to a chained
         // `ShaderSourceSPIRV` on the ordinary shader-module descriptor, which the
@@ -75,10 +72,40 @@ std::expected<wgpu::ShaderModule, ShaderCacheError> load_module(const wgpu::Devi
         desc.setNextInChain(wgpu::ShaderSourceSPIRV()
                                 .setCode(reinterpret_cast<const std::uint32_t*>(bytes.data()))
                                 .setCodeSize(static_cast<std::uint32_t>(bytes.size() / sizeof(std::uint32_t))));
-        auto mod = device.createShaderModule(desc);
-        if (!mod) return std::unexpected(ShaderCacheError::create_module_failed("WebGPU createShaderModule failed"));
-        return mod;
     }
+
+    // Native WebGPU may return a non-null error handle. Collect its validation
+    // error before the cache can pass that handle to pipeline creation, as in
+    // Bevy's load_module. Callback ownership also covers deferred completion.
+    auto validation = std::make_shared<std::promise<std::optional<std::string>>>();
+    auto result = validation->get_future();
+    auto callback = wgpu::PopErrorScopeCallbackInfo()
+        .setMode(wgpu::CallbackMode::eAllowSpontaneous)
+        .setCallback(wgpu::PopErrorScopeCallback(
+            [validation](wgpu::PopErrorScopeStatus status, wgpu::ErrorType type, wgpu::StringView message) {
+                if (status != wgpu::PopErrorScopeStatus::eSuccess) {
+                    validation->set_value(std::format("WebGPU popErrorScope failed: {}", wgpu::to_string(status)));
+                } else if (type != wgpu::ErrorType::eNoError) {
+                    validation->set_value(std::string(std::string_view(message)));
+                } else {
+                    validation->set_value(std::nullopt);
+                }
+            }));
+    device.pushErrorScope(wgpu::ErrorFilter::eValidation);
+    auto module = validate_shader == ValidateShader::Enabled
+        ? device.createShaderModule(desc)
+        : device.createShaderModuleTrusted(desc, wgpu::ShaderRuntimeChecks::eNone);
+    device.popErrorScope(std::move(callback));
+
+    // Match Bevy's now_or_never: native errors are immediate; asynchronous
+    // implementations do not block the pipeline worker waiting for events.
+    if (result.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        if (auto error = result.get()) {
+            return std::unexpected(ShaderCacheError::create_module_failed(std::move(*error)));
+        }
+    }
+    if (!module) return std::unexpected(ShaderCacheError::create_module_failed("WebGPU createShaderModule failed"));
+    return module;
 }
 
 PipelineServer::PipelineServer(wgpu::Device device, bool synchronous_pipeline_compilation)
