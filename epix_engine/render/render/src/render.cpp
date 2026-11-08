@@ -55,7 +55,44 @@ wgpu::Limits constrain_limits(wgpu::Limits limits, const wgpu::Limits& constrain
     upper_bound(limits.maxComputeWorkgroupSizeY, constraints.maxComputeWorkgroupSizeY);
     upper_bound(limits.maxComputeWorkgroupSizeZ, constraints.maxComputeWorkgroupSizeZ);
     upper_bound(limits.maxComputeWorkgroupsPerDimension, constraints.maxComputeWorkgroupsPerDimension);
+    upper_bound(limits.maxImmediateSize, constraints.maxImmediateSize);
     return limits;
+}
+
+std::optional<wgpu::NativeLimits> native_limits_from_chain(const wgpu::Limits& limits) {
+    // Traverse the serialized chain so owned C++ nodes and borrowed C nodes
+    // follow the same settings contract.
+    for (const auto* node = limits.nextInChain.getNext(); node; node = node->next) {
+        if (node->sType == static_cast<WGPUSType>(WGPUSType_NativeLimits)) {
+            auto native = *reinterpret_cast<const WGPUNativeLimits*>(node);
+            native.chain.next = nullptr;
+            return wgpu::NativeLimits(native);
+        }
+    }
+    return std::nullopt;
+}
+
+wgpu::NativeLimits resolved_native_limits(const wgpu::Limits& limits) {
+    auto result = native_limits_from_chain(limits).value_or(wgpu::NativeLimits{});
+    // Undefined C fields inherit wgpu::Limits::default(), before constraints
+    // are applied. In particular, an unspecified array limit stays disabled.
+    const auto resolve = [](auto& value, const auto fallback) {
+        if (value == WGPU_LIMIT_U32_UNDEFINED) value = fallback;
+    };
+    resolve(result.maxNonSamplerBindings, 1'000'000u);
+    resolve(result.maxBindingArrayElementsPerShaderStage, 0u);
+    resolve(result.maxBindingArraySamplerElementsPerShaderStage, 0u);
+    resolve(result.maxMultiviewViewCount, 0u);
+    return result;
+}
+
+void constrain_native_limits(wgpu::NativeLimits& limits, const wgpu::NativeLimits& constraints) {
+    const auto upper_bound = [](auto& limit, const auto constraint) { limit = std::min(limit, constraint); };
+    upper_bound(limits.maxNonSamplerBindings, constraints.maxNonSamplerBindings);
+    upper_bound(limits.maxBindingArrayElementsPerShaderStage, constraints.maxBindingArrayElementsPerShaderStage);
+    upper_bound(limits.maxBindingArraySamplerElementsPerShaderStage,
+                constraints.maxBindingArraySamplerElementsPerShaderStage);
+    upper_bound(limits.maxMultiviewViewCount, constraints.maxMultiviewViewCount);
 }
 
 /** Maps Bevy's `Backends` onto the native `WGPUInstanceBackend` flags.
@@ -534,11 +571,7 @@ void RenderPlugin::attach(App& app) {
         // by the selected adapter. Compatibility starts from the WebGPU defaults.
         std::vector<wgpu::FeatureName> required_features;
         wgpu::Limits required_limits = settings->limits;
-        // The binding-array limits are wgpu-native extras: the core `wgpu::Limits` has no
-        // fields for them, so they travel on the required-limits chain. Their default is
-        // zero, and a counted binding-array layout does not fail against a zero limit - it
-        // aborts inside wgpu - so this is what makes binding arrays usable at all.
-        wgpu::NativeLimits native_limits;
+        auto native_limits = resolved_native_limits(required_limits);
         if (settings->priority == WgpuSettingsPriority::Functionality) {
             wgpu::SupportedFeatures supported_features;
             adapter.getFeatures(&supported_features);
@@ -555,25 +588,13 @@ void RenderPlugin::attach(App& app) {
                        feature == wgpu::FeatureName(wgpu::NativeFeature::eCooperativeMatrix);
             });
             wgpu::Limits supported_limits;
-            if (adapter.getLimits(&supported_limits) == wgpu::Status::eSuccess) required_limits = supported_limits;
-
-            // The absolute core limits come back above; the binding-array ones are not read
-            // back, because wgpu-native does not fill a chained native-limits struct from an
-            // adapter query - a device asked for the queried value gets zero array elements,
-            // and a layout with any counted array is then invalid. Bevy takes the adapter's
-            // own `max_binding_array_elements_per_shader_stage` here
-            // (`bevy_render/src/renderer/mod.rs:359-361`); this port cannot read that value
-            // through `webgpu.h`, so it requests `AUTO_BINDLESS_SLAB_RESOURCE_LIMIT`
-            // instead - the slab capacity Bevy itself defaults a bindless material to. That
-            // covers a layout of the nine common arrays at that capacity, and a device that
-            // cannot supply it fails creation with a clear error rather than silently
-            // invalidating every bindless layout.
-            constexpr std::uint32_t binding_array_elements = 2048;  // Bevy's
-            // `AUTO_BINDLESS_SLAB_RESOURCE_LIMIT`; spelled here because this translation
-            // unit does not carry the bindless header.
-            native_limits.maxBindingArrayElementsPerShaderStage        = binding_array_elements;
-            native_limits.maxBindingArraySamplerElementsPerShaderStage = binding_array_elements;
-            required_limits.setNextInChain(native_limits);
+            supported_limits.setNextInChain(wgpu::NativeLimits{});
+            if (adapter.getLimits(&supported_limits) == wgpu::Status::eSuccess) {
+                required_limits = supported_limits;
+                // A queried UINT32_MAX can be a real unbounded maximum. Keep
+                // it until constraints are applied; only settings inherit defaults.
+                if (const auto queried = native_limits_from_chain(supported_limits)) native_limits = *queried;
+            }
         }
         if (settings->disabled_features.has_value()) {
             for (const auto feature : *settings->disabled_features) std::erase(required_features, feature);
@@ -588,6 +609,9 @@ void RenderPlugin::attach(App& app) {
                                 required_features.end());
         if (settings->constrained_limits.has_value()) {
             required_limits = constrain_limits(required_limits, *settings->constrained_limits);
+            if (const auto constraints = native_limits_from_chain(*settings->constrained_limits)) {
+                constrain_native_limits(native_limits, *constraints);
+            }
         }
         automatic_device_descriptor =
             wgpu::DeviceDescriptor()
@@ -650,8 +674,7 @@ void RenderPlugin::attach(App& app) {
         if (settings->device_label.has_value()) {
             automatic_device_descriptor->setLabel(wgpu::StringView(*settings->device_label));
         }
-        // Attached after `constrain_limits`, which rebuilds the limits struct and would
-        // have dropped a chain set earlier.
+        // Keep the native fields alongside the selected and constrained core limits.
         required_limits.setNextInChain(native_limits);
         automatic_device_descriptor->setRequiredLimits(required_limits);
         device = adapter.requestDevice(*automatic_device_descriptor);
