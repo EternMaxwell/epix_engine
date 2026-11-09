@@ -48,6 +48,14 @@ void setup(Commands commands, ResMut<assets::Assets<image::Image>> images) {
     auto complete = complete_builder.build();
     if (!complete) throw std::runtime_error("complete atlas construction failed");
 
+    bool construction_rejected = false;
+    try {
+        image::DynamicTextureAtlasBuilder invalid_builder(glm::uvec2{0, 4}, 0);
+    } catch (const std::invalid_argument&) {
+        construction_rejected = true;
+    }
+    if (!construction_rejected) throw std::runtime_error("atlas construction did not reject an empty size");
+
     auto oversized = image::Image(wgpu::Extent3D()
         .setWidth(static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) + 1u)
         .setHeight(1).setDepthOrArrayLayers(1), wgpu::TextureDimension::e2D, format, assets::MAIN_WORLD);
@@ -101,7 +109,7 @@ void setup(Commands commands, ResMut<assets::Assets<image::Image>> images) {
         sprite.custom_size = glm::vec2{256, 256};
         commands.spawn(std::move(sprite), transform::Transform::from_xyz(float(i) * 400.0f - 400.0f, 0, 0));
     }
-    spdlog::info("[atlas-rows] CPU_READY: conversion checks=1; retained rows=1; layout before recovery=0; recovery rectangle=(0,2)-(2,4)");
+    spdlog::info("[atlas-rows] CPU_READY: construction checks=1; conversion checks=1; retained rows=1; layout before recovery=0; recovery rectangle=(0,2)-(2,4)");
 }
 }  // namespace
 

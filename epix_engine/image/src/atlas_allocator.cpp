@@ -2,6 +2,7 @@
 #include <cassert>
 #include <epix/image/detail/atlas_allocator.hpp>
 #include <limits>
+#include <stdexcept>
 
 namespace epix::image::detail {
 
@@ -26,11 +27,21 @@ std::size_t AtlasAllocator::free_list_for_size(std::int32_t small_threshold,
 AtlasAllocator::AtlasAllocator(AtlasSize size) : AtlasAllocator(size, AtlasAllocatorOptions{}) {}
 
 AtlasAllocator::AtlasAllocator(AtlasSize size, const AtlasAllocatorOptions& options) {
-    assert(options.alignment.width > 0);
-    assert(options.alignment.height > 0);
-    assert(size.width > 0);
-    assert(size.height > 0);
-    assert(options.large_size_threshold >= options.small_size_threshold);
+    if (options.alignment.width <= 0) {
+        throw std::invalid_argument("Atlas allocator options.alignment.width must be positive");
+    }
+    if (options.alignment.height <= 0) {
+        throw std::invalid_argument("Atlas allocator options.alignment.height must be positive");
+    }
+    if (size.width <= 0) {
+        throw std::invalid_argument("Atlas allocator size.width must be positive");
+    }
+    if (size.height <= 0) {
+        throw std::invalid_argument("Atlas allocator size.height must be positive");
+    }
+    if (options.large_size_threshold < options.small_size_threshold) {
+        throw std::invalid_argument("Atlas allocator options.large_size_threshold must be at least options.small_size_threshold");
+    }
 
     alignment_            = options.alignment;
     small_size_threshold_ = options.small_size_threshold;
