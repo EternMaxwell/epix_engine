@@ -22,7 +22,9 @@ TEST(RenderShaderLibraries, EveryAppRetainsItsLibrariesWithoutConsumerHandles) {
     namespace assets = epix::assets;
     namespace render = epix::render;
     epix::task::IoTaskPool::get_or_init(epix::task::TaskPoolBuilder{}.num_threads(4).build());
-    constexpr std::array paths{"embedded://epix/shaders/maths.slang", "embedded://epix/shaders/view.wgsl",
+    constexpr std::array paths{"embedded://epix/shaders/maths.slang",
+                               "embedded://epix/shaders/color_operations.slang",
+                               "embedded://epix/shaders/bindless.slang", "embedded://epix/shaders/view.wgsl",
                                "embedded://epix/shaders/view.slang", "embedded://epix/shaders/globals.slang"};
     for (int generation = 0; generation < 3; ++generation) {
         SCOPED_TRACE(generation);

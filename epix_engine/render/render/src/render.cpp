@@ -13,6 +13,8 @@
 #include <vector>
 #include <webgpu/webgpu.hpp>
 
+#include "shared_shader_libraries.hpp"
+
 using namespace epix::render;
 using namespace epix::ecs;
 using namespace epix::app;
@@ -765,10 +767,10 @@ void RenderPlugin::attach(App& app) {
                                    .set_names(std::array{"sync main pipeline shaders", "process main pipeline"}));
 
     app.add_plugins(shader::ShaderPlugin{});
-    // Bevy's `RenderPlugin::build` loads the shared maths shader library here
-    // (`lib.rs:402`), and the mesh shaders import it for the affine and
-    // packed-normal helpers.
+    // Bevy RenderPlugin::finish loads maths, color operations and bindless
+    // together (lib.rs:402-404). Register them after ShaderPlugin's loader.
     register_maths_shader(app.world_mut());
+    epix::render::detail::register_color_and_bindless_shaders(app.world_mut());
     // WindowRenderPlugin owns ScreenshotPlugin, whose embedded blit shaders
     // require ShaderPlugin's loader to be registered first.
     app.add_plugins(render::window::WindowRenderPlugin{});
