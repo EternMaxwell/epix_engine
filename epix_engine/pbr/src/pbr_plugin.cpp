@@ -16,6 +16,8 @@
 #include <epix/pbr/ssr.hpp>
 #include <epix/render.hpp>
 
+#include "shared_shaders.hpp"
+
 namespace epix::pbr {
 
 namespace {
@@ -42,6 +44,8 @@ void remove_light_view_entities(ecs::On<ecs::Remove, LightViewEntities> event,
 }  // namespace
 
 void PbrPlugin::attach(epix::app::App& app) {
+    detail::register_shared_pbr_shaders(app.world_mut());
+
     // Bevy initialises the resource on the main app before it aggregates the plugin
     // tuple (`bevy_pbr/src/lib.rs:220`), and extracts it with the tuple at `:224`.
     app.world_mut().init_resource<DefaultOpaqueRendererMethod>();
