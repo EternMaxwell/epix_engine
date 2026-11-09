@@ -139,7 +139,7 @@ std::uint32_t AtlasAllocator::alloc_id(std::uint32_t index) const noexcept {
 std::uint32_t AtlasAllocator::find_suitable_rect(const AtlasSize& requested_size) {
     const std::size_t ideal_bucket = free_list_for_size(small_size_threshold_, large_size_threshold_, requested_size);
 
-    const bool use_worst_fit = ideal_bucket != kBucketSmall;
+    const bool use_worst_fit = ideal_bucket == kBucketLarge;
     for (std::size_t bucket = ideal_bucket; bucket < kBucketCount; ++bucket) {
         std::int32_t candidate_score = use_worst_fit ? 0 : std::numeric_limits<std::int32_t>::max();
         bool has_candidate           = false;
@@ -171,7 +171,7 @@ std::uint32_t AtlasAllocator::find_suitable_rect(const AtlasSize& requested_size
                     break;
                 }
 
-                // Favour the largest minimum dimension, except for small allocations.
+                // Large requests use worst fit; small and medium requests use best fit.
                 const std::int32_t score = std::min(dx, dy);
                 if ((use_worst_fit && score > candidate_score) || (!use_worst_fit && score < candidate_score)) {
                     candidate_score = score;

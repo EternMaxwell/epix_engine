@@ -23,10 +23,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 using namespace epix;
@@ -34,7 +36,44 @@ using namespace epix::app;
 using namespace epix::ecs;
 
 namespace {
+// Exercise the native bucket-selection sequence through the public builder.
+// These CPU images are discarded; the displayed row-copy scene stays unchanged.
+void check_atlas_selection() {
+    constexpr auto format = wgpu::TextureFormat::eRGBA8UnormSrgb;
+    const std::array<glm::uvec2, 13> sizes{{
+        {300, 20}, {40, 40}, {16, 16}, {200, 100}, {250, 250}, {600, 600},
+        {64, 64}, {32, 32}, {8, 300}, {128, 12}, {48, 48}, {256, 256}, {1, 1},
+    }};
+    const std::array<std::optional<image::URect>, 13> expected{{
+        image::URect{{0, 0}, {300, 20}}, image::URect{{0, 20}, {40, 60}},
+        image::URect{{300, 0}, {316, 16}}, image::URect{{40, 20}, {240, 120}},
+        image::URect{{40, 120}, {290, 370}}, std::nullopt,
+        image::URect{{40, 370}, {104, 434}}, image::URect{{40, 434}, {72, 466}},
+        image::URect{{290, 120}, {298, 420}}, image::URect{{316, 0}, {444, 12}},
+        image::URect{{104, 370}, {152, 418}}, std::nullopt,
+        image::URect{{300, 16}, {301, 17}},
+    }};
+    auto atlas = image::Image::create2d(512, 512, format);
+    auto layout = image::TextureAtlasLayout::new_empty(glm::uvec2{512, 512});
+    image::DynamicTextureAtlasBuilder builder(glm::uvec2{512, 512}, 0);
+    std::size_t inserted = 0;
+    for (std::size_t i = 0; i < sizes.size(); ++i) {
+        auto source = image::Image::create2d(sizes[i].x, sizes[i].y, format);
+        const auto result = builder.add_texture(layout, source, atlas);
+        if (expected[i]) {
+            if (!result || *result != inserted || layout.textures[*result] != *expected[i]) {
+                throw std::runtime_error("atlas allocation differs from the native bucket sequence");
+            }
+            ++inserted;
+        } else if (result || !std::holds_alternative<image::dynamic_texture_atlas_builder_error::FailedToAllocateSpace>(result.error())) {
+            throw std::runtime_error("atlas allocation did not report exhausted space");
+        }
+        if (layout.len() != inserted) throw std::runtime_error("atlas layout changed after rejected allocation");
+    }
+}
+
 void setup(Commands commands, ResMut<assets::Assets<image::Image>> images) {
+    check_atlas_selection();
     constexpr auto format = wgpu::TextureFormat::eRGBA8UnormSrgb;
     auto source = image::Image::create2d(2, 2, format);
     constexpr std::array<std::uint8_t, 16> colors{
@@ -109,7 +148,7 @@ void setup(Commands commands, ResMut<assets::Assets<image::Image>> images) {
         sprite.custom_size = glm::vec2{256, 256};
         commands.spawn(std::move(sprite), transform::Transform::from_xyz(float(i) * 400.0f - 400.0f, 0, 0));
     }
-    spdlog::info("[atlas-rows] CPU_READY: construction checks=1; conversion checks=1; retained rows=1; layout before recovery=0; recovery rectangle=(0,2)-(2,4)");
+    spdlog::info("[atlas-rows] CPU_READY: selection checks=13; construction checks=1; conversion checks=1; retained rows=1; layout before recovery=0; recovery rectangle=(0,2)-(2,4)");
 }
 }  // namespace
 

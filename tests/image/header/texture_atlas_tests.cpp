@@ -68,12 +68,12 @@ TEST(TextureAtlasSources, ResolvesIndexRectUvAndHandle) {
     EXPECT_EQ(sources.handle(layout_handle, source.id())->index, 0u);
 }
 
-// `guillotiere` 0.6.0's allocator decides where every texture lands in a dynamic atlas, so the port
+// `guillotiere` 0.6.2's allocator decides where every texture lands in a dynamic atlas, so the port
 // in `image/src/atlas_allocator.cpp` is asserted against the real crate's own placements rather than
 // against invariants: the expected rectangles below are a recorded dump of `guillotiere` (the
-// `tmp/guillotiere-fixture` Rust project, which depends on `guillotiere = "=0.6.0"`), including the
+// `tmp/bevy-image-fixture` Rust project with locked `guillotiere = "=0.6.2"`), including the
 // two requests in the first scenario that legitimately fail.
-TEST(AtlasAllocator, MatchesGuillotiere060Placements) {
+TEST(AtlasAllocator, MatchesGuillotiere062Placements) {
     const auto replay = [](image::detail::AtlasSize atlas, std::int32_t padding,
                            const std::vector<std::pair<std::int32_t, std::int32_t>>& textures,
                            const std::vector<std::optional<AtlasRect>>& expected) {
@@ -108,8 +108,8 @@ TEST(AtlasAllocator, MatchesGuillotiere060Placements) {
             {256, 256},
             {1, 1}},
            {rect(0, 0, 300, 20), rect(0, 20, 40, 60), rect(300, 0, 316, 16), rect(40, 20, 240, 120),
-            rect(40, 120, 290, 370), std::nullopt, rect(40, 370, 104, 434), rect(104, 370, 136, 402),
-            rect(290, 120, 298, 420), rect(136, 370, 264, 382), rect(136, 382, 184, 430), std::nullopt,
+            rect(40, 120, 290, 370), std::nullopt, rect(40, 370, 104, 434), rect(40, 434, 72, 466),
+            rect(290, 120, 298, 420), rect(316, 0, 444, 12), rect(104, 370, 152, 418), std::nullopt,
             rect(300, 16, 301, 17)});
 
     // A glyph-like sequence with the one-pixel padding `DynamicTextureAtlasBuilder` adds.

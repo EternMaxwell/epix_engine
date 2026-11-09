@@ -60,8 +60,8 @@ struct AtlasAllocation {
 };
 
 /**
- * @brief A port of `guillotiere` 0.6.0's `AtlasAllocator`, which is what Bevy's
- * `DynamicTextureAtlasBuilder` allocates through.
+ * @brief A port of `guillotiere` 0.6.2's `AtlasAllocator`, the version resolved by
+ * the Bevy 0.18 reference fixture for `DynamicTextureAtlasBuilder`.
  *
  * Only the construction and `allocate` paths are ported, because that is all the builder uses;
  * `deallocate`, `grow`, `rearrange` and the wireframe/serde surfaces are out of scope for this
