@@ -57,51 +57,31 @@ struct TonemappingSharedShaderHandle {
     assets::Handle<shader::Shader> value;
 };
 // Faithful Slang port of Bevy 0.18 tonemapping.wgsl + tonemapping_shared.wgsl +
-// lut_bindings.wgsl (with bevy_render maths::{powsafe, PI_2} and
-// color_operations::{hsv_to_rgb, rgb_to_hsv} inlined). The method and
+// lut_bindings.wgsl, importing the shared render maths and colour libraries.
+// The method and
 // color-grading flags are selected per pipeline via shader_defs preprocessor
 // macros, exactly like Bevy; LUT-requiring methods sample the corresponding
 // bundled 3D LUT and methods that do not use a LUT never observe that binding.
 constexpr std::string_view kTonemappingSharedSlang = R"slang(
 module "epix/tonemapping";
 import epix.view;
+import epix.maths;
+import epix.color_operations;
 
 namespace epix::tonemapping {
 
-static const float PI = 3.141592653589793;
-static const float PI_2 = 6.283185307179586;
-static const float FRAC_PI_3 = 1.0471975511965976;
-
-// maths.wgsl powsafe: pow() but safe for NaNs/negatives.
+// Keep the existing exported convenience wrapper on the shared native helper.
 public float3 powsafe(float3 color, float power) {
-    return pow(abs(color), float3(power)) * sign(color);
-}
-// color_operations.wgsl hsv_to_rgb / rgb_to_hsv.
-float3 hsv_to_rgb(float3 hsv) {
-    float3 n = float3(5.0, 3.0, 1.0);
-    float3 k = (n + hsv.x / FRAC_PI_3) % 6.0;
-    return hsv.z - hsv.z * hsv.y * max(float3(0.0), min(k, min(4.0 - k, float3(1.0))));
-}
-float3 rgb_to_hsv(float3 rgb) {
-    float x_max = max(rgb.r, max(rgb.g, rgb.b));
-    float x_min = min(rgb.r, min(rgb.g, rgb.b));
-    float c = x_max - x_min;
-    float3 swizzle = float3(0.0);
-    if (x_max == rgb.r) { swizzle = float3(rgb.g, rgb.b, 0.0); }
-    else if (x_max == rgb.g) { swizzle = float3(rgb.b, rgb.r, 2.0); }
-    else { swizzle = float3(rgb.r, rgb.g, 4.0); }
-    float h = FRAC_PI_3 * frac(((swizzle.x - swizzle.y) / c + swizzle.z) / 6.0) * 6.0;
-    float s = 0.0;
-    if (x_max > 0.0) { s = c / x_max; }
-    return float3(h, s, x_max);
+    return epix::maths::powsafe(color, power);
 }
 
-static const float LEVEL_MARGIN = 0.1;
-static const float LEVEL_MARGIN_DIV = 0.5 / LEVEL_MARGIN;
+public static const float LEVEL_MARGIN = 0.1;
+public static const float LEVEL_MARGIN_DIV = 0.5 / LEVEL_MARGIN;
+public static const float TONY_MC_MAPFACE_LUT_DIMS = 48.0;
 
 // lut_bindings.wgsl sample_current_lut: sample the LUT for methods that need
 // it, otherwise return magenta (placeholder).
-float3 sample_current_lut(float3 p, Texture3D<float4> lut_texture, SamplerState lut_sampler) {
+public float3 sample_current_lut(float3 p, Texture3D<float4> lut_texture, SamplerState lut_sampler) {
 #if defined(TONEMAP_METHOD_AGX) || defined(TONEMAP_METHOD_TONY_MC_MAPFACE) || defined(TONEMAP_METHOD_BLENDER_FILMIC)
     return lut_texture.SampleLevel(lut_sampler, p, 0.0).rgb;
 #else
@@ -110,17 +90,19 @@ float3 sample_current_lut(float3 p, Texture3D<float4> lut_texture, SamplerState 
 }
 
 // --- SomewhatBoringDisplayTransform ---
-float3 rgb_to_ycbcr(float3 col) {
+public float3 rgb_to_ycbcr(float3 col) {
     float3x3 m = float3x3(
         0.2126, 0.7152, 0.0722,
         -0.1146, -0.3854, 0.5,
         0.5, -0.4542, -0.0458);
-    return mul(col, m);
+    // WGSL's constructor supplies columns and returns col * m. Slang's
+    // constructor supplies rows, so this is the same mathematical product.
+    return mul(m, col);
 }
-float tonemap_curve(float v) { return 1.0 - exp(-v); }
-float3 tonemap_curve3(float3 v) { return float3(tonemap_curve(v.r), tonemap_curve(v.g), tonemap_curve(v.b)); }
-float tonemapping_luminance(float3 v) { return dot(v, float3(0.2126, 0.7152, 0.0722)); }
-float3 somewhat_boring_display_transform(float3 col) {
+public float tonemap_curve(float v) { return 1.0 - exp(-v); }
+public float3 tonemap_curve3_(float3 v) { return float3(tonemap_curve(v.r), tonemap_curve(v.g), tonemap_curve(v.b)); }
+public float tonemapping_luminance(float3 v) { return dot(v, float3(0.2126, 0.7152, 0.0722)); }
+public float3 somewhat_boring_display_transform(float3 col) {
     float3 boring_color = col;
     float3 ycbcr = rgb_to_ycbcr(boring_color);
     float bt = tonemap_curve(length(ycbcr.yz) * 2.4);
@@ -130,24 +112,25 @@ float3 somewhat_boring_display_transform(float3 col) {
     float tm_luma = tonemap_curve(ycbcr.x);
     float3 tm0 = boring_color.rgb * max(0.0, tm_luma / max(1e-5, tonemapping_luminance(boring_color.rgb)));
     float final_mult = 0.97;
-    float3 tm1 = tonemap_curve3(desat_col);
+    float3 tm1 = tonemap_curve3_(desat_col);
     boring_color = lerp(tm0, tm1, bt * bt);
     return boring_color * final_mult;
 }
 
 // --- Tony McMapface ---
-float3 sample_tony_mc_mapface_lut(float3 stimulus, Texture3D<float4> lut_texture, SamplerState lut_sampler) {
-    float3 uv = (stimulus / (stimulus + 1.0)) * (47.0 / 48.0) + 0.5 / 48.0;
+public float3 sample_tony_mc_mapface_lut(float3 stimulus, Texture3D<float4> lut_texture, SamplerState lut_sampler) {
+    float3 uv = (stimulus / (stimulus + 1.0)) * ((TONY_MC_MAPFACE_LUT_DIMS - 1.0) / TONY_MC_MAPFACE_LUT_DIMS)
+        + 0.5 / TONY_MC_MAPFACE_LUT_DIMS;
     return sample_current_lut(saturate(uv), lut_texture, lut_sampler);
 }
 
 // --- ACES Fitted ---
-float3 RRTAndODTFit(float3 v) {
+public float3 RRTAndODTFit(float3 v) {
     float3 a = v * (v + 0.0245786) - 0.000090537;
     float3 b = v * (0.983729 * v + 0.4329510) + 0.238081;
     return a / b;
 }
-float3 ACESFitted(float3 color) {
+public float3 ACESFitted(float3 color) {
     float3 fitted_color = color;
     float3x3 rgb_to_rrt = float3x3(
         0.59719, 0.35458, 0.04823,
@@ -164,11 +147,11 @@ float3 ACESFitted(float3 color) {
 }
 
 // --- AgX ---
-float3 saturation_(float3 color, float saturationAmount) {
+public float3 saturation(float3 color, float saturationAmount) {
     float luma = tonemapping_luminance(color);
     return lerp(float3(luma), color, float3(saturationAmount));
 }
-float3 convertOpenDomainToNormalizedLog2_(float3 color, float minimum_ev, float maximum_ev) {
+public float3 convertOpenDomainToNormalizedLog2_(float3 color, float minimum_ev, float maximum_ev) {
     float in_midgray = 0.18;
     float3 normalized_color = max(float3(0.0), color);
     normalized_color = normalized_color < float3(0.00003051757) ? float3(0.00001525878) + normalized_color : normalized_color;
@@ -176,7 +159,15 @@ float3 convertOpenDomainToNormalizedLog2_(float3 color, float minimum_ev, float 
     float total_exposure = maximum_ev - minimum_ev;
     return (normalized_color - minimum_ev) / total_exposure;
 }
-float3 applyAgXLog(float3 image) {
+public float3 convertNormalizedLog2ToOpenDomain(float3 color, float minimum_ev, float maximum_ev) {
+    float3 open_color = color;
+    float in_midgray = 0.18;
+    float total_exposure = maximum_ev - minimum_ev;
+    open_color = (open_color * total_exposure) + minimum_ev;
+    open_color = pow(float3(2.0), open_color);
+    return open_color * in_midgray;
+}
+public float3 applyAgXLog(float3 image) {
     float3 prepared_image = max(float3(0.0), image);
     float r = dot(prepared_image, float3(0.84247906, 0.0784336, 0.07922375));
     float g = dot(prepared_image, float3(0.04232824, 0.87846864, 0.07916613));
@@ -185,35 +176,36 @@ float3 applyAgXLog(float3 image) {
     prepared_image = convertOpenDomainToNormalizedLog2_(prepared_image, -10.0, 6.5);
     return clamp(prepared_image, float3(0.0), float3(1.0));
 }
-float3 applyLUT3D(float3 image, float block_size, Texture3D<float4> lut_texture, SamplerState lut_sampler) {
+public float3 applyLUT3D(float3 image, float block_size, Texture3D<float4> lut_texture, SamplerState lut_sampler) {
     return sample_current_lut(image * ((block_size - 1.0) / block_size) + 0.5 / block_size,
                               lut_texture, lut_sampler);
 }
 
 // --- BlenderFilmic ---
-float3 sample_blender_filmic_lut(float3 stimulus, Texture3D<float4> lut_texture, SamplerState lut_sampler) {
+public float3 sample_blender_filmic_lut(float3 stimulus, Texture3D<float4> lut_texture, SamplerState lut_sampler) {
     float block_size = 64.0;
     float3 normalized = saturate(convertOpenDomainToNormalizedLog2_(stimulus, -11.0, 12.0));
     return applyLUT3D(normalized, block_size, lut_texture, lut_sampler);
 }
 
 // --- generic tonemapping methods ---
-float3 tonemapping_reinhard(float3 color) { return color / (1.0 + color); }
-float3 tonemapping_change_luminance(float3 c_in, float l_out) {
+public float3 tonemapping_reinhard(float3 color) { return color / (1.0 + color); }
+public float3 tonemapping_change_luminance(float3 c_in, float l_out) {
     float l_in = tonemapping_luminance(c_in);
     return c_in * (l_out / l_in);
 }
-float3 tonemapping_reinhard_luminance(float3 color) {
+public float3 tonemapping_reinhard_luminance(float3 color) {
     float l_old = tonemapping_luminance(color);
     float l_new = l_old / (1.0 + l_old);
     return tonemapping_change_luminance(color, l_new);
 }
+public float3 rgb_to_srgb_simple(float3 color) { return pow(color, float3(1.0 / 2.2)); }
 public float3 screen_space_dither(float2 frag_coord) {
     float3 dither = float3(dot(float2(171.0, 231.0), frag_coord));
     dither = frac(dither.rgb / float3(103.0, 71.0, 97.0));
     return (dither - 0.5) / 255.0;
 }
-float3 sectional_color_grading(float3 in_color, inout epix::view::ColorGrading color_grading) {
+public float3 sectional_color_grading(float3 in_color, inout epix::view::ColorGrading color_grading) {
     float3 color = in_color;
     float level = (color.r + color.g + color.b) / 3.0;
     float3 levels = float3(0.0);
@@ -244,17 +236,17 @@ float3 sectional_color_grading(float3 in_color, inout epix::view::ColorGrading c
     return max(color, float3(0.0));
 }
 public float4 tone_mapping(float4 in_color,
-                           inout epix::view::ColorGrading color_grading,
+                           epix::view::ColorGrading color_grading,
                            Texture3D<float4> lut_texture,
                            SamplerState lut_sampler) {
     float3 color = max(in_color.rgb, float3(0.0));
 #if defined(HUE_ROTATE)
-    float3 hsv = rgb_to_hsv(color);
-    hsv.r = (hsv.r + color_grading.hue) % PI_2;
-    color = hsv_to_rgb(hsv);
+    float3 hsv = epix::color_operations::rgb_to_hsv(color);
+    hsv.r = (hsv.r + color_grading.hue) % epix::maths::PI_2;
+    color = epix::color_operations::hsv_to_rgb(hsv);
 #endif
 #if defined(WHITE_BALANCE)
-    color = max(color_grading.balance * color, float3(0.0));
+    color = max(mul(color_grading.balance, color), float3(0.0));
 #endif
 #if defined(SECTIONAL_COLOR_GRADING)
     color = sectional_color_grading(color, color_grading);
@@ -278,8 +270,16 @@ public float4 tone_mapping(float4 in_color,
 #elif defined(TONEMAP_METHOD_BLENDER_FILMIC)
     color = sample_blender_filmic_lut(color.rgb, lut_texture, lut_sampler);
 #endif
-    color = saturation_(color, color_grading.post_saturation);
+    color = saturation(color, color_grading.post_saturation);
     return float4(color, in_color.a);
+}
+public float4 approximate_inverse_tone_mapping(float4 in_color,
+                                               epix::view::ColorGrading color_grading,
+                                               Texture3D<float4> lut_texture,
+                                               SamplerState lut_sampler) {
+    float4 out_color = tone_mapping(in_color, color_grading, lut_texture, lut_sampler);
+    float approximate_ratio = length(in_color.rgb) / length(out_color.rgb);
+    return float4(in_color.rgb * approximate_ratio, in_color.a);
 }
 }
 )slang";
