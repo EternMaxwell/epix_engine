@@ -22,6 +22,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
 #include <tuple>
@@ -46,6 +47,27 @@ void setup(Commands commands, ResMut<assets::Assets<image::Image>> images) {
         .add_texture(std::nullopt, source);
     auto complete = complete_builder.build();
     if (!complete) throw std::runtime_error("complete atlas construction failed");
+
+    auto oversized = image::Image(wgpu::Extent3D()
+        .setWidth(static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) + 1u)
+        .setHeight(1).setDepthOrArrayLayers(1), wgpu::TextureDimension::e2D, format, assets::MAIN_WORLD);
+    auto dimension_atlas = image::Image::create2d(4, 4, format);
+    auto dimension_layout = image::TextureAtlasLayout::new_empty(glm::uvec2{4, 4});
+    image::DynamicTextureAtlasBuilder dimension_builder(glm::uvec2{4, 4}, 0);
+    bool conversion_rejected = false;
+    try {
+        (void)dimension_builder.add_texture(dimension_layout, oversized, dimension_atlas);
+    } catch (const std::out_of_range&) {
+        conversion_rejected = true;
+    }
+    if (!conversion_rejected || !dimension_layout.is_empty()) {
+        throw std::runtime_error("atlas dimension conversion did not reject before allocation");
+    }
+    const auto first_slot = dimension_builder.add_texture(dimension_layout, source, dimension_atlas);
+    if (!first_slot || *first_slot != 0 || dimension_layout.textures[*first_slot] != image::URect{{0, 0}, {2, 2}} ||
+        *dimension_atlas.data_ref() != *std::get<2>(*complete).data_ref()) {
+        throw std::runtime_error("atlas dimension rejection changed the first recoverable slot or image");
+    }
 
     auto short_source = source;
     auto bytes = *source.data_ref();
@@ -73,13 +95,13 @@ void setup(Commands commands, ResMut<assets::Assets<image::Image>> images) {
     }
 
     commands.spawn(camera::Camera2d{}, transform::Transform{}, core_graph::Tonemapping::None, render::view::Msaa::Off);
-    std::array panels{std::move(std::get<2>(*complete)), std::move(failed_snapshot), std::move(atlas)};
+    std::array panels{std::move(dimension_atlas), std::move(failed_snapshot), std::move(atlas)};
     for (std::size_t i = 0; i < panels.size(); ++i) {
         auto sprite = sprite::Sprite::from_image(images->emplace(std::move(panels[i])));
         sprite.custom_size = glm::vec2{256, 256};
         commands.spawn(std::move(sprite), transform::Transform::from_xyz(float(i) * 400.0f - 400.0f, 0, 0));
     }
-    spdlog::info("[atlas-rows] CPU_READY: retained rows=1; layout before recovery=0; recovery rectangle=(0,2)-(2,4)");
+    spdlog::info("[atlas-rows] CPU_READY: conversion checks=1; retained rows=1; layout before recovery=0; recovery rectangle=(0,2)-(2,4)");
 }
 }  // namespace
 

@@ -7,6 +7,7 @@
 #include <epix/image/detail/rectangle_pack.hpp>
 #include <epix/image/texture_atlas.hpp>
 #include <map>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -20,6 +21,13 @@
 namespace epix::image {
 
 namespace {
+std::int32_t checked_atlas_dimension(std::uint32_t size) {
+    if (size > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
+        throw std::out_of_range("Texture atlas padded dimension exceeds the allocator's signed range");
+    }
+    return static_cast<std::int32_t>(size);
+}
+
 void copy_atlas_row(std::span<std::byte> destination,
                     std::size_t destination_offset,
                     std::span<const std::byte> source,
@@ -96,7 +104,7 @@ DynamicTextureAtlasBuilder::DynamicTextureAtlasBuilder(glm::uvec2 size, std::uin
 std::expected<std::size_t, DynamicTextureAtlasBuilderError> DynamicTextureAtlasBuilder::add_texture(
     TextureAtlasLayout& atlas_layout, const Image& texture, Image& atlas_texture) {
     const auto allocation = atlas_allocator.allocate(detail::AtlasSize{
-        static_cast<std::int32_t>(texture.width() + padding), static_cast<std::int32_t>(texture.height() + padding)});
+        checked_atlas_dimension(texture.width() + padding), checked_atlas_dimension(texture.height() + padding)});
     if (!allocation)
         return std::unexpected(
             DynamicTextureAtlasBuilderError{dynamic_texture_atlas_builder_error::FailedToAllocateSpace{}});
