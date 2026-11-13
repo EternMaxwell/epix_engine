@@ -25,7 +25,8 @@ TEST(PbrShaderLibraries, EveryAppRetainsLibrariesWithoutConsumerHandles) {
     namespace render = epix::render;
     epix::task::IoTaskPool::get_or_init(epix::task::TaskPoolBuilder{}.num_threads(4).build());
     constexpr std::array paths{"embedded://pbr/utils.slang", "embedded://pbr/clustered_forward.slang",
-                               "embedded://pbr/light_probe.slang"};
+                               "embedded://pbr/light_probe.slang", "embedded://pbr/shadow_sampling.slang",
+                               "embedded://pbr/shadows.slang"};
     for (int generation = 0; generation < 3; ++generation) {
         SCOPED_TRACE(generation);
         auto app = epix::app::App::create();
