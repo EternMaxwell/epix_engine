@@ -1614,11 +1614,11 @@ void MeshRenderPlugin::attach(epix::app::App& app) {
         render_app->get().add_systems(
             epix::app::ScheduleInfo(epix::render::Render),
             epix::ecs::into(prepare_mesh_bind_groups_gpu)
-                .in_set(epix::render::RenderSystems::PrepareResources)
+                .in_set(epix::render::RenderSystems::PrepareBindGroups)
                 .set_name("prepare mesh bind groups"));
 
-        // Bevy writes the phase input buffers in the flush that follows, and the phase
-        // preparation above reads the buffers the previous flush left behind.
+        // Bevy uploads the current frame's buffers before bind-group preparation,
+        // including buffers allocated or grown for this frame.
         render_app->get().add_systems(
             epix::app::ScheduleInfo(epix::render::Render),
             epix::ecs::into(epix::render::batching::write_batched_instance_buffers<MeshPipeline>)
@@ -1643,11 +1643,11 @@ void MeshRenderPlugin::attach(epix::app::App& app) {
                 .set_name("write batched cpu instance buffer"));
 
         // Bevy's `prepare_mesh_bind_groups`, which on this path builds one set of groups for
-        // the whole scene. It runs in `PrepareResources`, as Bevy registers it.
+        // the whole scene, after the current frame's instance-buffer upload.
         render_app->get().add_systems(
             epix::app::ScheduleInfo(epix::render::Render),
             epix::ecs::into(prepare_mesh_bind_groups_cpu)
-                .in_set(epix::render::RenderSystems::PrepareResources)
+                .in_set(epix::render::RenderSystems::PrepareBindGroups)
                 .set_name("prepare mesh bind groups"));
 
         // Bevy registers the CPU instance-buffer clear in this branch alone
