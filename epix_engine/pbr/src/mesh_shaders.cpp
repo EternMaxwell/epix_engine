@@ -154,38 +154,38 @@ float2 epix_unpack2x16unorm(uint packed) {
 
 // Samples the lightmap, if any, and returns indirect illumination from it.
 public float3 lightmap(float2 uv, float exposure, uint instance_index) {
-    const uint2 packed_uv_rect = epix::mesh_bindings::mesh_instance(instance_index).lightmap_uv_rect;
+    const uint2 packed_uv_rect = mesh_instance(instance_index).lightmap_uv_rect;
     const float4 uv_rect = float4(epix_unpack2x16unorm(packed_uv_rect.x),
                                   epix_unpack2x16unorm(packed_uv_rect.y));
     const float2 lightmap_uv = lerp(uv_rect.xy, uv_rect.zw, uv);
     const uint lightmap_slot =
-        epix::mesh_bindings::mesh_instance(instance_index).material_and_lightmap_bind_group_slot >> 16u;
+        mesh_instance(instance_index).material_and_lightmap_bind_group_slot >> 16u;
 
     // Bicubic 4-tap, as in Bevy and the two references it cites.
 #ifdef LIGHTMAP_BICUBIC_SAMPLING
-    const float2 texture_size = float2(epix::lightmap::lightmap_size(lightmap_slot));
+    const float2 texture_size = float2(lightmap_size(lightmap_slot));
     const float2 texel_size = 1.0 / texture_size;
     const float2 puv = lightmap_uv * texture_size + 0.5;
     const float2 iuv = floor(puv);
     const float2 fuv = frac(puv);
-    const float g0x = epix::lightmap::g0(fuv.x);
-    const float g1x = epix::lightmap::g1(fuv.x);
-    const float h0x = epix::lightmap::h0_approx(fuv.x);
-    const float h1x = epix::lightmap::h1_approx(fuv.x);
-    const float h0y = epix::lightmap::h0_approx(fuv.y);
-    const float h1y = epix::lightmap::h1_approx(fuv.y);
+    const float g0x = g0(fuv.x);
+    const float g1x = g1(fuv.x);
+    const float h0x = h0_approx(fuv.x);
+    const float h1x = h1_approx(fuv.x);
+    const float h0y = h0_approx(fuv.y);
+    const float h1y = h1_approx(fuv.y);
     const float2 p0 = (float2(iuv.x + h0x, iuv.y + h0y) - 0.5) * texel_size;
     const float2 p1 = (float2(iuv.x + h1x, iuv.y + h0y) - 0.5) * texel_size;
     const float2 p2 = (float2(iuv.x + h0x, iuv.y + h1y) - 0.5) * texel_size;
     const float2 p3 = (float2(iuv.x + h1x, iuv.y + h1y) - 0.5) * texel_size;
-    const float3 color = epix::lightmap::g0(fuv.y) *
-                             (g0x * epix::lightmap::sample(p0, lightmap_slot) +
-                              g1x * epix::lightmap::sample(p1, lightmap_slot)) +
-                         epix::lightmap::g1(fuv.y) *
-                             (g0x * epix::lightmap::sample(p2, lightmap_slot) +
-                              g1x * epix::lightmap::sample(p3, lightmap_slot));
+    const float3 color = g0(fuv.y) *
+                             (g0x * sample(p0, lightmap_slot) +
+                              g1x * sample(p1, lightmap_slot)) +
+                         g1(fuv.y) *
+                             (g0x * sample(p2, lightmap_slot) +
+                              g1x * sample(p3, lightmap_slot));
 #else
-    const float3 color = epix::lightmap::sample(lightmap_uv, lightmap_slot);
+    const float3 color = sample(lightmap_uv, lightmap_slot);
 #endif
 
     return color * exposure;
@@ -220,8 +220,8 @@ public float w0(float a) { return (1.0 / 6.0) * (a * (a * (-a + 3.0) - 3.0) + 1.
 public float w1(float a) { return (1.0 / 6.0) * (a * a * (3.0 * a - 6.0) + 4.0); }
 public float w2(float a) { return (1.0 / 6.0) * (a * (a * (-3.0 * a + 3.0) + 3.0) + 1.0); }
 public float w3(float a) { return (1.0 / 6.0) * (a * a * a); }
-public float g0(float a) { return epix::lightmap::w0(a) + epix::lightmap::w1(a); }
-public float g1(float a) { return epix::lightmap::w2(a) + epix::lightmap::w3(a); }
+public float g0(float a) { return w0(a) + w1(a); }
+public float g1(float a) { return w2(a) + w3(a); }
 public float h0_approx(float a) { return -0.2 - a * (0.24 * a - 0.44); }
 public float h1_approx(float a) { return 1.0 + a * (0.24 * a - 0.04); }
 )slang";
