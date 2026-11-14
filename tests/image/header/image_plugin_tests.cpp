@@ -33,8 +33,11 @@ TEST(ImagePlugin, InstallsBevyFallbackImageAssets) {
     app.add_plugins(epix::image::ImagePlugin{});
 
     const auto& images = app.world().resource<epix::assets::Assets<epix::image::Image>>();
+    EXPECT_EQ(epix::image::DEFAULT_IMAGE_HANDLE, epix::assets::Handle<epix::image::Image>{});
     const auto opaque  = images.get(epix::image::DEFAULT_IMAGE_HANDLE.id());
     ASSERT_TRUE(opaque.has_value());
+    ASSERT_TRUE(images.get(epix::assets::Handle<epix::image::Image>{}));
+    EXPECT_EQ(&images.get(epix::assets::Handle<epix::image::Image>{})->get(), &opaque->get());
     EXPECT_EQ(opaque->get().width(), 1u);
     EXPECT_EQ(opaque->get().height(), 1u);
     EXPECT_EQ(opaque->get().texture_format(), wgpu::TextureFormat::eRGBA8UnormSrgb);

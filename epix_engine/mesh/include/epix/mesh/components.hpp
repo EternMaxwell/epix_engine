@@ -18,7 +18,7 @@ namespace epix::mesh {
 /** @brief Component associating an entity with a mesh asset for 2D rendering
  * (Bevy `bevy_mesh::Mesh2d`). */
 EPIX_EXPORT struct Mesh2d {
-    assets::Handle<Mesh> handle{assets::AssetId<Mesh>::invalid()};
+    assets::Handle<Mesh> handle{};
 
     Mesh2d() = default;
     explicit Mesh2d(assets::Handle<Mesh> handle) : handle(std::move(handle)) {}
@@ -52,7 +52,7 @@ EPIX_EXPORT struct Mesh2d {
 /** @brief Component associating an entity with a mesh asset for 3D rendering
  * (Bevy `bevy_mesh::Mesh3d`). */
 EPIX_EXPORT struct Mesh3d {
-    assets::Handle<Mesh> handle{assets::AssetId<Mesh>::invalid()};
+    assets::Handle<Mesh> handle{};
 
     Mesh3d() = default;
     explicit Mesh3d(assets::Handle<Mesh> handle) : handle(std::move(handle)) {}

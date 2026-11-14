@@ -49,7 +49,7 @@ EPIX_EXPORT struct EPIX_API TextureAtlasLayout {
 
 /** @brief Atlas layout handle and selected region index. */
 EPIX_EXPORT struct TextureAtlas {
-    assets::Handle<TextureAtlasLayout> layout{assets::AssetId<TextureAtlasLayout>::invalid()};
+    assets::Handle<TextureAtlasLayout> layout{};
     std::size_t index = 0;
 
     TextureAtlas() = default;

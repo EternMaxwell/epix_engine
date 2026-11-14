@@ -4889,7 +4889,8 @@ TEST(MeshExtraction, QueuesVisibleMeshesAndRemovals) {
     ASSERT_EQ(gpu.changed.size(), 1u) << "only the visible mesh produces an instance";
     const auto& [entity, builder, culling_data] = gpu.changed.front();
     EXPECT_EQ(entity, MainEntity{visible_entity});
-    EXPECT_EQ(builder.shared.mesh_asset_id, epix::assets::AssetId<epix::mesh::Mesh>::invalid());
+    EXPECT_EQ(builder.shared.mesh_asset_id, epix::assets::AssetId<epix::mesh::Mesh>{});
+    EXPECT_NE(builder.shared.mesh_asset_id, epix::assets::AssetId<epix::mesh::Mesh>::invalid());
     EXPECT_TRUE(builder.shared.flags.contains(epix::pbr::RenderMeshInstanceFlags::SHADOW_CASTER));
     EXPECT_TRUE(builder.shared.flags.contains(epix::pbr::RenderMeshInstanceFlags::AUTOMATIC_BATCHING));
     EXPECT_FALSE(builder.shared.flags.contains(epix::pbr::RenderMeshInstanceFlags::HAS_PREVIOUS_TRANSFORM))

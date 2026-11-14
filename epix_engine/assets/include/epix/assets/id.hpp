@@ -31,7 +31,9 @@ static_assert(std::three_way_comparable<uuids::uuid>);
 namespace epix::assets {
 EPIX_EXPORT struct EPIX_API UntypedAssetId;
 
-constexpr uuids::uuid INVALID_UUID = uuids::uuid::from_string("1038587c-0b8d-4f2e-8a3f-1a2b3c4d5e6f").value();
+/** @brief Assignable identity shared by default typed asset ids and handles. */
+inline constexpr uuids::uuid DEFAULT_UUID = uuids::uuid::from_string("97128bb1-2588-480b-bdc6-87b4adbec477").value();
+inline constexpr uuids::uuid INVALID_UUID = uuids::uuid::from_string("1038587c-0b8d-4f2e-8a3f-1a2b3c4d5e6f").value();
 
 /** @brief Strongly-typed asset identifier, holding either an AssetIndex or a UUID.
  *  @tparam T The asset type this id refers to. */
@@ -40,7 +42,8 @@ struct AssetId : public std::variant<AssetIndex, uuids::uuid> {
     /** @brief Return a sentinel id that compares unequal to any valid id. */
     static AssetId<T> invalid() noexcept { return AssetId<T>(INVALID_UUID); }
 
-    AssetId()                             = delete;
+    /** @brief Name the assignable default asset, not the invalid sentinel. */
+    AssetId() noexcept : std::variant<AssetIndex, uuids::uuid>(DEFAULT_UUID) {}
     AssetId(const AssetId<T>&)            = default;
     AssetId(AssetId<T>&&)                 = default;
     AssetId& operator=(const AssetId<T>&) = default;

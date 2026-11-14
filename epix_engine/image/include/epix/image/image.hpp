@@ -1292,7 +1292,7 @@ EPIX_EXPORT class EPIX_API Image {
 /** @brief The persistent opaque-white fallback image installed by
  * `ImagePlugin`, corresponding to Bevy's
  * `Handle<Image>::default()`. */
-inline const assets::Handle<Image> DEFAULT_IMAGE_HANDLE{uuids::uuid{}};
+inline const assets::Handle<Image> DEFAULT_IMAGE_HANDLE{};
 
 /** @brief The persistent transparent-white fallback image installed by
  * `ImagePlugin`, matching Bevy's

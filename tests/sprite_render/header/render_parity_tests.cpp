@@ -442,16 +442,16 @@ TEST(Material2dRenderCommand, SkipsWhenTheInstanceOrPreparedMaterialIsMissing) {
  *  inserts it at `Handle::<ColorMaterial>::default()`,
  *  `bevy_sprite_render/src/mesh2d/color_material.rs:21-32`).
  *
- *  Bevy's plugin inserts its magenta default *at the default-asset handle*, which
- *  is what makes that handle resolve. Epix names the handle instead, because its
- *  `Handle` deletes the default constructor - so the property to check is that the
- *  named handle resolves the material, which is what this does through the same
- *  `Assets::insert` the plugin calls. A material stored at a freshly allocated
- *  index would fail this: it would exist with nothing able to name it. */
+ *  The named constant, default typed handle and default mesh material component
+ *  must all resolve the same asset, rather than a newly allocated index. */
 TEST(Material2dPlugin, DefaultColorMaterialResolvesAtItsWellKnownHandle) {
     using Material = sprite_render::ColorMaterial;
 
     epix::assets::Assets<Material> materials;
+    static_assert(std::default_initializable<sprite_render::MeshMaterial2d<Material>>);
+    const sprite_render::MeshMaterial2d<Material> component;
+    EXPECT_EQ(component.id(), assets::AssetId<Material>{});
+    EXPECT_EQ(component.handle, sprite_render::DEFAULT_COLOR_MATERIAL_HANDLE);
     EXPECT_FALSE(materials.get(sprite_render::DEFAULT_COLOR_MATERIAL_HANDLE).has_value())
         << "nothing is there before the plugin inserts it";
 
@@ -461,6 +461,8 @@ TEST(Material2dPlugin, DefaultColorMaterialResolvesAtItsWellKnownHandle) {
 
     const auto resolved = materials.get(sprite_render::DEFAULT_COLOR_MATERIAL_HANDLE);
     ASSERT_TRUE(resolved.has_value()) << "and the well-known handle resolves it";
+    ASSERT_TRUE(materials.get(component.handle));
+    EXPECT_EQ(&materials.get(component.handle)->get(), &resolved->get());
     const ::epix::color::Color expected_magenta = ::epix::color::Color::linear_rgba(1.0f, 0.0f, 1.0f, 1.0f);
     EXPECT_EQ(resolved->get().color, expected_magenta) << "the default is Bevy's magenta";
 }

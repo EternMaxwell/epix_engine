@@ -62,6 +62,16 @@ struct epix::render::render_resource::AsBindGroup<PlainMaterial> : TraitBindGrou
 template <>
 struct epix::render::render_resource::AsBindGroup<CustomMaterial> : TraitBindGroup<CustomMaterial, int> {};
 
+TEST(MaterialTrait, DefaultMeshMaterialNamesAssignableDefaultAsset) {
+    static_assert(std::default_initializable<pbr::MeshMaterial3d<PlainMaterial>>);
+    const pbr::MeshMaterial3d<PlainMaterial> component;
+    Assets<PlainMaterial> materials;
+    EXPECT_EQ(component.id(), AssetId<PlainMaterial>{});
+    EXPECT_NE(component.id(), AssetId<PlainMaterial>::invalid());
+    ASSERT_TRUE(materials.insert(Handle<PlainMaterial>{}, PlainMaterial{}));
+    EXPECT_TRUE(materials.get(component.handle));
+}
+
 /** @brief The 3D material trait answers with Bevy's defaults (Bevy `Material`,
  *  `bevy_pbr/src/material.rs:138-273`).
  *

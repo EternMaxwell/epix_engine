@@ -30,16 +30,15 @@ EPIX_EXPORT inline constexpr std::size_t LIGHTMAPS_PER_SLAB = 4;
  *
  *  When it is on an entity that also carries a `Mesh3d` and a `StandardMaterial`,
  *  and the mesh has a second UV layer, the lightmap is sampled with those UVs.
- *  Bevy derives `Component, Clone, Reflect` but *not* `Default` - the image handle
- *  is what the component is about - so there is no default construction here
- *  either, the same shape `RenderMeshInstanceShared` records for its mesh id. */
+ *  Bevy's manual `Default` implementation uses the default image, the full UV
+ *  rectangle and non-bicubic sampling (`lightmap/mod.rs:325-333`). */
 EPIX_EXPORT struct Lightmap {
     /** @brief The lightmap texture. */
-    assets::Handle<::epix::image::Image> image{assets::AssetId<::epix::image::Image>::invalid()};
+    assets::Handle<::epix::image::Image> image{};
     /** @brief The rectangle within the texture the UVs are relative to, from
      *  `(0, 0)` to `(1, 1)`; a lightmap atlas packs several meshes into one
      *  texture this way. */
-    ::epix::image::Rect uv_rect{};
+    ::epix::image::Rect uv_rect{{0.0f, 0.0f}, {1.0f, 1.0f}};
     /** @brief Whether to sample this lightmap bicubically: higher quality but
      *  slower, and it can leak, and the texture's sampler must then be linear. */
     bool bicubic_sampling = false;

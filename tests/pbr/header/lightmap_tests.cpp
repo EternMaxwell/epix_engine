@@ -10,6 +10,15 @@ namespace pbr    = epix::pbr;
 namespace image  = epix::image;
 namespace render = epix::render;
 
+TEST(Lightmap, DefaultUsesDefaultImageAndFullUvRectangle) {
+    const pbr::Lightmap lightmap;
+    EXPECT_EQ(lightmap.image, epix::assets::Handle<image::Image>{});
+    EXPECT_EQ(lightmap.image, image::DEFAULT_IMAGE_HANDLE);
+    EXPECT_EQ(lightmap.uv_rect.min, glm::vec2(0.0f));
+    EXPECT_EQ(lightmap.uv_rect.max, glm::vec2(1.0f));
+    EXPECT_FALSE(lightmap.bicubic_sampling);
+}
+
 /** @brief Slab allocation follows Bevy's bookkeeping (Bevy
  *  `RenderLightmaps::{create_slab, allocate, remove}` and `LightmapSlab`,
  *  `bevy_pbr/src/lightmap/mod.rs:351-455`): a slab is created when none has a

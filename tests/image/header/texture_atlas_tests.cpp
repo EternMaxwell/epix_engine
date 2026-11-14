@@ -51,6 +51,18 @@ TEST(TextureAtlas, ResolvesSelectedTextureRectangle) {
     EXPECT_FALSE(atlas.with_index(9).texture_rect(layouts).has_value());
 }
 
+TEST(TextureAtlas, DefaultLayoutIsAssignableAndControlsLookup) {
+    epix::assets::Assets<image::TextureAtlasLayout> layouts;
+    const image::TextureAtlas atlas;
+    EXPECT_EQ(atlas.layout, epix::assets::Handle<image::TextureAtlasLayout>{});
+    EXPECT_EQ(atlas.index, 0u);
+    EXPECT_FALSE(atlas.texture_rect(layouts));
+    auto layout = image::TextureAtlasLayout::from_grid({8u, 4u}, 2, 1);
+    ASSERT_TRUE(layouts.insert(epix::assets::AssetId<image::TextureAtlasLayout>{}, layout));
+    EXPECT_EQ(atlas.texture_rect(layouts), (image::URect{{0, 0}, {8, 4}}));
+    EXPECT_EQ(atlas.with_index(1).texture_rect(layouts), (image::URect{{8, 0}, {16, 4}}));
+}
+
 TEST(TextureAtlasSources, ResolvesIndexRectUvAndHandle) {
     epix::assets::Assets<image::Image> images;
     epix::assets::Assets<image::TextureAtlasLayout> layouts;

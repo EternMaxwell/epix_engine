@@ -85,7 +85,8 @@ struct Handle {
     /** @brief Move-construct from an UntypedHandle (throws on type mismatch). */
     Handle(UntypedHandle&& handle);
 
-    Handle()                               = delete;
+    /** @brief Non-owning handle to this type's assignable default asset. */
+    Handle() noexcept : ref(AssetId<T>{}) {}
     Handle(const Handle& other)            = default;
     Handle(Handle&& other)                 = default;
     Handle& operator=(const Handle& other) = default;

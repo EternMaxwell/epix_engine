@@ -792,8 +792,9 @@ TEST(MeshComponents, Mesh2dAndMesh3dMatchBevyNewtypeContracts) {
     EXPECT_EQ(epix::assets::AsAssetId<mesh::Mesh3d>::as_asset_id(mesh_3d), id);
     EXPECT_EQ((*mesh_2d).id(), id);
     EXPECT_EQ((*mesh_3d).id(), id);
-    EXPECT_EQ(mesh::Mesh2d{}.handle.id(), epix::assets::AssetId<mesh::Mesh>::invalid());
-    EXPECT_EQ(mesh::Mesh3d{}.handle.id(), epix::assets::AssetId<mesh::Mesh>::invalid());
+    EXPECT_EQ(mesh::Mesh2d{}.handle.id(), epix::assets::AssetId<mesh::Mesh>{});
+    EXPECT_EQ(mesh::Mesh3d{}.handle.id(), epix::assets::AssetId<mesh::Mesh>{});
+    EXPECT_NE(mesh::Mesh3d{}.handle.id(), epix::assets::AssetId<mesh::Mesh>::invalid());
 
     auto app             = epix::app::App::create();
     const auto entity_2d = app.world_mut().spawn(mesh_2d).id();
@@ -812,7 +813,7 @@ TEST(MeshSkinning, ComponentAssetAndPluginRegistrationMatchBevy) {
     static_assert(!std::default_initializable<mesh::SkinnedMeshInverseBindposes>);
 
     const mesh::SkinnedMesh empty;
-    EXPECT_EQ(empty.inverse_bindposes.id(), epix::assets::AssetId<mesh::SkinnedMeshInverseBindposes>::invalid());
+    EXPECT_EQ(empty.inverse_bindposes.id(), epix::assets::AssetId<mesh::SkinnedMeshInverseBindposes>{});
     EXPECT_TRUE(empty.joints.empty());
 
     auto app          = epix::app::App::create();

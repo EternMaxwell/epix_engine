@@ -33,8 +33,7 @@ EPIX_EXPORT class SkinnedMeshInverseBindposes {
 /** @brief Component associating a mesh with its inverse bind poses and joint entities (Bevy
  * `SkinnedMesh`). */
 EPIX_EXPORT struct SkinnedMesh {
-    assets::Handle<SkinnedMeshInverseBindposes> inverse_bindposes{
-        assets::AssetId<SkinnedMeshInverseBindposes>::invalid()};
+    assets::Handle<SkinnedMeshInverseBindposes> inverse_bindposes{};
     std::vector<ecs::Entity> joints;
 
     bool operator==(const SkinnedMesh&) const = default;
