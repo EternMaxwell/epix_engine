@@ -296,6 +296,25 @@ struct MaterialPlugin {
         // which is what the extraction then has nothing to read.
         app.world_mut().init_resource<EntitiesNeedingSpecialization<M>>();
 
+        // These are main-world systems in Bevy, even without a RenderApp. Both
+        // follow mesh asset marking; shadow changes append after the checker
+        // clears and fills this frame's specialization queue.
+        app.add_systems(app::PostUpdate,
+                        ecs::into(mark_meshes_as_changed_if_their_materials_changed<M>)
+                            .after(mesh::mark_3d_meshes_as_changed_if_their_assets_changed)
+                            .set_name("mark meshes changed after material changes"));
+        app.add_systems(app::PostUpdate,
+                        ecs::into(check_entities_needing_specialization<M>)
+                            .after(assets::AssetSystems::WriteEvents)
+                            .after(mesh::mark_3d_meshes_as_changed_if_their_assets_changed)
+                            .set_name("check entities needing material specialization"));
+        if (M::enable_shadows()) {
+            app.add_systems(app::PostUpdate,
+                            ecs::into(check_light_entities_needing_specialization<M>)
+                                .after(check_entities_needing_specialization<M>)
+                                .set_name("check light entities needing material specialization"));
+        }
+
         auto render_app = app.get_sub_app_mut(render::Render);
         if (!render_app) return;
 
@@ -340,17 +359,6 @@ struct MaterialPlugin {
                                           .after(MaterialExtractEntitiesNeedingSpecializationSystems::Extract)
                                           .set_name("sweep entities needing material specialization"));
 
-        app.add_systems(app::ScheduleInfo(app::PostUpdate),
-                        ecs::into(check_entities_needing_specialization<M>)
-                            .after(assets::AssetSystems::WriteEvents)
-                            .set_name("check entities needing material specialization"));
-        // Bevy adds the light half only when the material enables shadows.
-        if (M::enable_shadows()) {
-            app.add_systems(app::ScheduleInfo(app::PostUpdate),
-                            ecs::into(check_light_entities_needing_specialization<M>)
-                                .after(assets::AssetSystems::WriteEvents)
-                                .set_name("check light entities needing material specialization"));
-        }
     }
 };
 

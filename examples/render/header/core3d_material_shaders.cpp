@@ -20,8 +20,10 @@
 #include <epix/window.hpp>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <expected>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -59,6 +61,12 @@ struct epix::render::render_resource::AsBindGroup<DemoMaterial<Mode>>
 };
 
 namespace {
+struct MaterialScheduleProbe {
+    Entity entity;
+    assets::Handle<DemoMaterial<0>> material;
+    unsigned frame = 0;
+};
+
 constexpr std::string_view green_shader = R"slang(
 [shader("fragment")]
 float4 fragment() : SV_Target { return float4(0.0, 0.8, 0.2, 1.0); }
@@ -98,12 +106,32 @@ void spawn_scene(Commands commands, ResMut<assets::Assets<mesh::Mesh>> meshes,
                    camera::Projection::orthographic(camera::OrthographicProjection{
                        .scaling_mode = camera::ScalingMode::FixedVertical{4.5f}}),
                    transform::Transform::from_xyz(0.0f, 0.0f, 6.0f));
-    commands.spawn(mesh::Mesh3d{cube}, pbr::MeshMaterial3d<DemoMaterial<0>>{defaults->emplace(DemoMaterial<0>{})},
-                   transform::Transform::from_xyz(-2.2f, 0.0f, 0.0f));
+    const auto default_material = defaults->emplace(DemoMaterial<0>{});
+    const auto default_entity = commands.spawn(mesh::Mesh3d{cube}, pbr::MeshMaterial3d<DemoMaterial<0>>{default_material},
+                   transform::Transform::from_xyz(-2.2f, 0.0f, 0.0f)).id();
+    commands.insert_resource(MaterialScheduleProbe{default_entity, default_material});
     commands.spawn(mesh::Mesh3d{cube}, pbr::MeshMaterial3d<DemoMaterial<1>>{paths->emplace(DemoMaterial<1>{})},
                    transform::Transform{});
     commands.spawn(mesh::Mesh3d{cube}, pbr::MeshMaterial3d<DemoMaterial<2>>{handles->emplace(DemoMaterial<2>{})},
                    transform::Transform::from_xyz(2.2f, 0.0f, 0.0f));
+}
+
+// Reinsert the same handle: exercise normal material-change propagation without
+// changing the shader, material data, geometry, colours or camera of this scene.
+void exercise_material_schedule(Commands commands, ResMut<MaterialScheduleProbe> probe) {
+    if (++probe->frame == 4)
+        commands.entity(probe->entity).insert(pbr::MeshMaterial3d<DemoMaterial<0>>{probe->material});
+}
+
+void check_material_schedule(
+    Res<MaterialScheduleProbe> probe,
+    Res<pbr::EntitiesNeedingSpecialization<DemoMaterial<0>>> needing_specialization,
+    Query<Item<Entity>, Filter<Modified<mesh::Mesh3d>>> changed_meshes) {
+    if (probe->frame != 4) return;
+    const bool queued = std::ranges::contains(needing_specialization->entities, probe->entity);
+    const bool mesh_marked = changed_meshes.get(probe->entity).has_value();
+    if (!queued || !mesh_marked) throw std::runtime_error("Material plugin main-world schedule contract failed");
+    spdlog::info("[material-schedule] queued={} mesh_marked={} unchanged_scene=true", queued, mesh_marked);
 }
 
 void probe_material_shaders(
@@ -143,6 +171,8 @@ int main() {
     embedded.insert_asset_static("examples/material_shaders/green.slang", std::as_bytes(std::span{green_shader}));
     embedded.insert_asset_static("examples/material_shaders/raised.slang", std::as_bytes(std::span{raised_shader}));
     app.add_systems(Startup, into(spawn_scene));
+    app.add_systems(Update, into(exercise_material_schedule));
+    app.add_systems(Last, into(check_material_schedule));
     app.get_sub_app_mut(render::Render)->get().add_systems(
         render::Render, into(probe_material_shaders).in_set(render::RenderSystems::Cleanup));
     app.run();
