@@ -72,6 +72,94 @@ TEST(RenderLayers, Intersects) {
     EXPECT_EQ(dynamic | layer1, ::epix::camera::RenderLayers::from_layers(std::array<std::size_t, 4>{0, 1, 64, 130}));
 }
 
+// R-CAMERA-RENDERLAYERS-SELF-1: intentionally retain documented empty-set
+// semantics instead of Bevy 0.18's pointer-alias shortcut (approved 2026-11-14).
+TEST(RenderLayers, EmptySelfReferenceAndCopiesNeverIntersect) {
+    const auto empty = ::epix::camera::RenderLayers::none();
+    const auto& alias = empty;
+    const auto copy = empty;
+    const auto distinct = ::epix::camera::RenderLayers::none();
+
+    EXPECT_FALSE(empty.intersects(empty));
+    EXPECT_FALSE(empty.intersects(alias));
+    EXPECT_FALSE(empty.intersects(copy));
+    EXPECT_FALSE(copy.intersects(empty));
+    EXPECT_FALSE(empty.intersects(distinct));
+    EXPECT_EQ(empty, copy);
+}
+
+TEST(RenderLayers, RemovingTheFinalLayerDoesNotLeaveASelfIntersection) {
+    for (const std::size_t layer : {0u, 63u, 64u, 130u, 4096u}) {
+        SCOPED_TRACE(layer);
+        const auto empty = ::epix::camera::RenderLayers::layer(layer).without(layer);
+        EXPECT_EQ(empty, ::epix::camera::RenderLayers::none());
+        EXPECT_FALSE(empty.intersects(empty));
+        EXPECT_TRUE(empty.iter().empty());
+    }
+}
+
+TEST(RenderLayers, EmptyDoesNotIntersectFiniteOrComplementMasks) {
+    const auto empty = ::epix::camera::RenderLayers::none();
+    const std::array masks{
+        ::epix::camera::RenderLayers{},
+        ::epix::camera::RenderLayers::layer(130),
+        ::epix::camera::RenderLayers::all(),
+        ::epix::camera::RenderLayers::all_except(std::array<std::size_t, 1>{130})};
+    for (const auto& mask : masks) {
+        EXPECT_FALSE(empty.intersects(mask));
+        EXPECT_FALSE(mask.intersects(empty));
+    }
+}
+
+TEST(RenderLayers, NonemptySelfAndCopiesStillIntersect) {
+    for (const std::size_t layer : {0u, 63u, 64u, 130u, 4096u}) {
+        SCOPED_TRACE(layer);
+        const auto mask = ::epix::camera::RenderLayers::layer(layer);
+        const auto copy = mask;
+        EXPECT_TRUE(mask.intersects(mask));
+        EXPECT_TRUE(mask.intersects(copy));
+        EXPECT_TRUE(copy.intersects(mask));
+    }
+    const auto all = ::epix::camera::RenderLayers::all();
+    EXPECT_TRUE(all.intersects(all));
+}
+
+TEST(RenderLayers, EmptyCameraRenderableMaskDoesNotBypassVisibilityFiltering) {
+    using namespace ::epix::camera;
+    World world(2);
+    const auto visibility_class = epix::meta::type_index(epix::meta::type_id<int>());
+    // Both visibility queries read this entity's same RenderLayers component.
+    // NoCpuCulling removes frustum rejection as an alternative explanation.
+    const Entity camera = world.spawn(Camera{}, NoCpuCulling{}, RenderLayers::none(),
+                                      InheritedVisibility::VISIBLE, ViewVisibility::HIDDEN,
+                                      VisibilityClass{visibility_class},
+                                      ::epix::transform::GlobalTransform{}).id();
+    const Entity other = world.spawn(InheritedVisibility::VISIBLE, ViewVisibility::HIDDEN,
+                                     VisibilityClass{visibility_class},
+                                     ::epix::transform::GlobalTransform{}).id();
+    auto system = make_system_unique(check_visibility);
+    system->initialize(world);
+
+    ASSERT_TRUE(system->run({}, world));
+    EXPECT_FALSE(world.entity(camera).get<ViewVisibility>()->get().get());
+    EXPECT_FALSE(world.entity(other).get<ViewVisibility>()->get().get());
+    EXPECT_TRUE(world.entity(camera).get<VisibleEntities>()->get().is_empty(visibility_class));
+
+    world.entity_mut(camera).get_mut<RenderLayers>()->get_mut() = RenderLayers::layer(0);
+    ASSERT_TRUE(system->run({}, world));
+    EXPECT_TRUE(world.entity(camera).get<ViewVisibility>()->get().get());
+    EXPECT_TRUE(world.entity(other).get<ViewVisibility>()->get().get());
+    EXPECT_EQ(world.entity(camera).get<VisibleEntities>()->get().len(visibility_class), 2u);
+
+    world.entity_mut(camera).get_mut<RenderLayers>()->get_mut() = RenderLayers::none();
+    world.entity_mut(camera).get_mut<ViewVisibility>()->get_mut() = ViewVisibility::HIDDEN;
+    world.entity_mut(other).get_mut<ViewVisibility>()->get_mut() = ViewVisibility::HIDDEN;
+    ASSERT_TRUE(system->run({}, world));
+    EXPECT_FALSE(world.entity(camera).get<ViewVisibility>()->get().get());
+    EXPECT_FALSE(world.entity(other).get<ViewVisibility>()->get().get());
+    EXPECT_TRUE(world.entity(camera).get<VisibleEntities>()->get().is_empty(visibility_class));
+}
+
 TEST(RenderTarget, VariantsNormalizeAndKeepDistinctIdentities) {
 
     const auto window = ::epix::camera::RenderTarget::from_window(epix::ecs::Entity{.uid = 42});
