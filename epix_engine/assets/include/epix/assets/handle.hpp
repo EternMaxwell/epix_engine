@@ -122,6 +122,13 @@ struct Handle {
     bool operator==(const Handle& other) const noexcept { return id() == other.id(); }
     /** @brief Order handles by their asset ids. */
     std::strong_ordering operator<=>(const Handle& other) const noexcept { return id() <=> other.id(); }
+    /** @brief Compare typed/untyped identity without an implicit downcast.
+     *  C++20 supplies the reversed operation; only an actual UntypedHandle matches. */
+    template <std::same_as<UntypedHandle> U>
+    bool operator==(const U& other) const noexcept;
+    /** @brief Compare mixed handles by id; different asset types are unordered. */
+    template <std::same_as<UntypedHandle> U>
+    std::partial_ordering operator<=>(const U& other) const noexcept;
     /** @brief Check if this is a strong (reference-counted) handle. */
     bool is_strong() const noexcept { return std::holds_alternative<std::shared_ptr<StrongHandle>>(ref); }
     /** @brief Check if this is a weak (id-only) handle. */
@@ -263,6 +270,21 @@ EPIX_EXPORT struct EPIX_API UntypedHandle {
     template <typename T>
     friend struct Handle;
 };
+
+template <typename T>
+template <std::same_as<UntypedHandle> U>
+bool Handle<T>::operator==(const U& other) const noexcept {
+    return id() == other.id();
+}
+
+template <typename T>
+template <std::same_as<UntypedHandle> U>
+std::partial_ordering Handle<T>::operator<=>(const U& other) const noexcept {
+    const auto other_id = other.id();
+    if (other_id.type != meta::type_id<T>{}) return std::partial_ordering::unordered;
+    return id() <=> AssetId<T>(other_id.id);
+}
+
 template <typename T>
 Handle<T>::Handle(const UntypedHandle& handle) {
     if (handle.type() != meta::type_id<T>{}) {

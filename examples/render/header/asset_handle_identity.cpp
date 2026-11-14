@@ -1,6 +1,7 @@
 // The first two sprites use independently acquired owners of one replaced
 // image. The third is UUID-backed and survives an attempted strong acquisition
 // and event drain. The fourth is an independent indexed-image control.
+// Mixed typed/untyped checks observe these same assets without changing the scene.
 #include <epix/app.hpp>
 #include <epix/assets.hpp>
 #include <epix/camera.hpp>
@@ -20,6 +21,7 @@
 #include <spdlog/spdlog.h>
 
 #include <array>
+#include <compare>
 #include <cstdint>
 #include <stdexcept>
 #include <unordered_set>
@@ -38,8 +40,8 @@ void setup(Commands commands, ResMut<assets::Assets<image::Image>> images) {
     const auto first = images->emplace(solid({255, 0, 0, 255}));
     const auto duplicate = images->get_strong_handle(first.id()).value();
     for (int i = 0; i < 4; ++i) (void)images->insert(first.id(), solid({0, 255, 255, 255})).value();
-    const assets::Handle<image::Image> uuid(
-        uuids::uuid::from_string("6435c143-66f3-4f0a-b794-f893a66422ad").value());
+    const auto uuid_id = uuids::uuid::from_string("6435c143-66f3-4f0a-b794-f893a66422ad").value();
+    const assets::Handle<image::Image> uuid(uuid_id);
     (void)images->insert(uuid.id(), solid({255, 0, 255, 255})).value();
     const auto control = images->emplace(solid({255, 255, 0, 255}));
     bool refused;
@@ -50,6 +52,17 @@ void setup(Commands commands, ResMut<assets::Assets<image::Image>> images) {
         !images->get(uuid) || images->len() != before + 3) {
         throw std::runtime_error("Asset handle identity/storage contract failed");
     }
+    const auto erased = duplicate.untyped();
+    const auto foreign = assets::Handle<mesh::Mesh>(uuid_id).untyped();
+    const bool mixed_equal = first == erased && erased == first && (first <=> erased) == 0 && (erased <=> first) == 0;
+    const bool reverse_order = (first <=> control.untyped()) == (first.id() <=> control.id()) &&
+        (control.untyped() <=> first) == (control.id() <=> first.id());
+    const bool cross_type_unordered = uuid != foreign && foreign != uuid &&
+        (uuid <=> foreign) == std::partial_ordering::unordered &&
+        (foreign <=> uuid) == std::partial_ordering::unordered;
+    if (!mixed_equal || !reverse_order || !cross_type_unordered) {
+        throw std::runtime_error("Mixed asset handle comparison contract failed");
+    }
     commands.spawn(camera::Camera2d{}, transform::Transform{}, core_graph::Tonemapping::None);
     const std::array handles{first, duplicate, uuid, control};
     for (std::size_t i = 0; i < handles.size(); ++i) {
@@ -59,6 +72,8 @@ void setup(Commands commands, ResMut<assets::Assets<image::Image>> images) {
     }
     spdlog::info("[asset-identity] owners_equal=true unique_ids={} uuid_refused={} live_delta={}",
                  identities.size(), refused, images->len() - before);
+    spdlog::info("[asset-cross] equal={} reverse_order={} cross_type_unordered={}",
+                 mixed_equal, reverse_order, cross_type_unordered);
 }
 }  // namespace
 
