@@ -138,7 +138,7 @@ int main() {
         .add_plugins(render::RenderPlugin{})
         .add_plugins(core_graph::CoreGraphPlugin{})
         .add_plugins(pbr::MaterialPlugin<SkinColourMaterial>{})
-        .add_plugins(pbr::PbrPlugin{.supports_storage_buffers = true});
+        .add_plugins(pbr::PbrPlugin{});
     app.add_systems(Startup, into(spawn_scene).set_name("spawn CPU and GPU skinning comparison"));
     app.get_sub_app_mut(render::Render)->get().add_systems(
         render::Render, into(probe_uploaded_skin).in_set(render::RenderSystems::PrepareBindGroups)

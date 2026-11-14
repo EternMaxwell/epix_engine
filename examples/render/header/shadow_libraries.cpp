@@ -290,7 +290,7 @@ int main(int argc,char** argv) {
     if(app.resource<wgpu::Device>().getLimits(&limits)!=wgpu::Status::eSuccess) throw std::runtime_error("Cannot query example device");
     if(uniform&&limits.maxStorageBuffersPerShaderStage!=0) throw std::runtime_error("Uniform device limit was not applied");
     spdlog::info("[shadow-scene] maxStorageBuffersPerShaderStage={}",limits.maxStorageBuffersPerShaderStage);
-    app.add_plugins(pbr::PbrPlugin{.supports_storage_buffers=limits.maxStorageBuffersPerShaderStage>=3},ControlledShadowPlugin{});
+    app.add_plugins(pbr::PbrPlugin{},ControlledShadowPlugin{});
     app.add_systems(app::Startup,ecs::into(setup));
     app.run();
 }

@@ -50,7 +50,7 @@ class TemporalPrepass : public testing::Test {
                         epix::shader::ShaderPlugin{}, render::FrameCountPlugin{});
         ASSERT_NO_THROW(app.add_plugins(render::RenderPlugin{.synchronous_pipeline_compilation = true}));
         app.add_plugins(core::CoreGraphPlugin{});
-        if (install_pbr()) app.add_plugins(pbr::PbrPlugin{.supports_storage_buffers = true});
+        if (install_pbr()) app.add_plugins(pbr::PbrPlugin{});
         app.resource_scope([&](epix::app::internal::Plugins& plugins) { plugins.ready_all(app); });
         auto& render_app = app.get_sub_app_mut(render::Render)->get();
         world = &render_app.world_mut();

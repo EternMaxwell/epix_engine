@@ -125,7 +125,7 @@ inline void exercise_first_upload_and_growth(render::Backends backend, Builder b
     world.insert_resource(render::batching::GpuPreprocessingSupport{
         gpu ? render::batching::GpuPreprocessingMode::PreprocessingOnly : render::batching::GpuPreprocessingMode::None});
     app.add_plugins(epix::core_graph::CoreGraphPlugin{}, pbr::MaterialPlugin<UnusedMaterial>{},
-                    pbr::PbrPlugin{.use_gpu_instance_buffer_builder = gpu, .supports_storage_buffers = !uniform});
+                    pbr::PbrPlugin{.use_gpu_instance_buffer_builder = gpu});
     app.resource_scope([&](epix::app::internal::Plugins& plugins) { plugins.ready_all(app); });
     app.update();
     render_app.extract(app);

@@ -35,15 +35,6 @@ EPIX_EXPORT struct EPIX_API PbrPlugin {
     /** @brief Passed through to `MeshRenderPlugin`, as Bevy passes its own. */
     bool use_gpu_instance_buffer_builder = false;
 
-    /** @brief Whether the device offers the three storage-buffer bindings clustered
-     *  forward needs. Bevy asks the device; this port has no `RenderDevice` to ask, so
-     *  it is a parameter here, the substitution the layout and decal rows record. */
-    bool supports_storage_buffers = false;
-
-    /** @brief Whether clustered decals are usable on this device. Bevy asks the device
-     *  and the `pbr_clustered_decals` feature; both are the caller's answer here. */
-    bool clustered_decals_are_usable = false;
-
     /** @brief Debugging options forwarded to the mesh and material plugins. */
     render::RenderDebugFlags debug_flags{};
 

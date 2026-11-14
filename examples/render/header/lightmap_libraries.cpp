@@ -132,7 +132,7 @@ int main(int argc,char** argv) {
     if (uniform&&limits.maxStorageBuffersPerShaderStage!=0) throw std::runtime_error("Uniform device limit was not applied");
     spdlog::info("[lightmap-scene] maxStorageBuffersPerShaderStage={} arrays={}",limits.maxStorageBuffersPerShaderStage,
         bool(app.resource<wgpu::Device>().hasFeature(wgpu::FeatureName::eTextureBindingArray)));
-    app.add_plugins(pbr::PbrPlugin{.supports_storage_buffers=limits.maxStorageBuffersPerShaderStage>=3});
+    app.add_plugins(pbr::PbrPlugin{});
     app.resource_mut<assets::EmbeddedAssetRegistry>().insert_asset_static(
         "examples/lightmap_library_panels.slang",std::as_bytes(std::span{panel_shader}));
     app.add_systems(app::Startup,ecs::into(setup));

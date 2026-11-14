@@ -147,7 +147,7 @@ void PbrPlugin::ready(epix::app::App& app) {
         return;
     }
     app.world_mut().insert_resource(
-        make_global_cluster_settings(supports_storage_buffers, clustered_decals_are_usable));
+        make_global_cluster_settings(render_app->get().world()));
 
     // Bevy builds the fallback bindless resources alongside the shadow samplers
     // (`bevy_pbr/src/lib.rs:319`), in the render world's startup, because they are

@@ -29,7 +29,7 @@ protected:
         device.pushErrorScope(wgpu::ErrorFilter::eValidation);
         wgpu::Limits limits{};ASSERT_EQ(device.getLimits(&limits),wgpu::Status::eSuccess);
         ASSERT_EQ(limits.maxStorageBuffersPerShaderStage==0,uniform);
-        app.add_plugins(epix::core_graph::CoreGraphPlugin{},pbr::PbrPlugin{.supports_storage_buffers=!uniform});
+        app.add_plugins(epix::core_graph::CoreGraphPlugin{},pbr::PbrPlugin{});
         app.resource_scope([&](epix::app::internal::Plugins& plugins){plugins.ready_all(app);});
     }
 };

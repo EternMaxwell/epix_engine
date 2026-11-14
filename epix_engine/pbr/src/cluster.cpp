@@ -1,7 +1,27 @@
 #include <epix/pbr/cluster_prepare.hpp>
 #include <utility>
+#include <stdexcept>
+
+#include "device_capabilities.hpp"
 
 namespace epix::pbr {
+
+GlobalClusterSettings make_global_cluster_settings(const ecs::World& render_world) {
+    const auto& device = render_world.resource<wgpu::Device>();
+    const auto& adapter = render_world.resource<wgpu::Adapter>();
+    wgpu::Limits limits{};
+    if (device.getLimits(&limits) != wgpu::Status::eSuccess) {
+        throw std::runtime_error("Cannot query device limits for cluster settings");
+    }
+    const bool storage = detail::supported_read_only_binding_type(
+        limits, CLUSTERED_FORWARD_STORAGE_BUFFER_COUNT) == wgpu::BufferBindingType::eReadOnlyStorage;
+    const bool arrays = detail::binding_arrays_are_usable(device, adapter, limits);
+    return GlobalClusterSettings{
+        .supports_storage_buffers = storage,
+        .clustered_decals_are_usable = clustered_decals_are_usable(arrays, detail::clustered_decals_feature_enabled),
+        .max_uniform_buffer_clusterable_objects = MAX_UNIFORM_BUFFER_CLUSTERABLE_OBJECTS,
+        .view_cluster_bindings_max_indices = VIEW_CLUSTER_MAX_INDICES};
+}
 
 void extract_clusters(
     ecs::Commands commands,

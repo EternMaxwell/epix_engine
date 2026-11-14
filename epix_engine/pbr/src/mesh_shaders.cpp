@@ -16,6 +16,8 @@
 #include <epix/pbr/gpu_lights.hpp>
 #include <string>
 
+#include "device_capabilities.hpp"
+
 namespace epix::pbr {
 
 namespace {
@@ -1786,27 +1788,18 @@ void MeshRenderPlugin::ready(epix::app::App& app) {
 
         // Bevy's `RenderDevice::get_supported_read_only_binding_type`.
         const auto read_only_binding_type = [&limits](std::uint32_t buffers_per_shader_stage) {
-            return limits.maxStorageBuffersPerShaderStage >= buffers_per_shader_stage
-                       ? wgpu::BufferBindingType::eReadOnlyStorage
-                       : wgpu::BufferBindingType::eUniform;
+            return detail::supported_read_only_binding_type(limits, buffers_per_shader_stage);
         };
 
         // Bevy's `binding_arrays_are_usable`: never on a GLSL build (this port has
         // no GLSL path), not on Adreno models at or below 610, and only with enough
         // storage textures and both binding-array features.
-        const auto adapter_info = render::RenderAdapterInfo::from_adapter(adapter->get());
-        const auto adreno_model = render::get_adreno_model(adapter_info);
-        const auto min_texture_bindings =
-            static_cast<std::uint32_t>(STANDARD_MATERIAL_FRAGMENT_SHADER_MIN_TEXTURE_BINDINGS + MAX_VIEW_LIGHT_PROBES);
         const bool binding_arrays_are_usable =
-            (!adreno_model || *adreno_model > 610) &&
-            limits.maxStorageTexturesPerShaderStage >= min_texture_bindings &&
-            render_device.hasFeature(wgpu::FeatureName::eTextureBindingArray) &&
-            render_device.hasFeature(wgpu::FeatureName::eSampledTextureAndStorageBufferArrayNonUniformIndexing);
+            detail::binding_arrays_are_usable(render_device, adapter->get(), limits);
 
         // Bevy's `clustered_decals_are_usable` is this and its decals feature; the
         // port's decal pass is not ported, so the feature stays off.
-        constexpr bool decals_feature_enabled = false;
+        constexpr bool decals_feature_enabled = detail::clustered_decals_feature_enabled;
 
         render_app->get().world_mut().insert_resource(MeshPipeline::make(
             limits, read_only_binding_type(CLUSTERED_FORWARD_STORAGE_BUFFER_COUNT), shader_handles->get().mesh,

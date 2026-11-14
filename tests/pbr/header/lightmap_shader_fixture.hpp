@@ -74,7 +74,7 @@ protected:
         ASSERT_EQ(bool(device.hasFeature(wgpu::FeatureName::eTextureBindingArray)),arrays);
         // Actual plugin publication/ownership, rather than injected copies of
         // production source or a manually assembled ShaderCache import graph.
-        app.add_plugins(epix::core_graph::CoreGraphPlugin{},pbr::PbrPlugin{.supports_storage_buffers=!uniform});
+        app.add_plugins(epix::core_graph::CoreGraphPlugin{},pbr::PbrPlugin{});
         app.resource_scope([&](epix::app::internal::Plugins& plugins){plugins.ready_all(app);});
     }
 

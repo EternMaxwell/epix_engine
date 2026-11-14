@@ -73,7 +73,7 @@ class PrepassFoundation : public testing::Test {
             render::RenderPlugin{.render_creation = render::RenderCreation::automatic(std::move(settings)),
                                  .synchronous_pipeline_compilation = true}));
         app.add_plugins(epix::core_graph::CoreGraphPlugin{},
-                        pbr::PbrPlugin{.supports_storage_buffers = !uniform_fallback()});
+                        pbr::PbrPlugin{});
         add_material_plugins();
         app.resource_scope([&](epix::app::internal::Plugins& plugins) { plugins.ready_all(app); });
         auto& render_app = app.get_sub_app_mut(render::Render)->get();

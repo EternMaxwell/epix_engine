@@ -82,7 +82,7 @@ protected:
         ASSERT_EQ(limits.maxStorageBuffersPerShaderStage==0,uniform);
         // Load and retain through PbrPlugin, with no test-owned library handles
         // or replacement shader source that could hide missing registration.
-        app.add_plugins(epix::core_graph::CoreGraphPlugin{},pbr::PbrPlugin{.supports_storage_buffers=!uniform});
+        app.add_plugins(epix::core_graph::CoreGraphPlugin{},pbr::PbrPlugin{});
         app.resource_scope([&](epix::app::internal::Plugins& plugins){plugins.ready_all(app);});
     }
     wgpu::Texture depth_pattern(unsigned layers) {

@@ -171,7 +171,7 @@ int main() {
         .add_plugins(render::RenderPlugin{}, core_graph::CoreGraphPlugin{})
         .add_plugins(pbr::MaterialPlugin<DemoMaterial<0>>{}, pbr::MaterialPlugin<DemoMaterial<1>>{},
                      pbr::MaterialPlugin<DemoMaterial<2>>{},
-                     pbr::PbrPlugin{.supports_storage_buffers = true, .debug_flags = debug_flags});
+                     pbr::PbrPlugin{.debug_flags = debug_flags});
     const auto& meshes = app.get_plugin<pbr::MeshRenderPlugin>()->get();
     const auto& prepass = app.get_plugin<pbr::PrepassPlugin>()->get();
     if (!meshes.debug_flags.allow_copies_from_indirect_parameters() ||

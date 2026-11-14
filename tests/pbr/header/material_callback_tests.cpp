@@ -152,7 +152,7 @@ class MaterialCallback : public testing::Test {
             GTEST_SKIP() << "GPU/Vulkan unavailable: " << error.what();
         }
         app.add_plugins(epix::core_graph::CoreGraphPlugin{}, pbr::MaterialPlugin<CallbackMaterial>{},
-                        pbr::PbrPlugin{.supports_storage_buffers = true});
+                        pbr::PbrPlugin{});
         app.resource_scope([&](epix::app::internal::Plugins& plugins) { plugins.ready_all(app); });
         auto& render_app = app.get_sub_app_mut(render::Render)->get();
         world            = &render_app.world_mut();

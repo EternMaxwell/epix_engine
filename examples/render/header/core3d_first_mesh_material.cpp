@@ -391,7 +391,7 @@ int main() {
         // `PbrPlugin` brings `MeshRenderPlugin` (the mesh instance buffers and the mesh
         // bind groups), `MaterialsPlugin` (the registries and the phase commands) and the
         // light plugin whose clusters the extraction reads.
-        .add_plugins(pbr::PbrPlugin{.supports_storage_buffers = true});
+        .add_plugins(pbr::PbrPlugin{});
 
     app.add_systems(Startup, into(spawn_scene).set_name("spawn first mesh scene"));
     app.world_mut().init_resource<LateSpawn>();

@@ -110,7 +110,7 @@ int main() {
         .add_plugins(transform::TransformPlugin{}, camera::CameraPlugin{}, assets::AssetPlugin{})
         .add_plugins(image::ImagePlugin{}, mesh::MeshPlugin{}, render::FrameCountPlugin{})
         .add_plugins(render::RenderPlugin{}, core_graph::CoreGraphPlugin{})
-        .add_plugins(pbr::MaterialPlugin<VariantMaterial>{}, pbr::PbrPlugin{.supports_storage_buffers = true});
+        .add_plugins(pbr::MaterialPlugin<VariantMaterial>{}, pbr::PbrPlugin{});
     app.resource_mut<assets::EmbeddedAssetRegistry>().insert_asset_static(
         "examples/material_specialization/variant.slang", std::as_bytes(std::span{variant_shader}));
     app.add_systems(Startup, into(spawn_scene));
