@@ -561,6 +561,18 @@ TEST(MaterialExtract, TheScatteringMediumBuildsItsLutsOnADevice) {
     EXPECT_EQ(gpu.scattering_lut.getHeight(), 4u) << "phase is the V axis";
     EXPECT_EQ(gpu.density_lut.getFormat(), wgpu::TextureFormat::eRGBA32Float);
 
+    // Default construction must also reach the upload path with the native
+    // earthlike shape rather than producing zero-sized textures.
+    const pbr::ScatteringMedium default_medium{};
+    const auto default_gpu = pbr::make_gpu_scattering_medium(device, queue, default_medium);
+    EXPECT_EQ(default_gpu.terms.size(), 3u);
+    EXPECT_EQ(default_gpu.density_lut.getWidth(), 256u);
+    EXPECT_EQ(default_gpu.density_lut.getHeight(), 2u);
+    EXPECT_EQ(default_gpu.scattering_lut.getWidth(), 256u);
+    EXPECT_EQ(default_gpu.scattering_lut.getHeight(), 256u);
+    EXPECT_EQ(default_gpu.density_lut.getFormat(), wgpu::TextureFormat::eRGBA32Float);
+    EXPECT_EQ(default_gpu.scattering_lut.getFormat(), wgpu::TextureFormat::eRGBA32Float);
+
     // Creating the sampler is the check: a bad descriptor would fail validation here,
     // and this wrapper handle has no comparable null.
     const pbr::ScatteringMediumSampler sampler = pbr::make_scattering_medium_sampler(device);

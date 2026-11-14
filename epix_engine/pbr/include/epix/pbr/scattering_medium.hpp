@@ -103,7 +103,7 @@ EPIX_EXPORT struct PhaseFunction {
     /** @brief Bevy default is `Mie { asymmetry: 0.8 }`, not the first enumerator. */
     Kind kind = Kind::Mie;
     /** @brief The Mie asymmetry, in `[-1, 1]`: positive scatters forward. */
-    float asymmetry = 0.0f;
+    float asymmetry = 0.8f;
     /** @brief The sampled arm values at even intervals over the domain. */
     std::vector<float> samples;
 
@@ -129,7 +129,7 @@ EPIX_EXPORT struct PhaseFunction {
 
     /** @brief Bevy default: low-density media behave Mie-ish, so this is not the
      *  isotropic arm. */
-    static PhaseFunction default_phase() noexcept { return mie(0.8f); }
+    static PhaseFunction default_phase() noexcept { return {}; }
 
     /** @brief The phase value at `neg_l_dot_v` (Bevy `PhaseFunction::sample`,
      *  `:369-381`). Bevy evaluates this when it fills the LUTs, so the port needs it
@@ -173,26 +173,28 @@ EPIX_EXPORT struct ScatteringTerm {
 };
 
 /** @brief An asset defining how a medium scatters light (Bevy `ScatteringMedium`,
- *  `bevy_pbr/src/medium.rs:69-82`). */
+ *  `bevy_pbr/src/medium.rs:69-82`). Default construction is the labelled earthlike
+ *  medium at 256x256; use make() for explicitly empty or custom terms. */
 EPIX_EXPORT struct ScatteringMedium {
     /** @brief An optional label, used when creating the LUTs on the GPU. */
-    std::string label;
+    std::string label = "earthlike_atmosphere";
     /** @brief Samples per scattering term for its falloff distribution. */
-    std::uint32_t falloff_resolution = 0;
+    std::uint32_t falloff_resolution = 256;
     /** @brief Samples per scattering term for its phase function. */
-    std::uint32_t phase_resolution = 0;
+    std::uint32_t phase_resolution = 256;
     /** @brief The terms that compose the medium. Bevy uses a `SmallVec<[_; 1]>`; the
      *  port uses a vector, which the GPU side reads in order either way. */
-    std::vector<ScatteringTerm> terms;
+    std::vector<ScatteringTerm> terms = earthlike_terms();
 
     /** @brief Build a medium from its terms (Bevy `ScatteringMedium::new`). */
     static ScatteringMedium make(std::uint32_t falloff_resolution, std::uint32_t phase_resolution,
                                  std::vector<ScatteringTerm> terms) {
-        ScatteringMedium medium;
-        medium.falloff_resolution = falloff_resolution;
-        medium.phase_resolution   = phase_resolution;
-        medium.terms              = std::move(terms);
-        return medium;
+        // Initialize every field directly: explicit empty/custom media must neither
+        // inherit nor allocate the default earthlike terms.
+        return ScatteringMedium{.label = {},
+                                .falloff_resolution = falloff_resolution,
+                                .phase_resolution = phase_resolution,
+                                .terms = std::move(terms)};
     }
 
     /** @brief This medium with a label (Bevy `with_label`). */
@@ -267,21 +269,27 @@ EPIX_EXPORT struct ScatteringMedium {
      *  including the ozone band, which is the only `Tent` falloff among them and the
      *  reason the arm exists. */
     static ScatteringMedium earthlike(std::uint32_t falloff_resolution, std::uint32_t phase_resolution) {
-        return make(falloff_resolution, phase_resolution,
-                    {
-                        ScatteringTerm{.absorption = glm::vec3{0.0f},
-                                       .scattering = glm::vec3{5.802e-6f, 13.558e-6f, 33.100e-6f},
-                                       .falloff    = Falloff::exponential(8.0f / 60.0f),
-                                       .phase      = PhaseFunction::rayleigh()},
-                        ScatteringTerm{.absorption = glm::vec3{3.996e-6f},
-                                       .scattering = glm::vec3{0.444e-6f},
-                                       .falloff    = Falloff::exponential(1.2f / 60.0f),
-                                       .phase      = PhaseFunction::mie(0.8f)},
-                        ScatteringTerm{.absorption = glm::vec3{0.650e-6f, 1.881e-6f, 0.085e-6f},
-                                       .scattering = glm::vec3{0.0f},
-                                       .falloff    = Falloff::tent(0.75f, 0.3f),
-                                       .phase      = PhaseFunction::isotropic()},
-                    });
+        return make(falloff_resolution, phase_resolution, earthlike_terms()).with_label("earthlike_atmosphere");
+    }
+
+private:
+    // Sharing the term data keeps default construction aggregate-compatible and
+    // avoids a default -> earthlike -> make -> default construction cycle.
+    static std::vector<ScatteringTerm> earthlike_terms() {
+        return {
+            ScatteringTerm{.absorption = glm::vec3{0.0f},
+                           .scattering = glm::vec3{5.802e-6f, 13.558e-6f, 33.100e-6f},
+                           .falloff    = Falloff::exponential(8.0f / 60.0f),
+                           .phase      = PhaseFunction::rayleigh()},
+            ScatteringTerm{.absorption = glm::vec3{3.996e-6f},
+                           .scattering = glm::vec3{0.444e-6f},
+                           .falloff    = Falloff::exponential(1.2f / 60.0f),
+                           .phase      = PhaseFunction::mie(0.8f)},
+            ScatteringTerm{.absorption = glm::vec3{0.650e-6f, 1.881e-6f, 0.085e-6f},
+                           .scattering = glm::vec3{0.0f},
+                           .falloff    = Falloff::tent(0.75f, 0.3f),
+                           .phase      = PhaseFunction::isotropic()},
+        };
     }
 };
 
