@@ -3,6 +3,7 @@
 #include <epix/camera.hpp>
 #include <epix/image.hpp>
 #include <epix/mesh.hpp>
+#include <epix/pbr/material_features.hpp>
 #include <epix/pbr/mesh_pipeline_resource.hpp>
 #include <epix/pbr/mesh_shaders.hpp>
 #include <epix/render.hpp>
@@ -13,6 +14,7 @@
 #include <epix/window.hpp>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
@@ -270,19 +272,28 @@ TEST(MeshPipeline, SpecializeAssemblesDescriptorFollowBevy) {
     EXPECT_EQ(descriptor->depth_stencil->depthWriteEnabled, wgpu::OptionalBool::eTrue);
     EXPECT_EQ(descriptor->multisample.count, 1u);
 
-    // The four texture-feature definitions Bevy gates on cargo features are not
-    // in its default feature set, so a default build emits none of them
-    // (`PBR-244`); pushing one would send the shader down a path Bevy's default
-    // build never compiles.
+    // The four native texture features are opt-in, not permanently disabled.
+    // Their definitions follow vertex attributes and precede skin/morph data.
     const auto has_def = [&descriptor](std::string_view name) {
         return std::ranges::any_of(descriptor->vertex.shader_defs, [name](const ShaderDefVal& def) {
             return def.name == name;
         });
     };
-    for (const auto* name : {"PBR_TRANSMISSION_TEXTURES_SUPPORTED", "PBR_MULTI_LAYER_MATERIAL_TEXTURES_SUPPORTED",
-                             "PBR_ANISOTROPY_TEXTURE_SUPPORTED", "PBR_SPECULAR_TEXTURES_SUPPORTED"}) {
-        EXPECT_FALSE(has_def(name)) << name;
+    const std::array feature_defs{
+        std::pair{"PBR_TRANSMISSION_TEXTURES_SUPPORTED", EPIX_PBR_TRANSMISSION_TEXTURES != 0},
+        std::pair{"PBR_MULTI_LAYER_MATERIAL_TEXTURES_SUPPORTED", EPIX_PBR_MULTI_LAYER_MATERIAL_TEXTURES != 0},
+        std::pair{"PBR_ANISOTROPY_TEXTURE_SUPPORTED", EPIX_PBR_ANISOTROPY_TEXTURES != 0},
+        std::pair{"PBR_SPECULAR_TEXTURES_SUPPORTED", EPIX_PBR_SPECULAR_TEXTURES != 0}};
+    auto feature_offset = pbr::specialize_mesh_vertex_layout(layout, opaque.msaa_samples()).shader_defs.size();
+    for (const auto& [name, enabled] : feature_defs) {
+        EXPECT_EQ(has_def(name), enabled) << name;
+        if (enabled) {
+            ASSERT_LT(feature_offset, descriptor->vertex.shader_defs.size());
+            EXPECT_EQ(descriptor->vertex.shader_defs[feature_offset++], ShaderDefVal::from_bool(name));
+        }
     }
+    ASSERT_TRUE(descriptor->fragment);
+    EXPECT_EQ(descriptor->fragment->shader_defs, descriptor->vertex.shader_defs);
     EXPECT_TRUE(has_def("MESH_PIPELINE"));
     EXPECT_TRUE(has_def("VERTEX_OUTPUT_INSTANCE_INDEX"));
     // The per-object buffer batch size is a valued definition the shader needs.

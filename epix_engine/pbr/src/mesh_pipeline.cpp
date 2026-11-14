@@ -2,6 +2,7 @@
 #include <array>
 #include <epix/core_graph/core3d.hpp>
 #include <epix/image.hpp>
+#include <epix/pbr/material_features.hpp>
 #include <epix/pbr/mesh_batching.hpp>
 #include <epix/pbr/mesh_pipeline.hpp>
 #include <epix/pbr/mesh_pipeline_resource.hpp>
@@ -330,11 +331,20 @@ std::expected<render::RenderPipelineDescriptor, render::SpecializedMeshPipelineE
     };
     append_names(vertex.shader_defs);
 
-    // Bevy pushes four texture-feature definitions here, each behind a `bevy_pbr`
-    // cargo feature that its default feature set does not enable
-    // (`bevy_pbr/Cargo.toml:14-24`, reached from `default = ["2d", "3d", "ui"]`),
-    // so a default build emits none of them and neither does this port
-    // (`PBR-244`).
+    // Match the native compile-time feature gates and order. These must agree
+    // with StandardMaterial's fields and AsBindGroup's optional texture slots.
+#if EPIX_PBR_TRANSMISSION_TEXTURES
+    shader_defs.emplace_back("PBR_TRANSMISSION_TEXTURES_SUPPORTED");
+#endif
+#if EPIX_PBR_MULTI_LAYER_MATERIAL_TEXTURES
+    shader_defs.emplace_back("PBR_MULTI_LAYER_MATERIAL_TEXTURES_SUPPORTED");
+#endif
+#if EPIX_PBR_ANISOTROPY_TEXTURES
+    shader_defs.emplace_back("PBR_ANISOTROPY_TEXTURE_SUPPORTED");
+#endif
+#if EPIX_PBR_SPECULAR_TEXTURES
+    shader_defs.emplace_back("PBR_SPECULAR_TEXTURES_SUPPORTED");
+#endif
 
     // The vertex buffer layout is resolved from the attributes the mesh has, at
     // their fixed locations (Bevy's `layout.0.get_layout(&vertex_attributes)`).
