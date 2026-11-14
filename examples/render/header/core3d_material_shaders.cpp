@@ -10,7 +10,9 @@
 #include <epix/input.hpp>
 #include <epix/mesh.hpp>
 #include <epix/pbr/material_plugin.hpp>
+#include <epix/pbr/mesh_shaders.hpp>
 #include <epix/pbr/pbr_plugin.hpp>
+#include <epix/pbr/prepass.hpp>
 #include <epix/render.hpp>
 #include <epix/sdl3/core.hpp>
 #include <epix/sdl3/render.hpp>
@@ -158,6 +160,8 @@ int main() {
     window::Window primary;
     primary.title = "Material shader references: default / path / handle + raised vertex";
     primary.size = {1280, 720};
+    render::RenderDebugFlags debug_flags;
+    debug_flags.set_allow_copies_from_indirect_parameters();
     app.add_plugins(TaskPoolPlugin{})
         .add_plugins(window::WindowPlugin{.primary_window = primary,
                                          .exit_condition = window::ExitCondition::OnPrimaryClosed})
@@ -166,7 +170,14 @@ int main() {
         .add_plugins(image::ImagePlugin{}, mesh::MeshPlugin{}, render::FrameCountPlugin{})
         .add_plugins(render::RenderPlugin{}, core_graph::CoreGraphPlugin{})
         .add_plugins(pbr::MaterialPlugin<DemoMaterial<0>>{}, pbr::MaterialPlugin<DemoMaterial<1>>{},
-                     pbr::MaterialPlugin<DemoMaterial<2>>{}, pbr::PbrPlugin{.supports_storage_buffers = true});
+                     pbr::MaterialPlugin<DemoMaterial<2>>{},
+                     pbr::PbrPlugin{.supports_storage_buffers = true, .debug_flags = debug_flags});
+    const auto& meshes = app.get_plugin<pbr::MeshRenderPlugin>()->get();
+    const auto& prepass = app.get_plugin<pbr::PrepassPlugin>()->get();
+    if (!meshes.debug_flags.allow_copies_from_indirect_parameters() ||
+        !prepass.debug_flags.allow_copies_from_indirect_parameters() || meshes.use_gpu_instance_buffer_builder)
+        throw std::runtime_error("PBR debug flags were not preserved on the CPU instance path");
+    spdlog::info("[pbr-debug-flags] mesh=true prepass=true cpu_builder=true unchanged_scene=true");
     auto& embedded = app.resource_mut<assets::EmbeddedAssetRegistry>();
     embedded.insert_asset_static("examples/material_shaders/green.slang", std::as_bytes(std::span{green_shader}));
     embedded.insert_asset_static("examples/material_shaders/raised.slang", std::as_bytes(std::span{raised_shader}));

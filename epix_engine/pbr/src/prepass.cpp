@@ -1,6 +1,7 @@
 #include <epix/pbr/prepass.hpp>
 
 #include <epix/pbr/material.hpp>
+#include <epix/pbr/mesh_batching.hpp>
 #include <epix/pbr/mesh_instance.hpp>
 #include <epix/pbr/mesh_pipeline.hpp>
 #include <epix/pbr/prepass_shaders.hpp>
@@ -376,6 +377,8 @@ void PrepassPlugin::attach(epix::app::App& app) {
     app.add_systems(app::PreUpdate, ecs::into(update_mesh_previous_global_transforms, update_previous_view_data)
                                        .set_names(std::array{"update mesh previous global transforms",
                                                              "update previous view data"}));
+    app.add_plugins(render::phase::BinnedRenderPhasePlugin<core_graph::core_3d::Opaque3dPrepass, MeshPipeline>{debug_flags},
+                    render::phase::BinnedRenderPhasePlugin<core_graph::core_3d::AlphaMask3dPrepass, MeshPipeline>{debug_flags});
     auto render_app = app.get_sub_app_mut(render::Render);
     if (!render_app) return;
     auto& render = render_app->get();

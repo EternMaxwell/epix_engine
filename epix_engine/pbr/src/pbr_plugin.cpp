@@ -50,12 +50,10 @@ void PbrPlugin::attach(epix::app::App& app) {
     // tuple (`bevy_pbr/src/lib.rs:220`), and extracts it with the tuple at `:224`.
     app.world_mut().init_resource<DefaultOpaqueRendererMethod>();
 
-    // Bevy passes its own `use_gpu_instance_buffer_builder` and `debug_flags` through to
-    // these two; this port has the first, and no debug flags to pass yet. `MaterialsPlugin`
-    // follows `MeshRenderPlugin` in Bevy's tuple (`lib.rs:222-228`), and it is the plugin
-    // that owns the globals every material type shares.
-    app.add_plugins(MeshRenderPlugin{.use_gpu_instance_buffer_builder = use_gpu_instance_buffer_builder});
-    app.add_plugins(MaterialsPlugin{});
+    // Preserve the plugin group's typed flags through the mesh and shared prepass phases.
+    app.add_plugins(MeshRenderPlugin{.use_gpu_instance_buffer_builder = use_gpu_instance_buffer_builder,
+                                     .debug_flags = debug_flags});
+    app.add_plugins(MaterialsPlugin{.debug_flags = debug_flags});
     app.add_plugins(epix::render::ExtractResourcePlugin<DefaultOpaqueRendererMethod>{});
     app.add_plugins(LightmapPlugin{});
     app.add_plugins(LightPlugin{});

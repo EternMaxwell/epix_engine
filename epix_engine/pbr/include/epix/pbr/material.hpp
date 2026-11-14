@@ -3,6 +3,7 @@
 #ifndef EPIX_CXX_MODULE
 #include <epix/render/alpha.hpp>
 #include <epix/render/erased_render_asset.hpp>
+#include <epix/render/render_debug.hpp>
 #include <epix/camera.hpp>
 #include <epix/mesh.hpp>
 #include <cstdint>
@@ -712,6 +713,9 @@ EPIX_EXPORT EPIX_API void write_material_bind_group_buffers(ecs::ResMut<Material
  *  need, so what this carries is the shared registries, the material pipeline resource
  *  and the pair that builds then uploads the allocators' bind groups. */
 EPIX_EXPORT struct EPIX_API MaterialsPlugin {
+    /** @brief Debugging options forwarded to the shared prepass plugin. */
+    render::RenderDebugFlags debug_flags{};
+
     void attach(epix::app::App& app);
 };
 

@@ -9,6 +9,7 @@
 #include <epix/render/bind_group_layout.hpp>
 #include <epix/render/globals.hpp>
 #include <epix/render/pipeline_server.hpp>
+#include <epix/render/render_debug.hpp>
 #include <epix/render/view.hpp>
 #include <epix/render/visibility_range.hpp>
 #include <glm/glm.hpp>
@@ -160,6 +161,10 @@ EPIX_EXPORT struct EPIX_API PrepassPipelinePlugin {
 /** @brief Shared prepass history systems and draw registrations, installed once
  *  per app by MaterialsPlugin. Specialization/queueing remains PBR-19 work. */
 EPIX_EXPORT struct EPIX_API PrepassPlugin {
+    render::RenderDebugFlags debug_flags{};
+
+    static PrepassPlugin make(render::RenderDebugFlags flags) noexcept { return {.debug_flags = flags}; }
+
     void attach(epix::app::App& app);
 };
 

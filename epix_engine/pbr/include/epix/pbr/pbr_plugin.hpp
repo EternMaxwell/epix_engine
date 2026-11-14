@@ -2,6 +2,7 @@
 
 #include <epix/app.hpp>
 #include <epix/common.hpp>
+#include <epix/render/render_debug.hpp>
 
 namespace epix::pbr {
 
@@ -42,6 +43,9 @@ EPIX_EXPORT struct EPIX_API PbrPlugin {
     /** @brief Whether clustered decals are usable on this device. Bevy asks the device
      *  and the `pbr_clustered_decals` feature; both are the caller's answer here. */
     bool clustered_decals_are_usable = false;
+
+    /** @brief Debugging options forwarded to the mesh and material plugins. */
+    render::RenderDebugFlags debug_flags{};
 
     void attach(epix::app::App& app);
 

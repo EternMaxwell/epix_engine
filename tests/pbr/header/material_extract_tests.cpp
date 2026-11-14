@@ -138,7 +138,9 @@ struct epix::render::render_resource::AsBindGroup<StandInMaterial>
  *  visibility decides insertion *and* removal in the same pass, and the late sweep
  *  advances the change tick exactly once so that the next frame's early sweeps can
  *  tell "updated this frame" from "left over". */
-TEST(MaterialExtract, VisibilityDecidesRecordsAndTheSweepsAdvanceTheTick) {
+class MaterialExtractOrder : public testing::TestWithParam<bool> {};
+
+TEST_P(MaterialExtractOrder, VisibilityDecidesRecordsAndTheSweepsAdvanceTheTick) {
     App application = App::create();
     application.add_events<epix::window::WindowClosed>();
     add_render_prerequisites(application);
@@ -173,6 +175,13 @@ TEST(MaterialExtract, VisibilityDecidesRecordsAndTheSweepsAdvanceTheTick) {
     // the resources and systems it creates differ by that flag, so the test states
     // which branch it means.
     application.add_plugins(pbr::MeshRenderPlugin{.use_gpu_instance_buffer_builder = true});
+
+    // Both are legal native orders. The fixture must not depend on which
+    // side of the checker the material-change marker happens to run.
+    auto marker = ecs::sets(pbr::mark_meshes_as_changed_if_their_materials_changed<Material>);
+    if (GetParam()) marker.before(pbr::check_entities_needing_specialization<Material>);
+    else marker.after(pbr::check_entities_needing_specialization<Material>);
+    application.configure_sets(app::PostUpdate, std::move(marker));
 
     // What `App::run` does before any schedule runs: `SkinUniforms` is created in a
     // plugin's `ready`, and without it the skin extraction is skipped on validation.
@@ -265,7 +274,11 @@ TEST(MaterialExtract, VisibilityDecidesRecordsAndTheSweepsAdvanceTheTick) {
         sync_world::MainEntity{lost}))
         << "the extraction records a tick for the new mesh";
 
-    application.update();  // settle: the entity is no longer queued
+    application.update();
+    // A marker after the checker can be observed on the next frame. Settle
+    // that delayed observation before testing removal, not by changing native order.
+    application.update();
+    ASSERT_TRUE(application.resource<pbr::EntitiesNeedingSpecialization<Material>>().entities.empty());
     auto& sweep_world = render_sub->world_mut();
     sweep_world.init_resource<pbr::SpecializedPrepassMaterialPipelineCache>();
     sweep_world.init_resource<pbr::SpecializedShadowMaterialPipelineCache>();
@@ -324,6 +337,8 @@ TEST(MaterialExtract, VisibilityDecidesRecordsAndTheSweepsAdvanceTheTick) {
         EXPECT_TRUE(sweep_world.resource<pbr::SpecializedShadowMaterialPipelineCache>().map.at(retained).map.contains(lost_main));
     }
 }
+INSTANTIATE_TEST_SUITE_P(LegalMainWorldOrders, MaterialExtractOrder, testing::Bool());
+
 /** @brief The CPU branch's extraction builds the instance records (Bevy
  *  `extract_meshes_for_cpu_building`, `render/mesh.rs:1346-1458`). */
 TEST(MaterialExtract, TheCpuExtractionBuildsTheInstanceRecords) {

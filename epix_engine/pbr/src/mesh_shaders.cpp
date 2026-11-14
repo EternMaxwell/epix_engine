@@ -1511,13 +1511,13 @@ void MeshRenderPlugin::attach(epix::app::App& app) {
     // seven.
     using epix::render::phase::BinnedRenderPhasePlugin;
     using epix::render::phase::SortedRenderPhasePlugin;
-    app.add_plugins(BinnedRenderPhasePlugin<epix::core_graph::core_3d::Opaque3d, MeshPipeline>{});
-    app.add_plugins(BinnedRenderPhasePlugin<epix::core_graph::core_3d::AlphaMask3d, MeshPipeline>{});
-    app.add_plugins(BinnedRenderPhasePlugin<Shadow, MeshPipeline>{});
-    app.add_plugins(BinnedRenderPhasePlugin<epix::core_graph::core_3d::Opaque3dDeferred, MeshPipeline>{});
-    app.add_plugins(BinnedRenderPhasePlugin<epix::core_graph::core_3d::AlphaMask3dDeferred, MeshPipeline>{});
-    app.add_plugins(SortedRenderPhasePlugin<epix::core_graph::core_3d::Transmissive3d, MeshPipeline>{});
-    app.add_plugins(SortedRenderPhasePlugin<epix::core_graph::core_3d::Transparent3d, MeshPipeline>{});
+    app.add_plugins(BinnedRenderPhasePlugin<epix::core_graph::core_3d::Opaque3d, MeshPipeline>{debug_flags});
+    app.add_plugins(BinnedRenderPhasePlugin<epix::core_graph::core_3d::AlphaMask3d, MeshPipeline>{debug_flags});
+    app.add_plugins(BinnedRenderPhasePlugin<Shadow, MeshPipeline>{debug_flags});
+    app.add_plugins(BinnedRenderPhasePlugin<epix::core_graph::core_3d::Opaque3dDeferred, MeshPipeline>{debug_flags});
+    app.add_plugins(BinnedRenderPhasePlugin<epix::core_graph::core_3d::AlphaMask3dDeferred, MeshPipeline>{debug_flags});
+    app.add_plugins(SortedRenderPhasePlugin<epix::core_graph::core_3d::Transmissive3d, MeshPipeline>{debug_flags});
+    app.add_plugins(SortedRenderPhasePlugin<epix::core_graph::core_3d::Transparent3d, MeshPipeline>{debug_flags});
 
     // The two blockers this took, kept as history:
     //   1. FIXED: the adapter's `GetFullBatchData` specialization lives in

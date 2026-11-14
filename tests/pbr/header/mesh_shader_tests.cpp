@@ -327,8 +327,10 @@ TEST(MeshShaders, TheMeshRenderPluginRegistersTheSameShaderSet) {
 
     // Bevy's `MeshRenderPlugin::new` starts GPU building off and takes only the
     // flags, so `make` must not be the way to request GPU building.
-    const auto from_new = pbr::MeshRenderPlugin::make(true);
-    EXPECT_TRUE(from_new.debug_flags);
+    render::RenderDebugFlags flags;
+    flags.set_allow_copies_from_indirect_parameters();
+    const auto from_new = pbr::MeshRenderPlugin::make(flags);
+    EXPECT_TRUE(from_new.debug_flags.allow_copies_from_indirect_parameters());
     EXPECT_FALSE(from_new.use_gpu_instance_buffer_builder)
         << "Bevy's constructor leaves GPU building off; the plugin group sets it";
 

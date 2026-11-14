@@ -4,6 +4,7 @@
 #include <epix/assets.hpp>
 #include <epix/common.hpp>
 #include <epix/ecs.hpp>
+#include <epix/render/render_debug.hpp>
 #include <epix/shader.hpp>
 #endif
 
@@ -108,9 +109,8 @@ EPIX_EXPORT struct EPIX_API MeshRenderPlugin {
      *  `false` for the same reason, and a GPU-capable app sets it. It is additionally
      *  gated on the device actually supporting GPU preprocessing. */
     bool use_gpu_instance_buffer_builder = false;
-    /** @brief Debugging flags, as Bevy carries them. Unused so far, because nothing
-     *  here compiles a pipeline. */
-    bool debug_flags = false;
+    /** @brief Debugging options forwarded to all seven mesh render phases. */
+    render::RenderDebugFlags debug_flags{};
 
     /** @brief Bevy''s `MeshRenderPlugin::new(debug_flags)`, spelled `make` here
      *  because `new` is a keyword - the port''s factory convention, as with
@@ -120,7 +120,7 @@ EPIX_EXPORT struct EPIX_API MeshRenderPlugin {
      *  takes only the flags; the plugin group is what passes a GPU-building value
      *  through. This mirrors that exactly, so `make` is not the way to ask for GPU
      *  building - a designated initialiser is. */
-    static MeshRenderPlugin make(bool debug_flags) noexcept {
+    static MeshRenderPlugin make(render::RenderDebugFlags debug_flags) noexcept {
         MeshRenderPlugin plugin;
         plugin.use_gpu_instance_buffer_builder = false;
         plugin.debug_flags                     = debug_flags;

@@ -284,6 +284,9 @@ namespace epix::pbr {
 EPIX_EXPORT template <typename M>
     requires MaterialImpl<M>
 struct MaterialPlugin {
+    /** @brief Native public option; Bevy 0.18 does not consume it per material type. */
+    render::RenderDebugFlags debug_flags{};
+
     void attach(app::App& app) requires render::render_resource::AsBindGroupDataKey<M> {
         assets::app_register_asset<M>(app);
         // Bevy registers the material through the erased render-asset pipeline in the same
@@ -357,6 +360,9 @@ struct MaterialPlugin {
         render_app->get().add_systems(app::ScheduleInfo(render::ExtractSchedule),
                                       ecs::into(sweep_entities_needing_specialization<M>)
                                           .after(MaterialExtractEntitiesNeedingSpecializationSystems::Extract)
+                                          .after(MaterialExtractionSystems::Extract)
+                                          .after(render::camera::extract_cameras)
+                                          .before(late_sweep_material_instances)
                                           .set_name("sweep entities needing material specialization"));
 
     }
