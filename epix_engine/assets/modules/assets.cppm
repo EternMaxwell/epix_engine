@@ -4,6 +4,7 @@ module;
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <compare>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>

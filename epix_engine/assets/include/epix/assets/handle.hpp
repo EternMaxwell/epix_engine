@@ -2,12 +2,14 @@
 
 #ifndef EPIX_CXX_MODULE
 #include <cassert>
+#include <compare>
 #include <concepts>
 #include <epix/async_channel.hpp>
 #include <epix/common.hpp>
 #include <epix/utils.hpp>
 #include <expected>
 #include <format>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -116,8 +118,10 @@ struct Handle {
         return *this;
     }
 
-    /** @brief Equality comparison between two handles. */
-    bool operator==(const Handle& other) const noexcept { return ref == other.ref; }
+    /** @brief Compare asset identity, independently of ownership. */
+    bool operator==(const Handle& other) const noexcept { return id() == other.id(); }
+    /** @brief Order handles by their asset ids. */
+    std::strong_ordering operator<=>(const Handle& other) const noexcept { return id() <=> other.id(); }
     /** @brief Check if this is a strong (reference-counted) handle. */
     bool is_strong() const noexcept { return std::holds_alternative<std::shared_ptr<StrongHandle>>(ref); }
     /** @brief Check if this is a weak (id-only) handle. */
@@ -139,10 +143,10 @@ struct Handle {
     }
     /** @brief Convert this typed handle to an UntypedHandle. */
     UntypedHandle untyped() const noexcept;
-    /** @brief Upgrade this weak handle to a strong one if the asset exists.
+    /** @brief Epix extension: upgrade an existing weak indexed handle.
      *  If already strong, does nothing. If weak and the asset is found in
-     *  `assets`, upgrades to a strong reference-counted handle.
-     *  Matches bevy_asset's Handle::make_strong. */
+     *  `assets`, upgrades to a strong reference-counted handle. UUID handles
+     *  remain nonowning. Bevy 0.18 has no equivalent Handle::make_strong API. */
     void make_strong(Assets<T>& assets);
     /** @brief Implicit conversion to the underlying AssetId. */
     operator AssetId<T>() const noexcept { return id(); }
@@ -189,8 +193,13 @@ EPIX_EXPORT struct EPIX_API UntypedHandle {
         return *this;
     }
 
-    /** @brief Equality comparison. */
-    bool operator==(const UntypedHandle& other) const noexcept { return ref == other.ref; }
+    /** @brief Compare asset identity, including its type, independently of ownership. */
+    bool operator==(const UntypedHandle& other) const noexcept { return id() == other.id(); }
+    /** @brief Order ids within one asset type; different types are unordered. */
+    std::partial_ordering operator<=>(const UntypedHandle& other) const noexcept {
+        if (type_id() != other.type_id()) return std::partial_ordering::unordered;
+        return id().id <=> other.id().id;
+    }
     /** @brief Check if this is a strong (reference-counted) handle. */
     bool is_strong() const noexcept { return std::holds_alternative<std::shared_ptr<StrongHandle>>(ref); }
     /** @brief Check if this is a weak (id-only) handle. */
@@ -352,3 +361,19 @@ Handle<T> uuid_handle(std::string_view uuid_str) {
 }
 
 }  // namespace epix::assets
+
+EPIX_EXPORT namespace std {
+    template <typename T>
+    struct hash<epix::assets::Handle<T>> {
+        std::size_t operator()(const epix::assets::Handle<T>& handle) const noexcept {
+            return std::hash<epix::assets::AssetId<T>>{}(handle.id());
+        }
+    };
+
+    template <>
+    struct hash<epix::assets::UntypedHandle> {
+        std::size_t operator()(const epix::assets::UntypedHandle& handle) const noexcept {
+            return std::hash<epix::assets::UntypedAssetId>{}(handle.id());
+        }
+    };
+}  // namespace std

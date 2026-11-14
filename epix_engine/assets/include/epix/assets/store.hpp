@@ -138,7 +138,7 @@ struct AssetStorage {
         }
         bool res = m_storage[index.index()]->asset.has_value();
         m_storage[index.index()]->asset.emplace(std::forward<Args>(args)...);
-        m_size++;
+        if (!res) m_size++;
         return res;
     }
 
@@ -532,19 +532,19 @@ struct Assets {
     }
 
     /**
-     * @brief Create a strong handle to the asset at the given index.
+     * @brief Create a strong handle to an existing indexed asset.
      *
      * This will increment the reference count of the asset and return a strong
-     * handle to it. If the asset is not valid, std::nullopt is returned.
+     * handle to it. UUID assets do not support strong ownership. Missing
+     * assets and UUID ids return an AssetError.
      *
      * @param id The asset identifier.
      * @return The strong handle to the asset, or an error if not found.
      */
     std::expected<Handle<T>, AssetError> get_strong_handle(const AssetId<T>& id) {
-        return try_get(id).and_then([this, &id](const T& asset) -> std::expected<Handle<T>, AssetError> {
-            std::visit(utils::visitor{[this](const AssetIndex& index) { m_references[index.index()]++; },
-                                      [this](const uuids::uuid& id) { m_mapped_assets_ref.at(id)++; }},
-                       id);
+        if (id.is_uuid()) return std::unexpected(AssetNotPresent(std::get<uuids::uuid>(id)));
+        return try_get(id).and_then([this, &id](const T&) -> std::expected<Handle<T>, AssetError> {
+            m_references[std::get<AssetIndex>(id).index()]++;
             return m_handle_provider->get_handle(id, false, std::nullopt);
         });
     }
@@ -846,8 +846,7 @@ struct Assets {
     }
 };
 
-/** @brief Out-of-line definition of Handle<T>::make_strong (requires complete Assets<T>).
- *  Matches bevy_asset's Handle::make_strong. */
+/** @brief Epix's weak-index upgrade extension (requires complete Assets<T>). */
 template <typename T>
 void Handle<T>::make_strong(Assets<T>& assets) {
     if (is_strong()) return;
