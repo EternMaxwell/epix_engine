@@ -48,6 +48,20 @@ struct PrimitiveBuildersExamplePlugin {
             mesh::VERTEX_ATTRIBUTE_BUFFER_ID != 10) throw std::runtime_error("Mesh layout API contract differs");
         std::println("[mesh-layout-contract] formats=3 stride=32 locations=5,6,7 constants=0,10 scene=unchanged");
 
+        using BaseKey = mesh::BaseMeshPipelineKey;
+        auto key = BaseKey::from_primitive_topology(rectangle.primitive_topology());
+        const auto original_bits = key.bits();
+        key.insert(BaseKey::MORPH_TARGETS);
+        auto names = key.iter_names();
+        const auto named = names.next();
+        if (!named || named->first != "MORPH_TARGETS" || names.next() ||
+            names.remaining().bits() != original_bits || BaseKey::from_iter(key.iter()) != key)
+            throw std::runtime_error("Mesh key iteration contract differs");
+        key.remove(BaseKey::MORPH_TARGETS);
+        if (key.bits() != original_bits || key.primitive_topology() != rectangle.primitive_topology())
+            throw std::runtime_error("Mesh key topology changed");
+        std::println("[mesh-key-contract] named=1 roundtrip=true topology=unchanged scene=unchanged");
+
         std::println("Primitive builders: circle={} ellipse={} hexagon={} rectangle={} vertices",
                      circle.count_vertices(), ellipse.count_vertices(), hexagon.count_vertices(),
                      rectangle.count_vertices());
