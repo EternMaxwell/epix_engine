@@ -1,0 +1,102 @@
+// Top row: three ordinary base materials. Bottom: the same values composed
+// with independent extension uniforms and specialization keys.
+#include "extended_material_types.hpp"
+#include <epix/core_graph.hpp>
+#include <epix/input.hpp>
+#include <epix/pbr/material_plugin.hpp>
+#include <epix/pbr/pbr_plugin.hpp>
+#include <epix/sdl3/core.hpp>
+#include <epix/sdl3/render.hpp>
+#include <epix/time.hpp>
+#include <epix/window.hpp>
+#include <stdexcept>
+
+using namespace epix;
+namespace demo = extended_material_demo;
+
+namespace {
+void setup(ecs::Commands commands, ecs::ResMut<assets::Assets<mesh::Mesh>> meshes,
+    ecs::ResMut<assets::Assets<demo::Base>> bases, ecs::ResMut<assets::Assets<demo::Combined>> combined) {
+    const auto rectangle = meshes->emplace(mesh::Rectangle{1.6f, 1.6f}.mesh().build());
+    auto values = demo::materials();
+    for (unsigned n = 0; n < values.size(); ++n) {
+        const float x = (float(n) - 1.0f) * 1.9f;
+        commands.spawn(mesh::Mesh3d{rectangle}, pbr::MeshMaterial3d<demo::Base>{bases->emplace(values[n].base)},
+            transform::Transform::from_xyz(x, .95f, 0));
+        commands.spawn(mesh::Mesh3d{rectangle}, pbr::MeshMaterial3d<demo::Combined>{combined->emplace(values[n])},
+            transform::Transform::from_xyz(x, -.95f, 0));
+    }
+    commands.spawn(camera::Camera3d{}, camera::Projection::orthographic(camera::OrthographicProjection{
+        .scaling_mode = camera::ScalingMode::FixedVertical{4.5f}}),
+        transform::Transform::from_xyz(0, 0, 6), core_graph::Tonemapping::None,
+        core_graph::DebandDither::Disabled, render::view::Msaa::Off);
+}
+void report_ready(ecs::Res<pbr::SpecializedMaterialPipelineCache> cache,
+    ecs::Res<render::PipelineServer> pipelines,
+    ecs::Res<render::erased_render_asset::ErasedRenderAssets<pbr::PreparedMaterial>> materials,
+    ecs::Local<unsigned> consecutive, ecs::Local<bool> reported) {
+    if (*reported) return;
+    unsigned meshes = 0, bases = 0, extensions = 0;
+    bool ready = true;
+    for (const auto& [view, entries] : cache->map) for (const auto& [entity, entry] : entries.map) {
+        ++meshes; ready = ready && pipelines->get_render_pipeline(entry.second).has_value();
+    }
+    for (const auto& [id, material] : materials->iter()) {
+        if (id.type == meta::type_id<demo::Base>()) ++bases;
+        if (id.type == meta::type_id<demo::Combined>()) {
+            ++extensions;
+            const auto data = material.properties->material_key.to_key<render::render_resource::AsBindGroup<demo::Combined>::Data>();
+            if (!material.properties->material_layout || material.properties->material_layout->entries.size() != 2 ||
+                material.properties->bindless || material.properties->shadows_enabled)
+                throw std::runtime_error("Extended material preparation contract failed");
+            if (data.base != data.extension)
+                throw std::runtime_error("Example's two known matching specialization keys were mixed");
+        }
+    }
+    if (meshes != 6 || bases != 3 || extensions != 3 || !ready) { *consecutive = 0; return; }
+    if (++*consecutive < 2) return;
+    *reported = true;
+    spdlog::info("[extended-material-ready] meshes=6 bases=3 extensions=3 ready=true");
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    bool uniform = false;
+    for (int n = 1; n < argc; ++n) {
+        if (std::string_view(argv[n]) == "--uniform") uniform = true;
+        else throw std::invalid_argument("Expected --uniform");
+    }
+    auto app = app::App::create();
+    window::Window primary;
+    primary.title = "ExtendedMaterial: base values / composed uniforms and keys";
+    primary.size = {1280, 720};
+    render::WgpuSettings settings;
+    if (uniform) {
+        // The complete mesh fallback consumes eleven fragment uniforms. This
+        // example deliberately uses two independent material buffers, so its
+        // zero-storage profile needs thirteen, not the minimum/default twelve.
+        // This is an explicit application budget, not an engine-limit change.
+        settings.limits.maxUniformBuffersPerShaderStage = 13;
+        auto limits = settings.limits; limits.maxStorageBuffersPerShaderStage = 0;
+        settings.constrained_limits = limits;
+    }
+    app.add_plugins(app::TaskPoolPlugin{},
+        window::WindowPlugin{.primary_window = primary, .exit_condition = window::ExitCondition::OnPrimaryClosed},
+        input::InputPlugin{}, time::TimePlugin{}, sdl3::SDL3Plugin{}, sdl3::SDL3RenderPlugin{},
+        transform::TransformPlugin{}, camera::CameraPlugin{}, assets::AssetPlugin{}, image::ImagePlugin{},
+        mesh::MeshPlugin{}, render::FrameCountPlugin{},
+        render::RenderPlugin{.render_creation = render::RenderCreation::automatic(std::move(settings)),
+            .synchronous_pipeline_compilation = true}, core_graph::CoreGraphPlugin{},
+        pbr::MaterialPlugin<demo::Base>{}, pbr::MaterialPlugin<demo::Combined>{}, pbr::PbrPlugin{});
+    wgpu::Limits limits;
+    if (app.resource<wgpu::Device>().getLimits(&limits) != wgpu::Status::eSuccess ||
+        (uniform && (limits.maxStorageBuffersPerShaderStage != 0 || limits.maxUniformBuffersPerShaderStage < 13)))
+        throw std::runtime_error("Example device profile differs");
+    spdlog::info("[extended-material-profile] storage={} uniform_buffers={}",
+        limits.maxStorageBuffersPerShaderStage, limits.maxUniformBuffersPerShaderStage);
+    demo::register_shaders(app);
+    app.add_systems(app::Startup, ecs::into(setup));
+    app.get_sub_app_mut(render::Render)->get().add_systems(render::Render,
+        ecs::into(report_ready).in_set(render::RenderSystems::Cleanup));
+    app.run();
+}
