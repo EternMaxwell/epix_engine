@@ -91,15 +91,15 @@ EPIX_EXPORT struct LightProbesUniform {
     /** @brief How many irradiance volumes in the list are real. */
     std::int32_t irradiance_volume_count = 0;
     /** @brief The view's own environment maps, used when no probe contains the
-     *  fragment. */
-    std::int32_t view_cubemap_index = 0;
+     *  fragment. A negative index means that the view has no environment map. */
+    std::int32_t view_cubemap_index = -1;
     /** @brief The smallest valid specular mip level for the view's cubemap. */
     std::uint32_t smallest_specular_mip_level_for_view = 0;
     /** @brief The intensity of the view's environment cubemap. */
-    float intensity_for_view = 0.0f;
+    float intensity_for_view = 1.0f;
     /** @brief Whether the view's environment map affects lightmapped meshes: 1 if it
      *  does, 0 otherwise. */
-    std::uint32_t view_environment_map_affects_lightmapped_mesh_diffuse = 0;
+    std::uint32_t view_environment_map_affects_lightmapped_mesh_diffuse = 1;
     /** @brief Explicit std140 tail padding; see the class comment. */
     std::array<std::uint32_t, 2> tail_padding{};
 };

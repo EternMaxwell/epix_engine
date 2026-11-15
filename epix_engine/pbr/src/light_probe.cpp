@@ -103,13 +103,7 @@ void upload_light_probes(ecs::Commands commands,
     }
 
     for (auto&& [entity] : views.iter()) {
-        LightProbesUniform uniform{};
-        uniform.reflection_probe_count  = 0;
-        uniform.irradiance_volume_count = 0;
-        uniform.view_cubemap_index      = -1;
-        uniform.smallest_specular_mip_level_for_view = 0;
-        uniform.intensity_for_view                   = 1.0f;
-        uniform.view_environment_map_affects_lightmapped_mesh_diffuse = 1u;
+        const LightProbesUniform uniform{};
         const std::uint32_t offset = writer->write(uniform);
         commands.entity(entity).insert(ViewLightProbesUniformOffset{.offset = offset});
     }

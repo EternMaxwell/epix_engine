@@ -11,6 +11,7 @@
 #include <epix/input.hpp>
 #include <epix/mesh.hpp>
 #include <epix/pbr/lightmap.hpp>
+#include <epix/pbr/light_probe.hpp>
 #include <epix/pbr/material_plugin.hpp>
 #include <epix/pbr/mesh_pipeline_resource.hpp>
 #include <epix/pbr/pbr_plugin.hpp>
@@ -95,6 +96,15 @@ void verify_lightmap_capabilities(ecs::Res<pbr::RenderLightmaps> lightmaps, ecs:
 void setup(ecs::Commands commands,ecs::ResMut<assets::Assets<mesh::Mesh>> meshes,
     ecs::ResMut<assets::Assets<image::Image>> images,ecs::ResMut<assets::Assets<LightmapMaterial>> materials,
     ecs::Res<LightmapSceneSettings> settings) {
+    // This scene has no environment map. Keep the public default consistent with
+    // the no-probe uniform uploaded by LightProbePlugin, without changing the panels.
+    const pbr::LightProbesUniform probes{};
+    if (probes.reflection_probe_count!=0 || probes.irradiance_volume_count!=0 ||
+        probes.view_cubemap_index!=-1 || probes.smallest_specular_mip_level_for_view!=0 ||
+        probes.intensity_for_view!=1.0f || probes.view_environment_map_affects_lightmapped_mesh_diffuse!=1) {
+        throw std::runtime_error("Default light-probe uniform must describe a view without an environment map");
+    }
+    spdlog::info("[light-probe-defaults] reflection=0 irradiance=0 cubemap=-1 intensity=1 lightmapped_diffuse=1 unchanged_scene=true");
     auto panel=mesh::Rectangle{1.6f,3.0f}.mesh().build();
     panel.insert_attribute(mesh::Mesh::ATTRIBUTE_UV_1,panel.attribute(mesh::Mesh::ATTRIBUTE_UV_0)->get());
     const auto panel_handle=meshes->emplace(std::move(panel));

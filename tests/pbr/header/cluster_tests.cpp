@@ -6351,15 +6351,15 @@ TEST(Cluster, LightProbesUniformLayoutMatchesBevy) {
     EXPECT_EQ(offsetof(LightProbesUniform, intensity_for_view), 1040u);
     EXPECT_EQ(offsetof(LightProbesUniform, tail_padding), 1048u) << "the six scalars take 24 bytes";
 
-    // The default is all zeroes, including the counts, so a view with no probes reads
-    // two empty lists rather than garbage.
+    // Bevy's default has empty lists and an explicit absent view cubemap. Slot zero
+    // is a real binding, not the sentinel for a view without an environment map.
     const LightProbesUniform defaults;
     EXPECT_EQ(defaults.reflection_probe_count, 0);
     EXPECT_EQ(defaults.irradiance_volume_count, 0);
-    EXPECT_EQ(defaults.view_cubemap_index, 0);
+    EXPECT_EQ(defaults.view_cubemap_index, -1);
     EXPECT_EQ(defaults.smallest_specular_mip_level_for_view, 0u);
-    EXPECT_FLOAT_EQ(defaults.intensity_for_view, 0.0f);
-    EXPECT_EQ(defaults.view_environment_map_affects_lightmapped_mesh_diffuse, 0u);
+    EXPECT_FLOAT_EQ(defaults.intensity_for_view, 1.0f);
+    EXPECT_EQ(defaults.view_environment_map_affects_lightmapped_mesh_diffuse, 1u);
     for (const RenderLightProbe& probe : defaults.reflection_probes) {
         EXPECT_EQ(probe.texture_index, 0);
     }
@@ -6369,6 +6369,50 @@ TEST(Cluster, LightProbesUniformLayoutMatchesBevy) {
     const LightProbesBuffer buffer;
     (void)buffer;
     EXPECT_EQ(ViewLightProbesUniformOffset{}.offset, 0u);
+}
+
+TEST(LightProbe, DefaultUniformEncodingPreservesTheAbsentCubemap) {
+    using epix::pbr::LightProbesUniform;
+    using epix::render::render_resource::ShaderTypeInfo;
+    std::array<std::uint8_t, sizeof(LightProbesUniform)> bytes{};
+    ShaderTypeInfo<LightProbesUniform>::write_into(LightProbesUniform{}, bytes);
+
+    const auto read = [&]<typename T>(std::size_t offset) {
+        T result{};
+        std::memcpy(&result, bytes.data() + offset, sizeof(T));
+        return result;
+    };
+    EXPECT_EQ(read.operator()<std::int32_t>(1024), 0);
+    EXPECT_EQ(read.operator()<std::int32_t>(1028), 0);
+    EXPECT_EQ(read.operator()<std::int32_t>(1032), -1);
+    EXPECT_EQ(read.operator()<std::uint32_t>(1036), 0u);
+    EXPECT_FLOAT_EQ(read.operator()<float>(1040), 1.0f);
+    EXPECT_EQ(read.operator()<std::uint32_t>(1044), 1u);
+    for (std::size_t offset = 0; offset < 1024; ++offset) EXPECT_EQ(bytes[offset], 0u) << offset;
+    for (std::size_t offset = 1048; offset < bytes.size(); ++offset) EXPECT_EQ(bytes[offset], 0u) << offset;
+}
+
+TEST(LightProbe, ExplicitUniformValuesAreNotReplacedByDefaults) {
+    using epix::pbr::LightProbesUniform;
+    using epix::render::render_resource::ShaderTypeInfo;
+    const LightProbesUniform explicit_zero{
+        .view_cubemap_index = 0,
+        .intensity_for_view = 0.0f,
+        .view_environment_map_affects_lightmapped_mesh_diffuse = 0u,
+    };
+    std::array<std::uint8_t, sizeof(LightProbesUniform)> bytes{};
+    ShaderTypeInfo<LightProbesUniform>::write_into(explicit_zero, bytes);
+    const auto decoded = ShaderTypeInfo<LightProbesUniform>::read_from(bytes);
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(decoded->view_cubemap_index, 0);
+    EXPECT_FLOAT_EQ(decoded->intensity_for_view, 0.0f);
+    EXPECT_EQ(decoded->view_environment_map_affects_lightmapped_mesh_diffuse, 0u);
+
+    const LightProbesUniform partial{.reflection_probe_count = 2};
+    EXPECT_EQ(partial.reflection_probe_count, 2);
+    EXPECT_EQ(partial.view_cubemap_index, -1);
+    EXPECT_FLOAT_EQ(partial.intensity_for_view, 1.0f);
+    EXPECT_EQ(partial.view_environment_map_affects_lightmapped_mesh_diffuse, 1u);
 }
 
 /** @brief The environment map uniform's transform is the inverse of the light's
