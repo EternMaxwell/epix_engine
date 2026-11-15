@@ -5,6 +5,7 @@
 #include <epix/input.hpp>
 #include <epix/pbr/material_plugin.hpp>
 #include <epix/pbr/forward_decal_material.hpp>
+#include <epix/pbr/clustered_decal_resources.hpp>
 #include <epix/pbr/pbr_plugin.hpp>
 #include <epix/sdl3/core.hpp>
 #include <epix/sdl3/render.hpp>
@@ -16,6 +17,30 @@ using namespace epix;
 namespace demo = extended_material_demo;
 
 namespace {
+void verify_clustered_decal_resource_contract(const wgpu::Device& device, const wgpu::Queue& queue) {
+    ecs::World world{2};
+    world.insert_resource(device); world.insert_resource(queue);
+    world.init_resource<pbr::RenderClusteredDecals>();
+    auto& records = world.resource_mut<pbr::RenderClusteredDecals>();
+    world.init_resource<pbr::DecalsBuffer>();
+    const auto entity = ecs::Entity::from_index(1);
+    const auto image = image::DEFAULT_IMAGE_HANDLE.id();
+    records.insert_decal(entity, {image, {}, image, {}}, glm::mat4(1), 7);
+    records.insert_decal(entity, {}, glm::mat4(2), 9);
+    auto upload = ecs::make_system_unique(pbr::upload_decals);
+    upload->initialize(world);
+    if (!upload->run({}, world)) throw std::runtime_error("Clustered decal upload failed");
+    const auto& buffer = world.resource<pbr::DecalsBuffer>();
+    if (records.get(entity) != 1u || buffer.len() != 2 || !buffer.buffer() ||
+        buffer.get(0)->image_indices != std::array<std::int32_t, 4>{0, -1, 0, -1} ||
+        buffer.get(1)->image_indices != std::array<std::int32_t, 4>{-1, -1, -1, -1} ||
+        buffer.get(1)->local_from_world != glm::mat4(2) || buffer.get(1)->tag != 9)
+        throw std::runtime_error("Clustered decal record contract failed");
+    // The six-panel scene is unchanged. This is record/upload coverage, not
+    // projected decals, automatic extraction, binding arrays or plugin support.
+    spdlog::info("[clustered-decal-records] records=2 images=deduplicated latest=1 scene=unchanged");
+}
+
 void verify_forward_decal_material_contract() {
     using Decal = pbr::ForwardDecalMaterial<demo::Base>;
     using Uniform = pbr::ForwardDecalMaterialExtUniform;
@@ -119,6 +144,7 @@ int main(int argc, char** argv) {
         limits.maxStorageBuffersPerShaderStage, limits.maxUniformBuffersPerShaderStage);
     demo::register_shaders(app);
     verify_forward_decal_material_contract();
+    verify_clustered_decal_resource_contract(app.resource<wgpu::Device>(), app.resource<wgpu::Queue>());
     app.add_systems(app::Startup, ecs::into(setup));
     app.get_sub_app_mut(render::Render)->get().add_systems(render::Render,
         ecs::into(report_ready).in_set(render::RenderSystems::Cleanup));
