@@ -1,5 +1,7 @@
 #ifndef EPIX_IMPORT_STD
+#include <array>
 #include <print>
+#include <stdexcept>
 #include <utility>
 #endif
 #ifdef EPIX_IMPORT_STD
@@ -35,6 +37,16 @@ struct PrimitiveBuildersExamplePlugin {
         mesh::Mesh ellipse   = mesh::Ellipse{105.0f, 70.0f}.mesh().with_resolution(48);
         mesh::Mesh hexagon   = mesh::RegularPolygon{85.0f, 6};
         mesh::Mesh rectangle = mesh::Rectangle{170.0f, 120.0f};
+
+        mesh::MeshVertexBufferLayouts layouts;
+        const auto actual_layout = rectangle.get_mesh_vertex_buffer_layout(layouts);
+        const auto dense_layout = mesh::VertexBufferLayout::from_vertex_formats(wgpu::VertexStepMode::eVertex,
+            std::array{wgpu::VertexFormat::eFloat32x3, wgpu::VertexFormat::eFloat32x3, wgpu::VertexFormat::eFloat32x2});
+        if (dense_layout != actual_layout.value->layout()) throw std::runtime_error("Primitive layout differs");
+        const auto shifted = mesh::VertexBufferLayout{dense_layout}.offset_locations_by(5);
+        if (shifted.attributes[2].shader_location != 7 || mesh::INDEX_BUFFER_ASSET_INDEX != 0 ||
+            mesh::VERTEX_ATTRIBUTE_BUFFER_ID != 10) throw std::runtime_error("Mesh layout API contract differs");
+        std::println("[mesh-layout-contract] formats=3 stride=32 locations=5,6,7 constants=0,10 scene=unchanged");
 
         std::println("Primitive builders: circle={} ellipse={} hexagon={} rectangle={} vertices",
                      circle.count_vertices(), ellipse.count_vertices(), hexagon.count_vertices(),

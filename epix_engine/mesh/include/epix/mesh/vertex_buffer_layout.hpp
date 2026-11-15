@@ -24,6 +24,11 @@
 
 namespace epix::mesh {
 
+/** @brief Bevy's legacy index-buffer asset slot. */
+EPIX_EXPORT inline constexpr std::uint64_t INDEX_BUFFER_ASSET_INDEX = 0;
+/** @brief Bevy's legacy vertex-attribute buffer identifier. */
+EPIX_EXPORT inline constexpr std::uint64_t VERTEX_ATTRIBUTE_BUFFER_ID = 10;
+
 /** @brief Unique id of a vertex attribute (Bevy `MeshVertexAttributeId`). */
 struct MeshVertexAttributeId {
     std::uint64_t value                                           = 0;
@@ -96,10 +101,29 @@ struct MissingVertexAttributeError {
 
 /** @brief A vertex buffer layout: interleaved attribute strides + attributes
  * (Bevy bevy_mesh `VertexBufferLayout`, wgpu-types). */
-struct VertexBufferLayout {
+EPIX_EXPORT struct VertexBufferLayout {
     std::uint64_t array_stride     = 0;
     wgpu::VertexStepMode step_mode = wgpu::VertexStepMode::eVertex;
     std::vector<VertexAttribute> attributes;
+
+    /** @brief Densely pack vertex formats in iteration order, without padding
+     * (Bevy `VertexBufferLayout::from_vertex_formats`). */
+    template <std::ranges::input_range Formats>
+        requires std::same_as<std::ranges::range_value_t<Formats>, wgpu::VertexFormat> &&
+                 std::convertible_to<std::ranges::range_reference_t<Formats>, wgpu::VertexFormat>
+    static VertexBufferLayout from_vertex_formats(wgpu::VertexStepMode step_mode, Formats&& vertex_formats) {
+        VertexBufferLayout layout{.step_mode = step_mode};
+        std::uint32_t shader_location = 0;
+        for (const wgpu::VertexFormat format : vertex_formats) layout.append_format(format, shader_location++);
+        return layout;
+    }
+
+    /** @brief Consume the layout and shift every attribute's shader location
+     * (Bevy `VertexBufferLayout::offset_locations_by`). */
+    VertexBufferLayout offset_locations_by(std::uint32_t location) && {
+        for (auto& attribute : attributes) attribute.shader_location += location;
+        return std::move(*this);
+    }
 
     bool operator==(const VertexBufferLayout& other) const noexcept {
         return array_stride == other.array_stride && step_mode == other.step_mode && attributes == other.attributes;
@@ -122,6 +146,11 @@ struct VertexBufferLayout {
         self.attributes = std::ranges::to<std::vector<VertexAttribute>>(std::forward<decltype(values)>(values));
         return std::forward<decltype(self)>(self);
     }
+
+   private:
+    // Keep standalone layout headers independent of Mesh, while reusing the
+    // engine's existing vertex-format size table in the implementation.
+    EPIX_API void append_format(wgpu::VertexFormat format, std::uint32_t shader_location);
 };
 
 /** @brief Interleaved vertex-buffer layout of one mesh (Bevy bevy_mesh
