@@ -13,9 +13,11 @@
 #include <epix/window.hpp>
 #include <gtest/gtest.h>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 using namespace epix::app;
@@ -308,6 +310,40 @@ struct IoTaskPoolInit {
         epix::task::IoTaskPool::get_or_init(epix::task::TaskPool{epix::task::TaskPoolBuilder{}.num_threads(4)});
     }
 } g_io_task_pool_init;
+
+bool buffer_arrays_enabled(const wgpu::Device& device) {
+    return device.hasFeature(wgpu::FeatureName::eBufferBindingArray) &&
+           device.hasFeature(wgpu::FeatureName::eStorageResourceBindingArray);
+}
+
+// A nonnull C API handle may still be an error object. Keep validation part of
+// every successful preparation assertion, including when a fatal assertion exits
+// the body early. These fixtures create resources synchronously on one device.
+struct MaterialValidationScope {
+    wgpu::Device device;
+    wgpu::ErrorType expected = wgpu::ErrorType::eNoError;
+
+    explicit MaterialValidationScope(wgpu::Device device,
+        wgpu::ErrorType expected = wgpu::ErrorType::eNoError)
+        : device(std::move(device)), expected(expected) {
+        this->device.pushErrorScope(wgpu::ErrorFilter::eValidation);
+    }
+    MaterialValidationScope(const MaterialValidationScope&) = delete;
+    ~MaterialValidationScope() {
+        struct Result { bool done = false; wgpu::ErrorType type{}; std::string message; };
+        const auto result = std::make_shared<Result>();
+        device.popErrorScope(wgpu::PopErrorScopeCallbackInfo().setMode(wgpu::CallbackMode::eAllowProcessEvents)
+            .setCallback(wgpu::PopErrorScopeCallback([result](wgpu::PopErrorScopeStatus status,
+                wgpu::ErrorType type, wgpu::StringView message) {
+                EXPECT_EQ(status, wgpu::PopErrorScopeStatus::eSuccess);
+                result->type = type; result->message = std::string(std::string_view(message)); result->done = true;
+            })));
+        for (unsigned n = 0; n < 1000 && !result->done; ++n) device.poll(wgpu::Bool(true));
+        EXPECT_TRUE(result->done);
+        EXPECT_EQ(result->type, expected) << result->message;
+        if (expected == wgpu::ErrorType::eValidation) EXPECT_FALSE(result->message.empty());
+    }
+};
 }  // namespace
 
 /** @brief Preparing an allocator turns its unprepared groups into usable ones (Bevy
@@ -1056,6 +1092,11 @@ TEST(MaterialBindGroupAllocator, SlabPreparesItsBindGroupFromArraysAndFallbacks)
     ASSERT_TRUE(server.has_value());
     ASSERT_TRUE(fallback_image.has_value());
 
+    if (!buffer_arrays_enabled(device->get())) {
+        GTEST_SKIP() << "This buffer-array preparation fixture requires enabled native buffer/storage arrays";
+    }
+    const MaterialValidationScope validation{device->get()};
+
     using render::render_resource::BindlessIndex;
     using render::render_resource::BindlessResourceType;
 
@@ -1118,7 +1159,7 @@ TEST(MaterialBindGroupAllocator, SlabPreparesItsBindGroupFromArraysAndFallbacks)
     slab.prepare(device->get(), server->get(), "test material", layout, fallbacks, fallback_buffers,
                  fallback_image->get(), descriptor, kCapacity);
     EXPECT_NE(slab.get_bind_group(), nullptr)
-        << "wgpu validated the entries against the layout, so a missing or empty array fails here";
+        << "the slab publishes a handle; the scope independently checks native validation";
 }
 
 /** @brief The dispatch drives the bindless arm end to end (Bevy
@@ -1220,6 +1261,11 @@ TEST(MaterialBindGroupAllocator, DispatchDrivesTheBindlessArmEndToEnd) {
     ASSERT_TRUE(server.has_value());
     ASSERT_TRUE(fallback_image.has_value());
 
+    if (!buffer_arrays_enabled(device->get())) {
+        GTEST_SKIP() << "This buffer-array preparation fixture requires enabled native buffer/storage arrays";
+    }
+    const MaterialValidationScope validation{device->get()};
+
     using render::render_resource::BindlessIndex;
     using render::render_resource::BindlessResourceType;
 
@@ -1283,7 +1329,7 @@ TEST(MaterialBindGroupAllocator, DispatchDrivesTheBindlessArmEndToEnd) {
 
     const auto slab = allocator.get(id.group);
     ASSERT_TRUE(slab.has_value()) << "the dispatch reaches the bindless arm's slab";
-    ASSERT_NE(slab->bind_group(), nullptr) << "and wgpu accepted the group it built";
+    ASSERT_NE(slab->bind_group(), nullptr) << "the native validation scope must also accept this handle";
 
     // Copied out before freeing: a free invalidates the slab's cached group.
     const render::render_resource::PreparedBindGroup prepared{.bind_group = *slab->bind_group(), .bindings = {}};
@@ -1345,6 +1391,10 @@ TEST(MaterialBindGroupAllocator, ThePrepareSystemsDriveEveryRegisteredAllocator)
         ASSERT_TRUE(queue.has_value());
         ASSERT_TRUE(server.has_value());
         ASSERT_TRUE(fallback_image.has_value());
+
+        if (!buffer_arrays_enabled(device->get())) {
+            GTEST_SKIP() << "This buffer-array preparation fixture requires enabled native buffer/storage arrays";
+        }
 
         using render::render_resource::BindlessIndex;
         using render::render_resource::BindlessResourceType;
@@ -1428,6 +1478,7 @@ TEST(MaterialBindGroupAllocator, ThePrepareSystemsDriveEveryRegisteredAllocator)
     render.add_systems(epix::app::Update, ecs::into(pbr::write_material_bind_group_buffers)
                                               .after(pbr::prepare_material_bind_groups)
                                               .set_name("write material bind group buffers"));
+    const MaterialValidationScope validation{render.world().resource<wgpu::Device>()};
     render.run_schedule(epix::app::Update);
 
     {
@@ -1469,7 +1520,9 @@ TEST(MaterialBindGroupAllocator, BufferArrayEntriesUseTheirNativeExtension) {
     const auto device = world.get_resource<wgpu::Device>();
     ASSERT_TRUE(device.has_value());
 
-    device->get().pushErrorScope(wgpu::ErrorFilter::eValidation);
+    const bool arrays_enabled = buffer_arrays_enabled(device->get());
+    const MaterialValidationScope validation{device->get(),
+        arrays_enabled ? wgpu::ErrorType::eNoError : wgpu::ErrorType::eValidation};
     const auto buffer = device->get().createBuffer(
         wgpu::BufferDescriptor().setSize(16).setUsage(wgpu::BufferUsage::eStorage | wgpu::BufferUsage::eCopyDst));
 
@@ -1479,6 +1532,10 @@ TEST(MaterialBindGroupAllocator, BufferArrayEntriesUseTheirNativeExtension) {
             .setEntries(std::array{render::render_resource::binding_types::storage_buffer_read_only(false, 16)
                                        .count(4)
                                        .build(0, wgpu::ShaderStage::eFragment)}));
+
+    // Unsupported devices must reject this layout. Do not pass its nonnull error
+    // handle on to group creation and mistake another error object for success.
+    if (!arrays_enabled) return;
 
     wgpu::BindGroupEntryExtras extras;
     extras.buffers.clear();
@@ -1491,15 +1548,6 @@ TEST(MaterialBindGroupAllocator, BufferArrayEntriesUseTheirNativeExtension) {
                                                          .setLayout(layout)
                                                          .setEntries(std::array{entry}));
     EXPECT_TRUE(group);
-    struct Validation {bool done=false;wgpu::ErrorType type{};std::string message;};
-    const auto validation=std::make_shared<Validation>();
-    device->get().popErrorScope(wgpu::PopErrorScopeCallbackInfo().setMode(wgpu::CallbackMode::eAllowProcessEvents)
-        .setCallback(wgpu::PopErrorScopeCallback([validation](wgpu::PopErrorScopeStatus status,wgpu::ErrorType type,wgpu::StringView text) {
-            EXPECT_EQ(status,wgpu::PopErrorScopeStatus::eSuccess);
-            validation->done=true;validation->type=type;validation->message=std::string(std::string_view(text));
-        })));
-    for(unsigned i=0;i<1000 && !validation->done;++i)device->get().poll(wgpu::Bool(true));
-    ASSERT_TRUE(validation->done);EXPECT_EQ(validation->type,wgpu::ErrorType::eNoError)<<validation->message;
 }
 
 /** @brief The bindless defaults Bevy's `AsBindGroup` derive generates (Bevy
@@ -1534,10 +1582,14 @@ TEST(MaterialBindGroupAllocator, BindlessDefaultsAndTheDerivesSupportCondition) 
     const auto device = render_app->get().world().get_resource<wgpu::Device>();
     ASSERT_TRUE(device.has_value());
 
-    // The engine builds its device under the Functionality priority, so the binding-array
-    // features are requested: one sampler binding with four slots is supported...
-    EXPECT_TRUE(render::render_resource::AsBindGroupBase::bindless_supported(device->get(), 1, 4))
-        << "the binding-array features are present and four samplers fit";
+    // Functionality requests available features; it cannot enable a capability
+    // the backend does not expose (notably buffer arrays on native D3D12).
+    wgpu::Limits limits;
+    ASSERT_EQ(device->get().getLimits(&limits), wgpu::Status::eSuccess);
+    const bool supported = device->get().hasFeature(wgpu::FeatureName::eBufferBindingArray) &&
+        device->get().hasFeature(wgpu::FeatureName::eTextureBindingArray) &&
+        limits.maxStorageBuffersPerShaderStage > 0 && limits.maxSamplersPerShaderStage >= 4;
+    EXPECT_EQ(render::render_resource::AsBindGroupBase::bindless_supported(device->get(), 1, 4), supported);
     // ...while a slot count no adapter has samplers for is refused, which is the half of the
     // condition that depends on the limit rather than on the features.
     EXPECT_FALSE(render::render_resource::AsBindGroupBase::bindless_supported(device->get(), 1, 100000000))
@@ -1608,10 +1660,37 @@ TEST(MaterialBindGroupAllocator, MaterialsDecideWhetherTheyUseBindlessResources)
 
     EXPECT_FALSE(pbr::material_uses_bindless_resources<NonBindlessMaterial>(device->get()))
         << "a material that never opted in is drawn non-bindless";
-    EXPECT_TRUE(pbr::material_uses_bindless_resources<BindlessMaterial>(device->get()))
-        << "a material with a slab size the device can serve uses bindless";
+    wgpu::Limits limits;
+    ASSERT_EQ(device->get().getLimits(&limits), wgpu::Status::eSuccess);
+    const bool supported = device->get().hasFeature(wgpu::FeatureName::eBufferBindingArray) &&
+        device->get().hasFeature(wgpu::FeatureName::eTextureBindingArray) &&
+        limits.maxStorageBuffersPerShaderStage > 0 && limits.maxSamplersPerShaderStage >= 4;
+    EXPECT_EQ(pbr::material_uses_bindless_resources<BindlessMaterial>(device->get()), supported)
+        << "the slab opt-in cannot make an unsupported device bindless";
     EXPECT_FALSE(pbr::material_uses_bindless_resources<SingleSlotMaterial>(device->get()))
         << "one slot is not worth a whole bind group, so Bevy draws it non-bindless";
+}
+
+TEST(MaterialBindGroupAllocator, ExplicitlyDisabledArrayFeaturesRefuseBindlessMaterials) {
+    for (const auto feature : {wgpu::FeatureName::eBufferBindingArray, wgpu::FeatureName::eTextureBindingArray}) {
+        SCOPED_TRACE(wgpu::to_string(feature));
+        App app = App::create();
+        app.add_events<epix::window::WindowClosed>();
+        app.add_plugins(epix::time::TimePlugin{}, AssetPlugin{}, epix::image::ImagePlugin{},
+                        epix::shader::ShaderPlugin{});
+        render::WgpuSettings settings;
+        settings.disabled_features = std::vector{feature};
+        ASSERT_NO_THROW(app.add_plugins(render::RenderPlugin{
+            .render_creation = render::RenderCreation::automatic(std::move(settings)),
+            .synchronous_pipeline_compilation = true}));
+        const auto device = app.get_sub_app_mut(render::Render)->get().world().resource<wgpu::Device>();
+        const MaterialValidationScope validation{device};
+        ASSERT_FALSE(device.hasFeature(feature));
+        EXPECT_FALSE(render::render_resource::AsBindGroupBase::bindless_supported(device, 1, 4));
+        EXPECT_FALSE(pbr::material_uses_bindless_resources<BindlessMaterial>(device));
+        EXPECT_FALSE(pbr::material_uses_bindless_resources<NonBindlessMaterial>(device));
+        EXPECT_FALSE(pbr::material_uses_bindless_resources<SingleSlotMaterial>(device));
+    }
 }
 
 namespace meta = epix::meta;  // this test sits outside `epix`, so the namespace needs naming
