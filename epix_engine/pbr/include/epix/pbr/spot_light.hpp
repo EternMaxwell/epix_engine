@@ -11,6 +11,7 @@
 #include <epix/transform.hpp>
 #include <glm/glm.hpp>
 #endif
+#include <epix/pbr/cluster_visibility_class.hpp>
 
 namespace epix::pbr {
 
@@ -20,8 +21,8 @@ namespace epix::pbr {
  *  `Transform::looking_at` is the way to aim it.
  *
  *  As with the other lights, the colour is an `epix::color::Color` as in Bevy; the
- *  required components and `ClusterVisibilityClass` hook are
- *  registered the Epix way from the owning plugin, and the feature-gated
+ *  required components and `ClusterVisibilityClass` add hook are intrinsic
+ *  component metadata, and the feature-gated
  *  `soft_shadows_enabled` field is not ported because the PCSS experiment is not
  *  part of the pinned feature set. */
 EPIX_EXPORT struct SpotLight {
@@ -64,6 +65,11 @@ EPIX_EXPORT struct SpotLight {
     /** @brief Bevy's `SpotLight::DEFAULT_SHADOW_MAP_NEAR_Z` (`:131`). */
     EPIX_EXPORT static constexpr float DEFAULT_SHADOW_MAP_NEAR_Z = 0.1f;
 
+    /** @brief Append the shared cluster visibility class on component addition. */
+    static void on_add(ecs::World& world, ecs::HookContext context) {
+        camera::add_visibility_class<ClusterVisibilityClass>(world, context);
+    }
+
     /** @brief Bevy's `#[require(Frustum, VisibleMeshEntities, Transform, Visibility,
      *  VisibilityClass)]` (`bevy_light/src/spot_light.rs:24`).
      *
@@ -71,8 +77,7 @@ EPIX_EXPORT struct SpotLight {
      *  `point_light.hpp`). Without them a spawned light carries no `Visibility`, so no
      *  `ViewVisibility`, and `assign_objects_to_clusters` never sees it: the light is not
      *  clustered and casts nothing - the bug `PBR-891` fixed for point lights, and the
-     *  same audit found here. Bevy's `ClusterVisibilityClass` `on_add` hook is not
-     *  ported, since this port has none. */
+     *  same audit found here. The separate add hook appends the shared class. */
     static void register_required_components(epix::ecs::RequiredComponentsRegistrator& registrator) {
         registrator.template register_required<::epix::transform::Transform>(
             [] { return ::epix::transform::Transform{}; });

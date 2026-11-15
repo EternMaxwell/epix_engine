@@ -11,11 +11,15 @@
 #include <epix/input.hpp>
 #include <epix/mesh.hpp>
 #include <epix/pbr/clustered_decal.hpp>
+#include <epix/pbr/directional_light.hpp>
+#include <epix/pbr/light_cluster.hpp>
 #include <epix/pbr/lightmap.hpp>
 #include <epix/pbr/light_probe.hpp>
 #include <epix/pbr/material_plugin.hpp>
 #include <epix/pbr/mesh_pipeline_resource.hpp>
 #include <epix/pbr/pbr_plugin.hpp>
+#include <epix/pbr/point_light.hpp>
+#include <epix/pbr/spot_light.hpp>
 #include <epix/render.hpp>
 #include <epix/sdl3/core.hpp>
 #include <epix/sdl3/render.hpp>
@@ -97,6 +101,17 @@ void verify_lightmap_capabilities(ecs::Res<pbr::RenderLightmaps> lightmaps, ecs:
 void setup(ecs::Commands commands,ecs::ResMut<assets::Assets<mesh::Mesh>> meshes,
     ecs::ResMut<assets::Assets<image::Image>> images,ecs::ResMut<assets::Assets<LightmapMaterial>> materials,
     ecs::Res<LightmapSceneSettings> settings) {
+    // Check intrinsic light/decal metadata in an independent World; keep these
+    // panels' lights, geometry and materials unchanged.
+    ecs::World metadata_world(3);
+    const auto clusterable=metadata_world.spawn(pbr::PointLight{},pbr::SpotLight{},
+        pbr::DirectionalLight{},pbr::ClusteredDecal{}).id();
+    const auto& classes=metadata_world.entity(clusterable).get<camera::VisibilityClass>()->get().classes;
+    const auto cluster_class=meta::type_index(meta::type_id<pbr::ClusterVisibilityClass>());
+    if(classes!=std::vector<meta::type_index>(4,cluster_class)) {
+        throw std::runtime_error("All four clusterable add hooks must append the shared visibility class");
+    }
+    spdlog::info("[cluster-visibility-hooks] shared_class=true additions=4 unchanged_scene=true");
     // This scene has no environment map. Keep the public default consistent with
     // the no-probe uniform uploaded by LightProbePlugin, without changing the panels.
     const pbr::LightProbesUniform probes{};

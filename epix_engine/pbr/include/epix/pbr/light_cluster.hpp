@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 #endif
+#include <epix/pbr/cluster_visibility_class.hpp>
 
 /** @brief The light-side clustered-forward definitions (Bevy
  *  `bevy_light/src/cluster/mod.rs`). Bevy keeps these in its `bevy_light` crate
@@ -218,6 +219,11 @@ EPIX_EXPORT struct ClusteredDecal {
      *  custom shader has - for example restricting which surfaces the decal
      *  affects. */
     std::uint32_t tag = 0;
+
+    /** @brief Append the shared cluster visibility class on component addition. */
+    static void on_add(ecs::World& world, ecs::HookContext context) {
+        camera::add_visibility_class<ClusterVisibilityClass>(world, context);
+    }
 
     /** @brief Bevy's `#[require(Transform, Visibility, VisibilityClass)]`
      *  (`bevy_light/src/cluster/mod.rs:166`). The decal projects along its own -Z

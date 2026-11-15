@@ -11,6 +11,7 @@
 #include <epix/image.hpp>
 #include <glm/glm.hpp>
 #endif
+#include <epix/pbr/cluster_visibility_class.hpp>
 #include <epix/pbr/light_consts.hpp>
 
 namespace epix::pbr {
@@ -24,8 +25,8 @@ namespace epix::pbr {
  *
  *  Bevy requires `Cascades`, `CascadesFrusta`, `CascadeShadowConfig`,
  *  `CascadesVisibleEntities`, `Transform`, `Visibility` and `VisibilityClass`
- *  and adds a `ClusterVisibilityClass` hook; Epix registers those the way it
- *  does elsewhere, from the plugin that owns the type. The feature-gated
+ *  and adds a `ClusterVisibilityClass` hook; Epix registers these as intrinsic
+ *  component metadata. The feature-gated
  *  `soft_shadow_size` is not ported, since the PCSS experiment is not part of
  *  the pinned feature set. */
 EPIX_EXPORT struct DirectionalLight {
@@ -50,14 +51,19 @@ EPIX_EXPORT struct DirectionalLight {
     /** @brief Bevy's `DirectionalLight::DEFAULT_SHADOW_NORMAL_BIAS` (`:157`). */
     EPIX_EXPORT static constexpr float DEFAULT_SHADOW_NORMAL_BIAS = 1.8f;
 
+    /** @brief Append the shared cluster visibility class on component addition. */
+    static void on_add(ecs::World& world, ecs::HookContext context) {
+        camera::add_visibility_class<ClusterVisibilityClass>(world, context);
+    }
+
     /** @brief Bevy's `#[require(Cascades, CascadesFrusta, CascadeShadowConfig,
      *  CascadesVisibleEntities, Transform, Visibility, VisibilityClass)]`.
      *
      *  Registered the way this port expresses requirements (`camera/src/camera.cpp:163`,
      *  `point_light.hpp`). Without them a spawned light carries no `Visibility`, so no
      *  `ViewVisibility`, and `assign_objects_to_clusters` never sees it: the light is not
-     *  clustered and casts nothing - the bug `PBR-891` fixed for point lights. Bevy's
-     *  `ClusterVisibilityClass` `on_add` hook is not ported, since this port has none. */
+     *  clustered and casts nothing - the bug `PBR-891` fixed for point lights.
+     *  The separate add hook appends the shared visibility class. */
     static void register_required_components(epix::ecs::RequiredComponentsRegistrator& registrator) {
         registrator.template register_required<::epix::transform::Transform>(
             [] { return ::epix::transform::Transform{}; });

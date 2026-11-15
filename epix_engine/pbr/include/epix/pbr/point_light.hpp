@@ -10,6 +10,7 @@
 #include <epix/image.hpp>
 #include <glm/glm.hpp>
 #endif
+#include <epix/pbr/cluster_visibility_class.hpp>
 #include <epix/pbr/light_consts.hpp>
 
 namespace epix::pbr {
@@ -20,8 +21,8 @@ namespace epix::pbr {
  *  Bevy stores a `bevy_color::Color`, and this port stores an `epix::color::Color`
  *  the same way. Bevy's required components (`CubemapFrusta`,
  *  `CubemapVisibleEntities`, `Transform`, `Visibility`, `VisibilityClass`) plus
- *  its `ClusterVisibilityClass` hook are expressed the way Epix registers them,
- *  from the plugin that owns the type. The feature-gated
+ *  its `ClusterVisibilityClass` hook are intrinsic component metadata, so they
+ *  also apply in a standalone World. The feature-gated
  *  `soft_shadows_enabled` field is not ported because the PCSS experiment is
  *  not part of the pinned feature set. */
 EPIX_EXPORT struct PointLight {
@@ -57,8 +58,7 @@ EPIX_EXPORT struct PointLight {
      *  (`camera/src/camera.cpp:163`) and `PointLightTexture` does below. Without them a
      *  spawned light carries no `Visibility`, so no `ViewVisibility` either, and
      *  `assign_objects_to_clusters` never sees it: the light is not clustered and casts
-     *  nothing. Bevy's `ClusterVisibilityClass` `on_add` hook is not ported, because this
-     *  port has no such hook. */
+     *  nothing. The separate add hook below appends the shared visibility class. */
     static void register_required_components(epix::ecs::RequiredComponentsRegistrator& registrator) {
         registrator.template register_required<::epix::transform::Transform>(
             [] { return ::epix::transform::Transform{}; });
@@ -70,6 +70,11 @@ EPIX_EXPORT struct PointLight {
             [] { return ::epix::camera::CubemapFrusta{}; });
         registrator.template register_required<::epix::camera::CubemapVisibleEntities>(
             [] { return ::epix::camera::CubemapVisibleEntities{}; });
+    }
+
+    /** @brief Append the shared cluster visibility class on component addition. */
+    static void on_add(ecs::World& world, ecs::HookContext context) {
+        camera::add_visibility_class<ClusterVisibilityClass>(world, context);
     }
 
     /** @brief Bevy's `PointLight::DEFAULT_SHADOW_DEPTH_BIAS` (`:147`). */
