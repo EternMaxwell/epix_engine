@@ -679,12 +679,12 @@ EPIX_EXPORT struct ImageArrayLayout {
  * `is_srgb` true, the default sampler, usage in both worlds, and no array
  * layout.
  *
- * Bevy's own `ImageLoaderSettings` is a plain value type with no serialization
- * derives, which is why `.meta` files cannot carry image settings there. Epix's
- * asset architecture needs every loader settings type in `is_settings`, so the
- * two `std::optional` members are declared through zpp_bits' explicit member
- * list: reflection cannot enumerate them, and `std::optional` of a large wgpu
- * enum exceeds the reflector's member limit. */
+ * Bevy derives Serialize and Deserialize for these settings; its serde format
+ * skips `texture_format`. Epix's asset architecture instead requires loader
+ * settings to satisfy `is_settings` using zpp_bits. All six fields participate
+ * through an explicit member list because generic reflection cannot enumerate
+ * these optional members (`std::optional` of a large wgpu enum exceeds its
+ * member limit). This does not imply Bevy `.meta` wire-format compatibility. */
 EPIX_EXPORT struct ImageLoaderSettings {
    private:
     friend zpp::bits::access;

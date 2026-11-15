@@ -4,6 +4,11 @@
 belongs to. Two masks intersect when they share at least one layer. The default
 mask contains layer 0; an entity without the component also uses layer 0.
 
+Both Bevy and Epix support indices above 63 through `with(...)` and
+`from_layers(...)`; these operations grow the mask dynamically. Epix also
+allows high indices in `layer(...)`, unlike Bevy 0.18's const constructor,
+which is limited to its inline 64-bit block.
+
 ```cpp
 const auto empty = epix::camera::RenderLayers::none();
 const auto copy = empty;

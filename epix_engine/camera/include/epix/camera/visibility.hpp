@@ -184,11 +184,12 @@ EPIX_EXPORT struct EPIX_API RenderLayers {
     RenderLayers() { blocks_[0] = 1; }
     /** @brief A single layer (Bevy `RenderLayers::layer`, `render_layers.rs:60-69`).
      *
-     *  Bevy stores one inline `u64` and asserts the index fits it, so Bevy caps at 64
-     *  layers. This port deliberately does not: its storage is a growing vector and it
-     *  keeps intentional extensions (`all`, `all_except`, `from_layers` with indices past
-     *  63), which `RenderLayers.Intersects` pins. The divergence is documented rather than
-     *  removed, because capping here would take a capability away (CAM-33). */
+     *  Bevy's const `layer` constructor asserts that the index fits its inline
+     *  64-bit block. Its `with` and `from_layers` paths grow dynamically, like
+     *  this port; high indices through those paths are not Epix extensions.
+     *  Epix separately permits high indices in this constructor and provides
+     *  inverted `all` / `all_except` masks. These approved extensions remain
+     *  intentional (CAM-33); they do not imply a general Bevy layer limit. */
     static RenderLayers layer(Layer layer) {
         auto result = none();
         result.extend(block_index(layer) + 1);
