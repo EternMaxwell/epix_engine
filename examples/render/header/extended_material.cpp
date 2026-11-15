@@ -4,6 +4,7 @@
 #include <epix/core_graph.hpp>
 #include <epix/input.hpp>
 #include <epix/pbr/material_plugin.hpp>
+#include <epix/pbr/forward_decal_material.hpp>
 #include <epix/pbr/pbr_plugin.hpp>
 #include <epix/sdl3/core.hpp>
 #include <epix/sdl3/render.hpp>
@@ -15,6 +16,28 @@ using namespace epix;
 namespace demo = extended_material_demo;
 
 namespace {
+void verify_forward_decal_material_contract() {
+    using Decal = pbr::ForwardDecalMaterial<demo::Base>;
+    using Uniform = pbr::ForwardDecalMaterialExtUniform;
+    using Group = render::render_resource::AsBindGroup<Decal>;
+    static_assert(pbr::MaterialImpl<Decal>);
+    const Decal material;
+    const render::RenderAssets<render::texture::GpuImage> images;
+    const auto uniform = render::render_resource::as_bind_group_shader_type<Uniform>(material.extension, images);
+    const auto entries = Group::layout_entries({}, false);
+    render::RenderPipelineDescriptor descriptor;
+    descriptor.label = "contract"; descriptor.depth_stencil.emplace();
+    const auto specialized = Decal::specialize({}, descriptor, {}, {});
+    if (material.alpha_mode() != render::AlphaMode::blend() || Decal::enable_shadows() ||
+        !Decal::enable_prepass() || uniform.inv_depth_fade_factor != 0.125f ||
+        entries.size() != 2 || entries.back().binding != 200 || entries.back().buffer.minBindingSize != 4 ||
+        !specialized || descriptor.depth_stencil->depthCompare != wgpu::CompareFunction::eAlways)
+        throw std::runtime_error("Forward decal material contract failed");
+    // This checks the material contract only. The six-panel scene stays
+    // unchanged; it does not claim projected-decal or depth-prepass support.
+    spdlog::info("[forward-decal-material-contract] fade=8 reciprocal=0.125 binding=200 bytes=4");
+}
+
 void setup(ecs::Commands commands, ecs::ResMut<assets::Assets<mesh::Mesh>> meshes,
     ecs::ResMut<assets::Assets<demo::Base>> bases, ecs::ResMut<assets::Assets<demo::Combined>> combined) {
     const auto rectangle = meshes->emplace(mesh::Rectangle{1.6f, 1.6f}.mesh().build());
@@ -95,6 +118,7 @@ int main(int argc, char** argv) {
     spdlog::info("[extended-material-profile] storage={} uniform_buffers={}",
         limits.maxStorageBuffersPerShaderStage, limits.maxUniformBuffersPerShaderStage);
     demo::register_shaders(app);
+    verify_forward_decal_material_contract();
     app.add_systems(app::Startup, ecs::into(setup));
     app.get_sub_app_mut(render::Render)->get().add_systems(render::Render,
         ecs::into(report_ready).in_set(render::RenderSystems::Cleanup));
