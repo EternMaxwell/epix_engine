@@ -1,6 +1,8 @@
 // Real lightmapped mesh panels: nearest, linear, bicubic and an atlas rectangle.
 // The baked image is synthetic; extraction, upload, mesh records and bind groups
 // are production paths. StandardMaterial and shadow producers are not required.
+// --limited-arrays and --no-nonuniform exercise scalar fallback without changing
+// the panels, despite TextureBindingArray remaining enabled on the device.
 #include <epix/app.hpp>
 #include <epix/assets.hpp>
 #include <epix/camera.hpp>
@@ -10,6 +12,7 @@
 #include <epix/mesh.hpp>
 #include <epix/pbr/lightmap.hpp>
 #include <epix/pbr/material_plugin.hpp>
+#include <epix/pbr/mesh_pipeline_resource.hpp>
 #include <epix/pbr/pbr_plugin.hpp>
 #include <epix/render.hpp>
 #include <epix/sdl3/core.hpp>
@@ -63,6 +66,32 @@ float4 fragment(epix::forward_io::VertexOutput input):SV_Target {
 }
 )slang";
 
+void verify_lightmap_capabilities(ecs::Res<pbr::RenderLightmaps> lightmaps, ecs::Res<pbr::MeshPipeline> pipeline,
+                                  ecs::Res<pbr::SpecializedMaterialPipelineCache> cache,
+                                  ecs::Res<render::PipelineServer> pipelines,
+                                  ecs::Local<unsigned> consecutive, ecs::Local<bool> reported) {
+    if (*reported || lightmaps->render_lightmaps.size()!=4 || !lightmaps->pending_lightmaps.empty()) return;
+    if (lightmaps->bindless_supported || pipeline->binding_arrays_are_usable || lightmaps->slabs.size()!=4) {
+        throw std::runtime_error("Lightmap and mesh pipeline must agree on scalar lightmap bindings");
+    }
+    for (const auto& slab:lightmaps->slabs) {
+        if (slab.lightmaps.size()!=1) throw std::runtime_error("Scalar lightmaps require one slot per slab");
+    }
+    unsigned meshes=0;
+    bool ready=true;
+    for (const auto& [view,entries]:cache->map) {
+        for (const auto& [entity,entry]:entries.map) {
+            ++meshes;
+            ready=ready&&pipelines->get_render_pipeline(entry.second).has_value();
+        }
+    }
+    if (meshes!=4||!ready) {*consecutive=0;return;}
+    // Require complete ready frames, not merely uploaded images, before capture.
+    if (++*consecutive<3) return;
+    spdlog::info("[lightmap-capabilities-ready] meshes=4 bindless=false slabs=4 slots_per_slab=1 unchanged_scene=true");
+    *reported=true;
+}
+
 void setup(ecs::Commands commands,ecs::ResMut<assets::Assets<mesh::Mesh>> meshes,
     ecs::ResMut<assets::Assets<image::Image>> images,ecs::ResMut<assets::Assets<LightmapMaterial>> materials,
     ecs::Res<LightmapSceneSettings> settings) {
@@ -102,12 +131,15 @@ void setup(ecs::Commands commands,ecs::ResMut<assets::Assets<mesh::Mesh>> meshes
 }  // namespace
 
 int main(int argc,char** argv) {
-    bool uniform=false,batch=false;
+    bool uniform=false,batch=false,limited_arrays=false,no_nonuniform=false;
     for (int i=1;i<argc;++i) {
         if (std::string_view(argv[i])=="--uniform") uniform=true;
         else if (std::string_view(argv[i])=="--batch") batch=true;
-        else throw std::invalid_argument("Expected --uniform and/or --batch");
+        else if (std::string_view(argv[i])=="--limited-arrays") limited_arrays=true;
+        else if (std::string_view(argv[i])=="--no-nonuniform") no_nonuniform=true;
+        else throw std::invalid_argument("Expected --uniform, --batch, --limited-arrays or --no-nonuniform");
     }
+    if (limited_arrays&&no_nonuniform) throw std::invalid_argument("Choose one binding-array capability profile");
     auto app=app::App::create();
     app.world_mut().insert_resource(LightmapSceneSettings{.batch=batch});
     window::Window primary;
@@ -116,9 +148,14 @@ int main(int argc,char** argv) {
     render::WgpuSettings settings;
     // Demonstrate the scalar fallback explicitly. The graphics regression
     // separately covers actual four-slot lightmap arrays on both backends.
-    settings.disabled_features.emplace(std::initializer_list<wgpu::FeatureName>{wgpu::FeatureName::eTextureBindingArray});
-    if (uniform) {
-        auto limits=settings.limits;limits.maxStorageBuffersPerShaderStage=0;
+    if (no_nonuniform) settings.disabled_features.emplace(std::initializer_list<wgpu::FeatureName>{
+        wgpu::FeatureName::eSampledTextureAndStorageBufferArrayNonUniformIndexing});
+    else if (!limited_arrays) settings.disabled_features.emplace(
+        std::initializer_list<wgpu::FeatureName>{wgpu::FeatureName::eTextureBindingArray});
+    if (uniform||limited_arrays) {
+        auto limits=settings.limits;
+        if (uniform) limits.maxStorageBuffersPerShaderStage=0;
+        if (limited_arrays) limits.maxStorageTexturesPerShaderStage=23;
         settings.constrained_limits=limits;
     }
     app.add_plugins(app::TaskPoolPlugin{},
@@ -130,11 +167,25 @@ int main(int argc,char** argv) {
     wgpu::Limits limits{};
     if (app.resource<wgpu::Device>().getLimits(&limits)!=wgpu::Status::eSuccess) throw std::runtime_error("Cannot query example device");
     if (uniform&&limits.maxStorageBuffersPerShaderStage!=0) throw std::runtime_error("Uniform device limit was not applied");
+    if (limited_arrays&&limits.maxStorageTexturesPerShaderStage!=23) throw std::runtime_error("Storage-texture limit was not applied");
+    const auto& device=app.resource<wgpu::Device>();
+    if ((limited_arrays||no_nonuniform)&&!device.hasFeature(wgpu::FeatureName::eTextureBindingArray)) {
+        throw std::runtime_error("The selected profile requires TextureBindingArray support");
+    }
+    if ((limited_arrays||no_nonuniform)&&
+        bool(device.hasFeature(wgpu::FeatureName::eSampledTextureAndStorageBufferArrayNonUniformIndexing))==no_nonuniform) {
+        throw std::runtime_error("Nonuniform-indexing capability profile was not applied");
+    }
     spdlog::info("[lightmap-scene] maxStorageBuffersPerShaderStage={} arrays={}",limits.maxStorageBuffersPerShaderStage,
         bool(app.resource<wgpu::Device>().hasFeature(wgpu::FeatureName::eTextureBindingArray)));
+    spdlog::info("[lightmap-capability-profile] limited_arrays={} no_nonuniform={} storage_textures={}",
+        limited_arrays,no_nonuniform,limits.maxStorageTexturesPerShaderStage);
     app.add_plugins(pbr::PbrPlugin{});
     app.resource_mut<assets::EmbeddedAssetRegistry>().insert_asset_static(
         "examples/lightmap_library_panels.slang",std::as_bytes(std::span{panel_shader}));
     app.add_systems(app::Startup,ecs::into(setup));
+    app.get_sub_app_mut(render::Render)->get().add_systems(render::Render,
+        ecs::into(verify_lightmap_capabilities).in_set(render::RenderSystems::PrepareBindGroups)
+            .set_name("verify scalar lightmap capabilities"));
     app.run();
 }
