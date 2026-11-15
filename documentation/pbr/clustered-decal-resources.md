@@ -23,9 +23,10 @@ changing its six-panel scene. The permanent graphics test reads every matrix,
 index, tag and padding field through a read-only storage binding on D3D12 and
 Vulkan. It is diagnostic graphics, not decal projection.
 
-This header is an independent resource foundation. Automatic per-frame
-extraction/clearing, light-texture extraction, cluster-index publication,
-texture/sampler bindings, plugin scheduling, umbrella/module publication and
-actual projected-decal/StandardMaterial consumers remain separate audit work.
+This header is an independent resource foundation. For explicit per-frame
+extraction/clearing, light-texture extraction and cluster-index publication, see
+[clustered decal extraction](clustered-decal-extraction.md). Texture/sampler
+bindings, plugin scheduling, umbrella/module publication and actual
+projected-decal/StandardMaterial consumers remain separate audit work.
 The resource does not enforce a texture-binding capacity; insertion preserves
 the native method's behavior rather than silently adding a new cap.

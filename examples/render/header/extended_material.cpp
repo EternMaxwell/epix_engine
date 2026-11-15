@@ -6,6 +6,7 @@
 #include <epix/pbr/material_plugin.hpp>
 #include <epix/pbr/forward_decal_material.hpp>
 #include <epix/pbr/clustered_decal_resources.hpp>
+#include <epix/pbr/clustered_decal_extract.hpp>
 #include <epix/pbr/pbr_plugin.hpp>
 #include <epix/sdl3/core.hpp>
 #include <epix/sdl3/render.hpp>
@@ -39,6 +40,32 @@ void verify_clustered_decal_resource_contract(const wgpu::Device& device, const 
     // The six-panel scene is unchanged. This is record/upload coverage, not
     // projected decals, automatic extraction, binding arrays or plugin support.
     spdlog::info("[clustered-decal-records] records=2 images=deduplicated latest=1 scene=unchanged");
+}
+
+void verify_clustered_decal_extraction_contract(const wgpu::Device& device, const wgpu::Queue& queue) {
+    ecs::World main{2}, render{2};
+    render.insert_resource(app::ExtractedWorld{main}); render.insert_resource(device); render.insert_resource(queue);
+    render.init_resource<pbr::RenderClusteredDecals>(); render.init_resource<pbr::DecalsBuffer>();
+    render.init_resource<pbr::GlobalClusterableObjectMeta>();
+    camera::ViewVisibility visible; visible.set_visible();
+    const auto target = render.spawn().id();
+    const auto source = main.spawn(render::sync_world::RenderEntity{target}, pbr::ClusteredDecal{.tag = 17},
+        transform::GlobalTransform{}, visible).id();
+    const auto run = [&]<typename F>(F function) {
+        auto system = ecs::make_system_unique(function); system->initialize(render);
+        if (!system->run({}, render)) throw std::runtime_error("Decal extraction system failed");
+        system->apply_deferred(render);
+    };
+    run(pbr::extract_decals); run(pbr::extract_clustered_decal); run(pbr::prepare_decals); run(pbr::upload_decals);
+    if (render.resource<pbr::RenderClusteredDecals>().get(target) != 0u ||
+        render.resource<pbr::GlobalClusterableObjectMeta>().entity_to_index.at(target) != 0u ||
+        render.resource<pbr::DecalsBuffer>().get(0)->tag != 17)
+        throw std::runtime_error("Decal extraction/index contract failed");
+    main.entity_mut(source).despawn(); run(pbr::extract_decals); run(pbr::upload_decals);
+    if (render.resource<pbr::RenderClusteredDecals>().get(target) ||
+        render.resource<pbr::DecalsBuffer>().get(0)->tag != 0)
+        throw std::runtime_error("Decal extraction did not clear removed records");
+    spdlog::info("[clustered-decal-extraction] copied=true index=0 removed=true scene=unchanged");
 }
 
 void verify_forward_decal_material_contract() {
@@ -145,6 +172,7 @@ int main(int argc, char** argv) {
     demo::register_shaders(app);
     verify_forward_decal_material_contract();
     verify_clustered_decal_resource_contract(app.resource<wgpu::Device>(), app.resource<wgpu::Queue>());
+    verify_clustered_decal_extraction_contract(app.resource<wgpu::Device>(), app.resource<wgpu::Queue>());
     app.add_systems(app::Startup, ecs::into(setup));
     app.get_sub_app_mut(render::Render)->get().add_systems(render::Render,
         ecs::into(report_ready).in_set(render::RenderSystems::Cleanup));

@@ -24,6 +24,10 @@ struct RawBufferElementInfo<::epix::pbr::RenderClusteredDecal> {
 
 namespace epix::pbr {
 
+namespace detail {
+struct ClusteredDecalExtractionAccess;
+}
+
 /** @brief Native clustered-decal upload buffer. Empty scenes upload one default
  * record so a valid storage binding remains available (Bevy clustered.rs). */
 EPIX_EXPORT struct DecalsBuffer : render::render_resource::RawBufferVec<RenderClusteredDecal> {
@@ -42,6 +46,14 @@ EPIX_EXPORT class RenderClusteredDecals {
     std::unordered_map<ImageId, std::int32_t> texture_to_binding_index;
     std::vector<RenderClusteredDecal> decals;
     std::unordered_map<ecs::Entity, std::size_t> entity_to_decal_index;
+
+    void clear() {
+        binding_index_to_textures.clear();
+        texture_to_binding_index.clear();
+        decals.clear();
+        entity_to_decal_index.clear();
+    }
+    friend struct detail::ClusteredDecalExtractionAccess;
 
     std::int32_t get_or_insert_image(ImageId image_id) {
         if (const auto found = texture_to_binding_index.find(image_id); found != texture_to_binding_index.end())
