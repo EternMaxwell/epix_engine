@@ -10,6 +10,7 @@
 #include <epix/image.hpp>
 #include <epix/input.hpp>
 #include <epix/mesh.hpp>
+#include <epix/pbr/clustered_decal.hpp>
 #include <epix/pbr/lightmap.hpp>
 #include <epix/pbr/light_probe.hpp>
 #include <epix/pbr/material_plugin.hpp>
@@ -105,6 +106,13 @@ void setup(ecs::Commands commands,ecs::ResMut<assets::Assets<mesh::Mesh>> meshes
         throw std::runtime_error("Default light-probe uniform must describe a view without an environment map");
     }
     spdlog::info("[light-probe-defaults] reflection=0 irradiance=0 cubemap=-1 intensity=1 lightmapped_diffuse=1 unchanged_scene=true");
+    // Check the independent decal record contract without altering these panels.
+    const pbr::RenderClusteredDecal decal{};
+    if (decal.local_from_world!=glm::mat4(1.0f) || decal.image_indices!=std::array<std::int32_t,4>{} ||
+        decal.tag!=0 || decal.pad_a!=0 || decal.pad_b!=0 || decal.pad_c!=0) {
+        throw std::runtime_error("Default clustered decal must use identity with zero indices and scalars");
+    }
+    spdlog::info("[clustered-decal-defaults] matrix=identity indices=zero scalars=zero unchanged_scene=true");
     auto panel=mesh::Rectangle{1.6f,3.0f}.mesh().build();
     panel.insert_attribute(mesh::Mesh::ATTRIBUTE_UV_1,panel.attribute(mesh::Mesh::ATTRIBUTE_UV_0)->get());
     const auto panel_handle=meshes->emplace(std::move(panel));

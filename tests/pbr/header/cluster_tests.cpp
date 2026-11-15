@@ -689,14 +689,14 @@ TEST(Cluster, ClusteredDecalLayoutEntriesMatchBevy) {
     using epix::pbr::RenderClusteredDecal;
 
     // The object is the shader's 96 bytes: a mat4, four indices, a tag and three
-    // pads, and Bevy's `Default` is the zero matrix with zero indices.
+    // pads; Bevy's `Default` uses an identity matrix and zero indices.
     EXPECT_EQ(sizeof(RenderClusteredDecal), 96u);
     EXPECT_EQ(offsetof(RenderClusteredDecal, local_from_world), 0u);
     EXPECT_EQ(offsetof(RenderClusteredDecal, image_indices), 64u);
     EXPECT_EQ(offsetof(RenderClusteredDecal, tag), 80u);
     EXPECT_EQ(offsetof(RenderClusteredDecal, pad_c), 92u);
     const RenderClusteredDecal defaulted{};
-    EXPECT_EQ(defaulted.local_from_world, glm::mat4(0.0f));
+    EXPECT_EQ(defaulted.local_from_world, glm::mat4(1.0f));
     EXPECT_EQ(defaulted.image_indices, (std::array<std::int32_t, 4>{0, 0, 0, 0}));
 
     // Binding arrays and the cargo feature are both required, exactly Bevy's `&&`.

@@ -22,12 +22,12 @@ namespace epix::pbr {
  *  passed through for application use, and the three trailing words are Bevy's
  *  explicit padding.
  *
- *  Bevy derives `Default`, so a default value is the zero matrix with zero
- *  indices; the extraction is what writes real values. */
+ *  Bevy derives `Default`, so the matrix is identity while indices and the tag
+ *  are zero. Extraction writes the actual decal data. */
 EPIX_EXPORT struct RenderClusteredDecal {
     /** @brief The inverse of the model matrix, for back-transforming world
      *  positions into model space. */
-    glm::mat4 local_from_world{0.0f};
+    glm::mat4 local_from_world{1.0f};
     /** @brief The index of each decal texture in the binding array, in base
      *  colour, normal map, metallic-roughness, emissive order; -1 means the slot
      *  has no texture. */
