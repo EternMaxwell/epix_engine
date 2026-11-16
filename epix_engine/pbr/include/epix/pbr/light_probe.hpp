@@ -1,15 +1,52 @@
 #pragma once
 
 #ifndef EPIX_CXX_MODULE
+#include <algorithm>
 #include <array>
+#include <cmath>
+#include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <epix/common.hpp>
 #include <epix/ecs.hpp>
 #include <epix/render.hpp>
 #include <epix/render/bind_group_layout_entries.hpp>
+#include <epix/render/fallback_image.hpp>
+#include <epix/transform.hpp>
+#include <functional>
 #include <glm/glm.hpp>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <unordered_map>
+#include <utility>
+#include <variant>
+#include <vector>
 #endif
 #include <epix/pbr/probe.hpp>
+
+namespace epix::pbr {
+
+/** @brief Render-world identity of a diffuse/specular environment-map pair.
+ * Both full asset IDs participate in equality and hashing. */
+EPIX_EXPORT struct EnvironmentMapIds {
+    assets::AssetId<image::Image> diffuse;
+    assets::AssetId<image::Image> specular;
+    bool operator==(const EnvironmentMapIds&) const = default;
+};
+
+}  // namespace epix::pbr
+
+namespace std {
+template <>
+struct hash<epix::pbr::EnvironmentMapIds> {
+    size_t operator()(const epix::pbr::EnvironmentMapIds& ids) const {
+        const auto diffuse = hash<epix::assets::AssetId<epix::image::Image>>{}(ids.diffuse);
+        const auto specular = hash<epix::assets::AssetId<epix::image::Image>>{}(ids.specular);
+        return diffuse ^ (specular + size_t{0x9e3779b9} + (diffuse << 6) + (diffuse >> 2));
+    }
+};
+}  // namespace std
 
 namespace epix::pbr {
 
@@ -238,16 +275,14 @@ EPIX_EXPORT EPIX_API bool light_probe_frustum_cull(const glm::mat4& world_from_l
  *  `LightProbeInfo::camera_distance_sort_key`, `light_probe/mod.rs:575-582`).
  *
  *  Squared because only the ordering matters and the square root is monotonic, and a
- *  float rather than Bevy's `FloatOrd` because that wrapper exists to make the sort
- *  total in the presence of NaN, which the sort here does not need. The lists come out
- *  nearest-first, which is the order the shader walks them in. */
+ *  float rather than Bevy's `FloatOrd`. The gathering system preserves FloatOrd's
+ *  NaN-first ordering and keeps equal-distance probes in their original order. */
 EPIX_EXPORT EPIX_API float light_probe_camera_distance_sort_key(const glm::mat4& world_from_light,
                                                               glm::vec3 view_translation);
 
-/** @brief What one gathered probe contributes to the uniform, standing in for Bevy's
- *  `LightProbeInfo<C>`, which is generic only because the asset ids differ per probe
- *  type. `texture_id` is that asset id, flattened to a number the way the
- *  render-world texture bookkeeping does. */
+/** @brief Numeric-key convenience record retained for existing callers of
+ * light_probes_gather_list. Production gathering uses LightProbeInfo<C> below,
+ * preserving the complete associated asset identity rather than flattening it. */
 EPIX_EXPORT struct LightProbeRecord {
     std::array<glm::vec4, 3> light_from_world_transposed{};
     std::uint64_t texture_id              = 0;
@@ -276,6 +311,176 @@ EPIX_EXPORT struct LightProbeRecord {
 EPIX_EXPORT EPIX_API void light_probes_gather_list(std::vector<RenderLightProbe>& out,
                                                  std::unordered_map<std::uint64_t, std::uint32_t>& indices,
                                                  const std::vector<LightProbeRecord>& probes);
+
+/** @brief Metadata for the environment map attached directly to a view. */
+EPIX_EXPORT struct EnvironmentMapViewLightProbeInfo {
+    std::int32_t cubemap_index = -1;
+    std::uint32_t smallest_specular_mip_level = 0;
+    float intensity = 1.0f;
+    bool affects_lightmapped_mesh_diffuse = true;
+};
+
+/** @brief Customize associated identities, metadata, component access and the
+ * per-view factory for a light-probe component (Bevy LightProbeComponent). */
+EPIX_EXPORT template <typename C>
+struct LightProbeComponent;
+
+EPIX_EXPORT template <typename C>
+concept LightProbeComponentImpl = requires(
+    const C& light, const render::RenderAssets<render::texture::GpuImage>& images,
+    const typename LightProbeComponent<C>::AssetId& asset_id) {
+    typename LightProbeComponent<C>::ViewLightProbeInfo;
+    requires std::copyable<typename LightProbeComponent<C>::AssetId>;
+    requires std::equality_comparable<typename LightProbeComponent<C>::AssetId>;
+    requires std::default_initializable<typename LightProbeComponent<C>::ViewLightProbeInfo>;
+    { std::hash<typename LightProbeComponent<C>::AssetId>{}(asset_id) } -> std::same_as<std::size_t>;
+    { LightProbeComponent<C>::id(light, images) } -> std::same_as<std::optional<typename LightProbeComponent<C>::AssetId>>;
+    { LightProbeComponent<C>::intensity(light) } -> std::same_as<float>;
+    { LightProbeComponent<C>::affects_lightmapped_mesh_diffuse(light) } -> std::same_as<bool>;
+};
+
+/** @brief A ready probe's transform, lighting settings and associated identity. */
+EPIX_EXPORT template <LightProbeComponentImpl C>
+struct LightProbeInfo {
+    render::sync_world::MainEntity main_entity{ecs::Entity{}};
+    std::array<glm::vec4, 3> light_from_world{};
+    glm::mat4 world_from_light{1.0f};
+    float intensity = 0.0f;
+    bool affects_lightmapped_mesh_diffuse = false;
+    typename LightProbeComponent<C>::AssetId asset_id;
+
+    static std::optional<LightProbeInfo> from(
+        ecs::Entity entity, const transform::GlobalTransform& transform, const C& component,
+        const render::RenderAssets<render::texture::GpuImage>& images) {
+        const auto id = LightProbeComponent<C>::id(component, images);
+        if (!id) return std::nullopt;
+        const auto inverse_transposed = glm::transpose(glm::inverse(transform.matrix));
+        return LightProbeInfo{
+            .main_entity = render::sync_world::MainEntity{entity},
+            .light_from_world = {inverse_transposed[0], inverse_transposed[1], inverse_transposed[2]},
+            .world_from_light = transform.matrix,
+            .intensity = LightProbeComponent<C>::intensity(component),
+            .affects_lightmapped_mesh_diffuse = LightProbeComponent<C>::affects_lightmapped_mesh_diffuse(component),
+            .asset_id = *id,
+        };
+    }
+    float camera_distance_sort_key(const transform::GlobalTransform& view) const {
+        return light_probe_camera_distance_sort_key(world_from_light, glm::vec3(view.matrix[3]));
+    }
+};
+
+/** @brief Per-view texture table and independently ordered probe list (Bevy
+ * RenderViewLightProbes<C>). Repeated assets share a texture slot, not a probe. */
+EPIX_EXPORT template <LightProbeComponentImpl C>
+struct RenderViewLightProbes {
+    std::vector<typename LightProbeComponent<C>::AssetId> binding_index_to_textures;
+    std::unordered_map<typename LightProbeComponent<C>::AssetId, std::uint32_t> cubemap_to_binding_index;
+    std::vector<RenderLightProbe> render_light_probes;
+    render::sync_world::MainEntityHashMap<std::uint32_t> main_entity_to_render_light_probe_index;
+    std::optional<typename LightProbeComponent<C>::ViewLightProbeInfo> view_light_probe_info;
+
+    bool is_empty() const { return render_light_probes.empty() && !view_light_probe_info; }
+    std::size_t len() const { return render_light_probes.size(); }
+    std::uint32_t get_or_insert_cubemap(const typename LightProbeComponent<C>::AssetId& id) {
+        if (const auto found = cubemap_to_binding_index.find(id); found != cubemap_to_binding_index.end()) {
+            return found->second;
+        }
+        const auto index = static_cast<std::uint32_t>(binding_index_to_textures.size());
+        binding_index_to_textures.push_back(id);
+        try {
+            cubemap_to_binding_index.emplace(id, index);
+        } catch (...) {
+            binding_index_to_textures.pop_back();
+            throw;
+        }
+        return index;
+    }
+    void maybe_gather_light_probes(std::span<const LightProbeInfo<C>> probes) {
+        for (const auto& probe : probes.first(std::min(probes.size(), MAX_VIEW_LIGHT_PROBES))) {
+            // Intentional difference approved 2026-11-15: a view environment
+            // also consumes a binding slot. Do not emit an unbound texture index.
+            // A shared pair can still supply all eight probe records.
+            if (!cubemap_to_binding_index.contains(probe.asset_id) &&
+                binding_index_to_textures.size() >= MAX_VIEW_LIGHT_PROBES) continue;
+            const auto index = get_or_insert_cubemap(probe.asset_id);
+            main_entity_to_render_light_probe_index.insert_or_assign(
+                probe.main_entity, static_cast<std::uint32_t>(render_light_probes.size()));
+            render_light_probes.push_back(RenderLightProbe{
+                .light_from_world_transposed = probe.light_from_world,
+                .texture_index = static_cast<std::int32_t>(index),
+                .intensity = probe.intensity,
+                .affects_lightmapped_mesh_diffuse = probe.affects_lightmapped_mesh_diffuse ? 1u : 0u,
+            });
+        }
+    }
+    void add_to_uniform(std::array<RenderLightProbe, MAX_VIEW_LIGHT_PROBES>& probes, std::int32_t& count) const {
+        if (render_light_probes.size() > probes.size()) throw std::out_of_range("Too many render light probes");
+        std::copy(render_light_probes.begin(), render_light_probes.end(), probes.begin());
+        count = static_cast<std::int32_t>(render_light_probes.size());
+    }
+};
+
+template <>
+struct EPIX_API LightProbeComponent<EnvironmentMapLight> {
+    using AssetId = EnvironmentMapIds;
+    using ViewLightProbeInfo = EnvironmentMapViewLightProbeInfo;
+    static std::optional<AssetId> id(const EnvironmentMapLight& light,
+                                    const render::RenderAssets<render::texture::GpuImage>& images);
+    static float intensity(const EnvironmentMapLight& light) { return light.intensity; }
+    static bool affects_lightmapped_mesh_diffuse(const EnvironmentMapLight& light) {
+        return light.affects_lightmapped_mesh_diffuse;
+    }
+    static RenderViewLightProbes<EnvironmentMapLight> create_render_view_light_probes(
+        const EnvironmentMapLight* component, const render::RenderAssets<render::texture::GpuImage>& images);
+};
+
+template <>
+struct EPIX_API LightProbeComponent<IrradianceVolume> {
+    using AssetId = assets::AssetId<image::Image>;
+    using ViewLightProbeInfo = std::monostate;
+    static std::optional<AssetId> id(const IrradianceVolume& light,
+                                    const render::RenderAssets<render::texture::GpuImage>& images);
+    static float intensity(const IrradianceVolume& light) { return light.intensity; }
+    static bool affects_lightmapped_mesh_diffuse(const IrradianceVolume& light) {
+        return light.affects_lightmapped_meshes;
+    }
+    static RenderViewLightProbes<IrradianceVolume> create_render_view_light_probes(
+        const IrradianceVolume* component, const render::RenderAssets<render::texture::GpuImage>& images);
+};
+
+EPIX_EXPORT template <typename C>
+concept GatherableLightProbe = LightProbeComponentImpl<C> && requires(
+    const C* component, const render::RenderAssets<render::texture::GpuImage>& images) {
+    { LightProbeComponent<C>::create_render_view_light_probes(component, images) } -> std::same_as<RenderViewLightProbes<C>>;
+};
+
+/** @brief Owned handles for the scalar or array environment-map bindings. */
+EPIX_EXPORT struct EPIX_API RenderViewEnvironmentMapBindGroupEntries {
+    struct Single {
+        wgpu::TextureView diffuse_texture_view, specular_texture_view;
+        wgpu::Sampler sampler;
+    };
+    struct Multiple {
+        std::vector<wgpu::TextureView> diffuse_texture_views, specular_texture_views;
+        wgpu::Sampler sampler;
+    };
+    std::variant<Single, Multiple> entries;
+    static RenderViewEnvironmentMapBindGroupEntries get(
+        const RenderViewLightProbes<EnvironmentMapLight>* probes,
+        const render::RenderAssets<render::texture::GpuImage>& images,
+        const render::texture::FallbackImage& fallback, bool binding_arrays_are_usable);
+};
+
+/** @brief Owned handles for the scalar or array irradiance-volume bindings. */
+EPIX_EXPORT struct EPIX_API RenderViewIrradianceVolumeBindGroupEntries {
+    struct Single { wgpu::TextureView texture_view; wgpu::Sampler sampler; };
+    struct Multiple { std::vector<wgpu::TextureView> texture_views; wgpu::Sampler sampler; };
+    std::variant<Single, Multiple> entries;
+    static RenderViewIrradianceVolumeBindGroupEntries get(
+        const RenderViewLightProbes<IrradianceVolume>* probes,
+        const render::RenderAssets<render::texture::GpuImage>& images,
+        const render::texture::FallbackImage& fallback, bool binding_arrays_are_usable);
+};
 
 /** @brief The environment map layout entries: the diffuse and specular cubemap
  *  bindings, their sampler, and the uniform (Bevy
@@ -326,24 +531,34 @@ irradiance_volume_bind_group_layout_entries(bool binding_arrays_are_usable) {
  *
  *  This is the system that gives a view its light-probe uniform and the
  *  `ViewLightProbesUniformOffset` the mesh view bind group reads at binding 13. Bevy's version
- *  also reads an optional `RenderViewLightProbes<EnvironmentMapLight>` and `<IrradianceVolume>`
- *  per view, filled by `gather_light_probes<T>`; those systems are still unported, so each view
- *  takes the arm Bevy takes when nothing was gathered - both counts zero, `view_cubemap_index`
- *  -1 meaning "no cubemap", `intensity_for_view` 1 and the lightmapped-mesh flag set. */
+ *  reads the optional per-view environment/irradiance lists populated during extraction. */
 EPIX_EXPORT EPIX_API void upload_light_probes(
     ecs::Commands commands, ecs::Res<wgpu::Device> render_device, ecs::Res<wgpu::Queue> render_queue,
     ecs::ResMut<LightProbesBuffer> light_probes_buffer,
-    ecs::Query<ecs::Item<ecs::Entity>, ecs::With<::epix::render::view::ExtractedView>> views);
+    ecs::Query<ecs::Item<ecs::Entity,
+                         ecs::Opt<const RenderViewLightProbes<EnvironmentMapLight>&>,
+                         ecs::Opt<const RenderViewLightProbes<IrradianceVolume>&>>,
+               ecs::With<::epix::render::view::ExtractedView>> views);
 
 /** @brief Registers environment-map and light-probe extraction and preparation (Bevy
  *  `LightProbePlugin`, `light_probe/mod.rs:291-315`).
  *
- *  Three of Bevy's five systems are ported: `gather_environment_map_uniform`,
- *  `prepare_environment_uniform_buffer` and `upload_light_probes`. The other two,
- *  `gather_light_probes<EnvironmentMapLight>` and `<IrradianceVolume>`, are not - so no view
- *  ever gathers a probe, and `upload_light_probes` writes its no-probe arm for every view. */
+ *  Baked probe records, upload and bindings are supported. Production gathering
+ *  and clustered query integration remain separate pending work; compute-based
+ *  environment-map generation remains separate and unported. */
 EPIX_EXPORT struct EPIX_API LightProbePlugin {
     void attach(epix::app::App& app);
 };
 
 }  // namespace epix::pbr
+
+namespace epix::render {
+template <>
+struct ExtractInstance<pbr::EnvironmentMapIds> {
+    using QueryData = const pbr::EnvironmentMapLight&;
+    using QueryFilter = ecs::Filter<>;
+    static std::optional<pbr::EnvironmentMapIds> extract(const pbr::EnvironmentMapLight& light) {
+        return pbr::EnvironmentMapIds{light.diffuse_map.id(), light.specular_map.id()};
+    }
+};
+}  // namespace epix::render

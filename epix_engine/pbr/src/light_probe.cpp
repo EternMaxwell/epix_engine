@@ -10,6 +10,107 @@
 
 namespace epix::pbr {
 
+std::optional<EnvironmentMapIds> LightProbeComponent<EnvironmentMapLight>::id(
+    const EnvironmentMapLight& light, const render::RenderAssets<render::texture::GpuImage>& images) {
+    if (!images.get(light.diffuse_map.id()) || !images.get(light.specular_map.id())) return std::nullopt;
+    return EnvironmentMapIds{light.diffuse_map.id(), light.specular_map.id()};
+}
+
+std::optional<assets::AssetId<image::Image>> LightProbeComponent<IrradianceVolume>::id(
+    const IrradianceVolume& light, const render::RenderAssets<render::texture::GpuImage>& images) {
+    if (!images.get(light.voxels.id())) return std::nullopt;
+    return light.voxels.id();
+}
+
+RenderViewLightProbes<EnvironmentMapLight> LightProbeComponent<EnvironmentMapLight>::create_render_view_light_probes(
+    const EnvironmentMapLight* light, const render::RenderAssets<render::texture::GpuImage>& images) {
+    RenderViewLightProbes<EnvironmentMapLight> result;
+    if (!light) return result;
+    const auto id = LightProbeComponent<EnvironmentMapLight>::id(*light, images);
+    if (!id) return result;
+    const auto* specular = images.get(id->specular);
+    result.view_light_probe_info = EnvironmentMapViewLightProbeInfo{
+        .cubemap_index = static_cast<std::int32_t>(result.get_or_insert_cubemap(*id)),
+        .smallest_specular_mip_level = specular->mip_level_count - 1,
+        .intensity = light->intensity,
+        .affects_lightmapped_mesh_diffuse = light->affects_lightmapped_mesh_diffuse,
+    };
+    return result;
+}
+
+RenderViewLightProbes<IrradianceVolume> LightProbeComponent<IrradianceVolume>::create_render_view_light_probes(
+    const IrradianceVolume*, const render::RenderAssets<render::texture::GpuImage>&) {
+    return {};
+}
+
+namespace {
+void add_probe_texture_view(std::vector<wgpu::TextureView>& views, wgpu::Sampler& sampler,
+                            const assets::AssetId<image::Image>& id,
+                            const render::RenderAssets<render::texture::GpuImage>& images,
+                            const render::texture::GpuImage& fallback) {
+    if (const auto* image = images.get(id)) {
+        if (!sampler) sampler = image->sampler;
+        views.push_back(image->texture_view);
+    } else {
+        views.push_back(fallback.texture_view);
+    }
+}
+}  // namespace
+
+RenderViewEnvironmentMapBindGroupEntries RenderViewEnvironmentMapBindGroupEntries::get(
+    const RenderViewLightProbes<EnvironmentMapLight>* probes,
+    const render::RenderAssets<render::texture::GpuImage>& images,
+    const render::texture::FallbackImage& fallback, bool binding_arrays_are_usable) {
+    if (binding_arrays_are_usable) {
+        Multiple entries;
+        if (probes) {
+            for (const auto& id : probes->binding_index_to_textures) {
+                add_probe_texture_view(entries.diffuse_texture_views, entries.sampler, id.diffuse, images, fallback.cube);
+                add_probe_texture_view(entries.specular_texture_views, entries.sampler, id.specular, images, fallback.cube);
+            }
+        }
+        entries.diffuse_texture_views.resize(MAX_VIEW_LIGHT_PROBES, fallback.cube.texture_view);
+        entries.specular_texture_views.resize(MAX_VIEW_LIGHT_PROBES, fallback.cube.texture_view);
+        if (!entries.sampler) entries.sampler = fallback.cube.sampler;
+        return {.entries = std::move(entries)};
+    }
+    if (probes && !probes->binding_index_to_textures.empty()) {
+        const auto& id = probes->binding_index_to_textures.front();
+        const auto* diffuse = images.get(id.diffuse);
+        const auto* specular = images.get(id.specular);
+        if (diffuse && specular) return {.entries = Single{diffuse->texture_view, specular->texture_view, diffuse->sampler}};
+    }
+    return {.entries = Single{fallback.cube.texture_view, fallback.cube.texture_view, fallback.cube.sampler}};
+}
+
+RenderViewIrradianceVolumeBindGroupEntries RenderViewIrradianceVolumeBindGroupEntries::get(
+    const RenderViewLightProbes<IrradianceVolume>* probes,
+    const render::RenderAssets<render::texture::GpuImage>& images,
+    const render::texture::FallbackImage& fallback, bool binding_arrays_are_usable) {
+    if (binding_arrays_are_usable) {
+        Multiple entries;
+        if (probes) {
+            for (const auto& id : probes->binding_index_to_textures) {
+                // Irradiance bindings require a 3D fallback, including when an
+                // image disappears between extraction and bind-group preparation.
+                add_probe_texture_view(entries.texture_views, entries.sampler, id, images, fallback.d3);
+            }
+        }
+        entries.texture_views.resize(MAX_VIEW_LIGHT_PROBES, fallback.d3.texture_view);
+        if (!entries.sampler) entries.sampler = fallback.d3.sampler;
+        return {.entries = std::move(entries)};
+    }
+    if (probes && !probes->render_light_probes.empty()) {
+        const auto index = probes->render_light_probes.front().texture_index;
+        if (index >= 0 && static_cast<std::size_t>(index) < probes->binding_index_to_textures.size()) {
+            if (const auto* image = images.get(probes->binding_index_to_textures[index])) {
+                return {.entries = Single{image->texture_view, image->sampler}};
+            }
+        }
+    }
+    return {.entries = Single{fallback.d3.texture_view, fallback.d3.sampler}};
+}
+
 void gather_environment_map_uniform(
     app::Extract<ecs::Query<ecs::Item<::epix::render::sync_world::RenderEntity, ecs::Opt<const EnvironmentMapLight&>>,
                             ecs::With<::epix::camera::Camera3d>>> views,
@@ -81,18 +182,14 @@ void upload_light_probes(ecs::Commands commands,
                          ecs::Res<wgpu::Device> render_device,
                          ecs::Res<wgpu::Queue> render_queue,
                          ecs::ResMut<LightProbesBuffer> light_probes_buffer,
-                         ecs::Query<ecs::Item<ecs::Entity>, ecs::With<::epix::render::view::ExtractedView>> views) {
+                         ecs::Query<ecs::Item<ecs::Entity,
+                                              ecs::Opt<const RenderViewLightProbes<EnvironmentMapLight>&>,
+                                              ecs::Opt<const RenderViewLightProbes<IrradianceVolume>&>>,
+                                    ecs::With<::epix::render::view::ExtractedView>> views) {
     // Bevy `upload_light_probes` (`light_probe/mod.rs:436-517`): one `LightProbesUniform` per
     // view, written in view order, each view stamped with its own offset - the offset
     // `SetMeshViewBindGroup<I>` reads at binding 13, and the last component the 3D mesh draw's
     // view query requires.
-    //
-    // Bevy's query also takes an optional `RenderViewLightProbes<EnvironmentMapLight>` and
-    // `<IrradianceVolume>` per view, which its `gather_light_probes<T>` systems fill. Those are
-    // not ported yet, so every view takes the arm Bevy takes when nothing was gathered: both
-    // counts zero, `view_cubemap_index` -1 as "no cubemap", `intensity_for_view` 1 and the
-    // lightmapped-mesh flag set. That is why a view still gets a valid uniform rather than
-    // none.
     if (std::ranges::distance(views.iter()) == 0) {
         return;
     }
@@ -102,18 +199,31 @@ void upload_light_probes(ecs::Commands commands,
         return;
     }
 
-    for (auto&& [entity] : views.iter()) {
-        const LightProbesUniform uniform{};
+    for (auto&& [entity, environment_maps, irradiance_volumes] : views.iter()) {
+        LightProbesUniform uniform{};
+        if (environment_maps) {
+            const auto& maps = environment_maps->get();
+            if (maps.view_light_probe_info) {
+                const auto& view = *maps.view_light_probe_info;
+                uniform.view_cubemap_index = view.cubemap_index;
+                uniform.smallest_specular_mip_level_for_view = view.smallest_specular_mip_level;
+                uniform.intensity_for_view = view.intensity;
+                uniform.view_environment_map_affects_lightmapped_mesh_diffuse =
+                    view.affects_lightmapped_mesh_diffuse ? 1u : 0u;
+            }
+            maps.add_to_uniform(uniform.reflection_probes, uniform.reflection_probe_count);
+        }
+        if (irradiance_volumes) {
+            irradiance_volumes->get().add_to_uniform(uniform.irradiance_volumes, uniform.irradiance_volume_count);
+        }
         const std::uint32_t offset = writer->write(uniform);
         commands.entity(entity).insert(ViewLightProbesUniformOffset{.offset = offset});
     }
 }
 
 void LightProbePlugin::attach(epix::app::App& app) {
-    // Bevy `LightProbePlugin` (`light_probe/mod.rs:291-315`), minus the environment-map
-    // generation plugin and the probe-gathering systems named in the header: what is
-    // registered here is the pair of prepare systems the port has, with their render-world
-    // resources.
+    // Compute-based environment generation is separate from loading baked probes.
+    app.add_plugins(render::ExtractInstancesPlugin<EnvironmentMapIds>{});
     if (auto render_app = app.get_sub_app_mut(render::Render)) {
         render_app->get().world_mut().init_resource<LightProbesBuffer>();
         render_app->get().world_mut().init_resource<EnvironmentMapUniformBuffer>();

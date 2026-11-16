@@ -2,9 +2,8 @@
  *  `render/mesh_view_bindings.rs:563-869`).
  *
  *  Prepass and transmission bindings follow the view's textures, and all three bind groups
- *  are created even when no material samples the probe fallback textures. Probe gathering,
- *  SSAO, OIT, decals and atmosphere rendering remain separate unported subsystems; the
- *  no-probe/no-SSAO branches here bind Bevy's white fallbacks. */
+ *  are created even when no material samples the probe textures. SSAO, OIT, decals and
+ *  atmosphere rendering remain separate subsystems; absent probes use white fallbacks. */
 #include <epix/pbr/mesh_pipeline_resource.hpp>
 #include <epix/pbr/clustered_decal_bindings.hpp>
 
@@ -72,7 +71,9 @@ void prepare_mesh_view_bind_groups(
                          const core_graph::Tonemapping&,
                          const render::view::Msaa&,
                          ecs::Opt<const core_graph::core_3d::ViewPrepassTextures&>,
-                         ecs::Opt<const core_graph::core_3d::ViewTransmissionTexture&>>> views) {
+                         ecs::Opt<const core_graph::core_3d::ViewTransmissionTexture&>,
+                         ecs::Opt<const RenderViewLightProbes<EnvironmentMapLight>&>,
+                         ecs::Opt<const RenderViewLightProbes<IrradianceVolume>&>>> views) {
     const auto view_uniform_binding        = view_uniforms->uniforms.binding();
     const auto light_binding               = light_meta->view_gpu_lights.binding();
     const auto clusterable_binding         = global_light_meta->gpu_clusterable_objects.binding();
@@ -87,7 +88,8 @@ void prepare_mesh_view_bind_groups(
         return;
     }
 
-    for (auto&& [entity, shadow_bindings, cluster_bindings, tonemapping, msaa, prepass, transmission] : views.iter()) {
+    for (auto&& [entity, shadow_bindings, cluster_bindings, tonemapping, msaa, prepass, transmission,
+                 environment_maps, irradiance_volumes] : views.iter()) {
         const MeshPipelineViewLayoutKey layout_key =
             MeshPipelineViewLayoutKey::from_msaa(msaa) |
             MeshPipelineViewLayoutKey::from_prepass_textures(prepass ? &prepass->get() : nullptr);
@@ -135,26 +137,41 @@ void prepare_mesh_view_bind_groups(
                                                .setLabel("mesh_view_bind_group")
                                                .setLayout(pipeline_server->get_bind_group_layout(layout.main_layout))
                                                .setEntries(entries));
-        // Bevy fills every array slot with the appropriate dimensional fallback
-        // when this view has no gathered probes. Arrays are a device capability,
-        // independent of whether this frame happens to use an environment map.
         std::vector<wgpu::BindGroupEntry> probe_entries;
         std::array<wgpu::BindGroupEntryExtras, 3> array_extras;
-        const auto add_probe_texture = [&](std::uint32_t binding, const wgpu::TextureView& texture, std::size_t slot) {
-            auto entry = texture_entry(binding, texture);
-            if (mesh_pipeline->binding_arrays_are_usable) {
-                entry = wgpu::BindGroupEntry().setBinding(binding);
-                array_extras[slot].setTextureViews(std::vector<wgpu::TextureView>(MAX_VIEW_LIGHT_PROBES, texture));
-                entry.setNextInChain(array_extras[slot]);
-            }
+        const auto add_probe_array = [&](std::uint32_t binding, const std::vector<wgpu::TextureView>& textures, std::size_t slot) {
+            auto entry = wgpu::BindGroupEntry().setBinding(binding);
+            array_extras[slot].setTextureViews(textures);
+            entry.setNextInChain(array_extras[slot]);
             probe_entries.push_back(std::move(entry));
         };
-        add_probe_texture(0u, fallback_image->cube.texture_view, 0);
-        add_probe_texture(1u, fallback_image->cube.texture_view, 1);
-        probe_entries.push_back(sampler_entry(2u, fallback_image->cube.sampler));
+        const auto environment_entries = RenderViewEnvironmentMapBindGroupEntries::get(
+            environment_maps ? &environment_maps->get() : nullptr, *images, *fallback_image,
+            mesh_pipeline->binding_arrays_are_usable);
+        std::visit([&](const auto& environment) {
+            if constexpr (std::same_as<std::remove_cvref_t<decltype(environment)>,
+                                       RenderViewEnvironmentMapBindGroupEntries::Single>) {
+                probe_entries.push_back(texture_entry(0u, environment.diffuse_texture_view));
+                probe_entries.push_back(texture_entry(1u, environment.specular_texture_view));
+            } else {
+                add_probe_array(0u, environment.diffuse_texture_views, 0);
+                add_probe_array(1u, environment.specular_texture_views, 1);
+            }
+            probe_entries.push_back(sampler_entry(2u, environment.sampler));
+        }, environment_entries.entries);
         if (IRRADIANCE_VOLUMES_ARE_USABLE) {
-            add_probe_texture(3u, fallback_image->d3.texture_view, 2);
-            probe_entries.push_back(sampler_entry(4u, fallback_image->d3.sampler));
+            const auto irradiance_entries = RenderViewIrradianceVolumeBindGroupEntries::get(
+                irradiance_volumes ? &irradiance_volumes->get() : nullptr, *images, *fallback_image,
+                mesh_pipeline->binding_arrays_are_usable);
+            std::visit([&](const auto& irradiance) {
+                if constexpr (std::same_as<std::remove_cvref_t<decltype(irradiance)>,
+                                           RenderViewIrradianceVolumeBindGroupEntries::Single>) {
+                    probe_entries.push_back(texture_entry(3u, irradiance.texture_view));
+                } else {
+                    add_probe_array(3u, irradiance.texture_views, 2);
+                }
+                probe_entries.push_back(sampler_entry(4u, irradiance.sampler));
+            }, irradiance_entries.entries);
         }
         const auto decal_entries = detail::RenderViewClusteredDecalBindGroupEntries::get(
             *render_decals, *decals_buffer, *images, *fallback_image, *render_device,

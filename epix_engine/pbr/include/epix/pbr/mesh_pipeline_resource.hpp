@@ -160,6 +160,8 @@ EPIX_EXPORT EPIX_API void prepare_mesh_view_bind_groups(
                          const core_graph::Tonemapping&,
                          const render::view::Msaa&,
                          ecs::Opt<const core_graph::core_3d::ViewPrepassTextures&>,
-                         ecs::Opt<const core_graph::core_3d::ViewTransmissionTexture&>>> views);
+                         ecs::Opt<const core_graph::core_3d::ViewTransmissionTexture&>,
+                         ecs::Opt<const RenderViewLightProbes<EnvironmentMapLight>&>,
+                         ecs::Opt<const RenderViewLightProbes<IrradianceVolume>&>>> views);
 
 }  // namespace epix::pbr
