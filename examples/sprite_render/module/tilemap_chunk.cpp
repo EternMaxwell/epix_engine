@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -235,6 +236,10 @@ void log_tile_data_payload(
         if (!matches) continue;
         const bool dimensions_match = image.size() == chunk.chunk_size &&
             image.texture_format() == wgpu::TextureFormat::eRGBA16Uint;
+        const bool usage_matches = image.texture_descriptor.usage ==
+            (wgpu::TextureUsage::eTextureBinding | wgpu::TextureUsage::eCopyDst);
+        if (!usage_matches) throw std::runtime_error("Tile-data image usage differs from Bevy");
+        spdlog::info("[tilemap_chunk] image contract: usage=texture_binding|copy_dst payload=present");
         spdlog::info("[tilemap_chunk] CPU payload verified: bytes={} packed_match={} dimensions_match={}",
                      payload->size(), matches, dimensions_match);
         if (!dimensions_match) spdlog::error("[tilemap_chunk] Tile-data metadata changed unexpectedly");

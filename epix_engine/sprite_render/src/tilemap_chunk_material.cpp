@@ -116,15 +116,18 @@ epix::sprite_render::PackedTileData::PackedTileData(const std::optional<TileData
 
 epix::image::Image epix::sprite_render::make_chunk_tile_data_image(glm::uvec2 size,
                                                                    std::span<const PackedTileData> data) {
-    // Bevy casts the packed slice straight into the image's byte payload.
+    // Bevy uses an Image literal: dimensions and present bytes are independent,
+    // including in debug builds. The general payload constructor validates them.
     std::vector<std::byte> bytes(data.size() * sizeof(PackedTileData));
-    std::memcpy(bytes.data(), data.data(), bytes.size());
+    if (!bytes.empty()) std::memcpy(bytes.data(), data.data(), bytes.size());
 
     epix::image::Image image{
-        wgpu::Extent3D{size.x, size.y, 1}, wgpu::TextureDimension::e2D, std::move(bytes),
+        wgpu::Extent3D{size.x, size.y, 1}, wgpu::TextureDimension::e2D,
         wgpu::TextureFormat::eRGBA16Uint,
         static_cast<epix::assets::RenderAssetUsages>(epix::assets::RenderAssetUsages::RENDER_WORLD |
                                                      epix::assets::RenderAssetUsages::MAIN_WORLD)};
+    image.set_data(std::move(bytes));
+    image.texture_descriptor.usage = wgpu::TextureUsage::eTextureBinding | wgpu::TextureUsage::eCopyDst;
     image.data_order = epix::image::TextureDataOrder::LayerMajor;
     image.set_sampler(epix::image::ImageSampler::nearest());
     image.texture_view_descriptor = std::nullopt;

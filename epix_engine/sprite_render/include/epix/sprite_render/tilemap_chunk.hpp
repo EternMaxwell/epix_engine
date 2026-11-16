@@ -148,7 +148,9 @@ EPIX_EXPORT struct EPIX_API PackedTileData {
 static_assert(sizeof(PackedTileData) == 8u);
 
 /** @brief The `Rgba16Uint` image holding one texel of `PackedTileData` per tile
- *  (Bevy `make_chunk_tile_data_image`, `tilemap_chunk_material.rs:95-114`). */
+ *  (Bevy `make_chunk_tile_data_image`, `tilemap_chunk_material.rs:95-114`).
+ *  The present packed bytes are retained independently of dimensions, without
+ *  debug-only payload validation. Texture usage is TextureBinding | CopyDst. */
 EPIX_EXPORT EPIX_API image::Image make_chunk_tile_data_image(glm::uvec2 size, std::span<const PackedTileData> data);
 
 /** @brief Material used for rendering tilemap chunks (Bevy `TilemapChunkMaterial`,
