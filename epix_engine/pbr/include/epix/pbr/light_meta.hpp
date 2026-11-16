@@ -26,6 +26,7 @@
 #include <epix/pbr/ambient_light.hpp>
 #include <epix/pbr/cascade.hpp>
 #include <epix/pbr/cluster.hpp>
+#include <epix/pbr/clustered_decal_resources.hpp>
 #include <epix/pbr/directional_light.hpp>
 #include <epix/pbr/gpu_lights.hpp>
 #include <epix/pbr/light_cluster.hpp>
@@ -345,6 +346,7 @@ EPIX_EXPORT EPIX_API void prepare_lights(
     ecs::Res<DirectionalLightShadowMap> directional_light_shadow_map,
     ecs::Res<render::camera::SortedCameras> sorted_cameras,
     ecs::Res<render::batching::GpuPreprocessingSupport> gpu_preprocessing_support,
+    std::optional<ecs::Res<RenderClusteredDecals>> decals,
     ecs::ResMut<render::phase::ViewBinnedRenderPhases<Shadow>> shadow_render_phases,
     ecs::Query<ecs::Item<ecs::Entity, const render::sync_world::MainEntity&,
                          const render::view::ExtractedView&, const ExtractedClusterConfig&,

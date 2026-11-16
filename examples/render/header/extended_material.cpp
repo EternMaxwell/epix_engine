@@ -7,6 +7,8 @@
 #include <epix/pbr/forward_decal_material.hpp>
 #include <epix/pbr/clustered_decal_resources.hpp>
 #include <epix/pbr/clustered_decal_extract.hpp>
+#include <epix/pbr/light_meta.hpp>
+#include <epix/pbr/shadow_phase.hpp>
 #include <epix/pbr/pbr_plugin.hpp>
 #include <epix/sdl3/core.hpp>
 #include <epix/sdl3/render.hpp>
@@ -66,6 +68,53 @@ void verify_clustered_decal_extraction_contract(const wgpu::Device& device, cons
         render.resource<pbr::DecalsBuffer>().get(0)->tag != 0)
         throw std::runtime_error("Decal extraction did not clear removed records");
     spdlog::info("[clustered-decal-extraction] copied=true index=0 removed=true scene=unchanged");
+}
+
+void verify_light_decal_indices(const wgpu::Device& device, const wgpu::Queue& queue) {
+    ecs::World world{2};
+    world.insert_resource(device); world.insert_resource(queue);
+    world.init_resource<render::render_resource::TextureCache>();
+    world.init_resource<pbr::GlobalAmbientLight>(); world.init_resource<pbr::LightMeta>();
+    world.insert_resource(pbr::PointLightShadowMap{.size = 16});
+    world.insert_resource(pbr::DirectionalLightShadowMap{.size = 16});
+    world.init_resource<render::camera::SortedCameras>();
+    world.init_resource<render::batching::GpuPreprocessingSupport>();
+    world.init_resource<render::phase::ViewBinnedRenderPhases<pbr::Shadow>>();
+    world.init_resource<pbr::RenderClusteredDecals>();
+    wgpu::Limits limits{}; device.getLimits(&limits);
+    const bool uniform = limits.maxStorageBuffersPerShaderStage == 0;
+    world.insert_resource(pbr::GlobalClusterableObjectMeta{uniform
+        ? wgpu::BufferBindingType::eUniform : wgpu::BufferBindingType::eStorage});
+    const auto main = render::sync_world::MainEntity{ecs::Entity::from_index(1000)};
+    const auto view = world.spawn(camera::Camera3d{}, main, pbr::ExtractedClusterConfig{},
+        render::view::ExtractedView{.retained_view_entity = render::view::RetainedViewEntity{main},
+            .clip_from_view = glm::mat4(1), .world_from_view = {}, .viewport = {0, 0, 16, 16}}).id();
+    world.resource_mut<render::camera::SortedCameras>().cameras.push_back({.entity = view});
+    pbr::ExtractedPointLight light; light.range = 4; light.shadow_map_near_z = 0.1f;
+    const auto point = world.spawn(light, main, camera::CubemapFrusta{}).id();
+    light.spot_light_angles = std::pair{0.2f, 0.5f};
+    const auto spot = world.spawn(light, main, camera::Frustum{}).id();
+    auto& records = world.resource_mut<pbr::RenderClusteredDecals>();
+    records.insert_decal(spot, {}, glm::mat4(1), 0);
+    records.insert_decal(point, {}, glm::mat4(1), 0);
+    auto system = ecs::make_system_unique(pbr::prepare_lights); system->initialize(world);
+    const auto prepare = [&] {
+        if (!system->run({}, world)) throw std::runtime_error("Light decal preparation failed");
+        system->apply_deferred(world);
+    };
+    prepare();
+    const auto check = [&](std::uint32_t point_index, std::uint32_t spot_index) {
+        const auto& meta = world.resource<pbr::GlobalClusterableObjectMeta>();
+        return std::visit([&](const auto& buffer) {
+            return buffer.get().data[meta.entity_to_index.at(point)].decal_index == point_index &&
+                   buffer.get().data[meta.entity_to_index.at(spot)].decal_index == spot_index;
+        }, meta.gpu_clusterable_objects.buffer);
+    };
+    if (!check(1, 0)) throw std::runtime_error("Light decal indices lost render identity");
+    world.remove_resource<pbr::RenderClusteredDecals>(); prepare();
+    if (!check(pbr::NO_CLUSTERED_DECAL, pbr::NO_CLUSTERED_DECAL))
+        throw std::runtime_error("Light decal indices were not cleared");
+    spdlog::info("[light-decal-indices] point=1 spot=0 removed=true uniform={} scene=unchanged", uniform);
 }
 
 void verify_forward_decal_material_contract() {
@@ -173,6 +222,7 @@ int main(int argc, char** argv) {
     verify_forward_decal_material_contract();
     verify_clustered_decal_resource_contract(app.resource<wgpu::Device>(), app.resource<wgpu::Queue>());
     verify_clustered_decal_extraction_contract(app.resource<wgpu::Device>(), app.resource<wgpu::Queue>());
+    verify_light_decal_indices(app.resource<wgpu::Device>(), app.resource<wgpu::Queue>());
     app.add_systems(app::Startup, ecs::into(setup));
     app.get_sub_app_mut(render::Render)->get().add_systems(render::Render,
         ecs::into(report_ready).in_set(render::RenderSystems::Cleanup));

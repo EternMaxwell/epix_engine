@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include <epix/core_graph/core3d.hpp>
 #include <epix/ecs.hpp>
@@ -29,9 +30,19 @@ struct Directional {
     const ExtractedDirectionalLight* light;
 };
 
+std::uint32_t light_decal_index(const RenderClusteredDecals* decals, ecs::Entity entity) {
+    if (decals) {
+        const auto index = decals->get(entity);
+        if (index && *index <= std::numeric_limits<std::uint32_t>::max())
+            return static_cast<std::uint32_t>(*index);
+    }
+    return NO_CLUSTERED_DECAL;
+}
+
 void pack_clusterable_objects(const wgpu::Device& device, const wgpu::Queue& queue,
                               GlobalClusterableObjectMeta& global_light_meta,
-                              const std::vector<Point>& sorted_points, const LightCounts& counts) {
+                              const std::vector<Point>& sorted_points, const LightCounts& counts,
+                              const RenderClusteredDecals* decals) {
     auto& indices     = global_light_meta.entity_to_index;
     indices.clear();
     indices.reserve(sorted_points.size());
@@ -60,7 +71,7 @@ void pack_clusterable_objects(const wgpu::Device& device, const wgpu::Queue& que
             .spot_light_tan_angle       = tan_angle,
             .soft_shadow_size           = light.soft_shadows_enabled ? light.radius : 0.0f,
             .shadow_map_near_z          = light.shadow_map_near_z,
-            .decal_index                = NO_CLUSTERED_DECAL,
+            .decal_index                = light_decal_index(decals, entity),
             .pad                        = 0.0f,
         });
         indices.emplace(entity, index);
@@ -225,6 +236,7 @@ void prepare_lights(
     ecs::Res<DirectionalLightShadowMap> directional_light_shadow_map,
     ecs::Res<render::camera::SortedCameras> sorted_cameras,
     ecs::Res<render::batching::GpuPreprocessingSupport> gpu_preprocessing_support,
+    std::optional<ecs::Res<RenderClusteredDecals>> decals,
     ecs::ResMut<render::phase::ViewBinnedRenderPhases<Shadow>> shadow_render_phases,
     ecs::Query<ecs::Item<ecs::Entity, const render::sync_world::MainEntity&,
                          const render::view::ExtractedView&, const ExtractedClusterConfig&,
@@ -289,7 +301,8 @@ void prepare_lights(
                       [](const Directional& entry) { return directional_light_sort_key(entry.entity, *entry.light); });
     std::vector<ExtractedDirectionalLight> extracted_directional_lights;
     for (const auto& entry : sorted_directional_lights) extracted_directional_lights.push_back(*entry.light);
-    pack_clusterable_objects(*render_device, *render_queue, *global_light_meta, sorted_points, counts);
+    const auto* decal_records = decals ? &**decals : nullptr;
+    pack_clusterable_objects(*render_device, *render_queue, *global_light_meta, sorted_points, counts, decal_records);
     std::vector<camera::RenderLayers> camera_layers;
     for (const auto& camera : sorted_cameras->cameras) {
         const auto row = views.get(camera.entity);
@@ -340,7 +353,8 @@ void prepare_lights(
         std::array<GpuDirectionalLight, MAX_DIRECTIONAL_LIGHTS> gpu_directional_lights{};
         std::size_t num_directional_lights = 0;
         std::size_t num_cascades_enabled   = 0;
-        for (const ExtractedDirectionalLight& light : extracted_directional_lights) {
+        for (const auto& source : sorted_directional_lights) {
+            const auto& light = *source.light;
             if (num_directional_lights >= MAX_DIRECTIONAL_LIGHTS) break;
             if (!layers.intersects(light.render_layers)) continue;
             const std::size_t index = num_directional_lights;
@@ -360,7 +374,7 @@ void prepare_lights(
             gpu.num_cascades                = flags_and_cascades.num_cascades;
             gpu.cascades_overlap_proportion = light.cascade_shadow_config.overlap_proportion;
             gpu.depth_texture_base_index    = static_cast<std::uint32_t>(num_cascades_enabled);
-            gpu.decal_index                 = NO_CLUSTERED_DECAL;
+            gpu.decal_index                 = light_decal_index(decal_records, source.entity);
             gpu.sun_disk_angular_size       = light.sun_disk_angular_size;
             gpu.sun_disk_intensity          = light.sun_disk_intensity;
             gpu_directional_lights[index]   = gpu;

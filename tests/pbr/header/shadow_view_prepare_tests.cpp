@@ -7,6 +7,7 @@
 #include <epix/image.hpp>
 #include <epix/mesh.hpp>
 #include <epix/pbr/light_meta.hpp>
+#include <epix/pbr/clustered_decal_extract.hpp>
 #include <epix/pbr/pbr_plugin.hpp>
 #include <epix/pbr/shadow_phase.hpp>
 #include <epix/render.hpp>
@@ -135,28 +136,33 @@ class ShadowViewPrepare : public testing::Test {
     template <class T>
     const T& get(ecs::Entity entity) { return world->entity(entity).get<T>()->get(); }
 
-    pbr::GpuLights uploaded_lights(ecs::Entity view) {
+    template <class T>
+    T read_buffer(const wgpu::Buffer& buffer, std::uint64_t offset = 0) {
         const auto& device = world->resource<wgpu::Device>();
-        const auto staging = device.createBuffer(wgpu::BufferDescriptor{}.setSize(sizeof(pbr::GpuLights))
+        const auto staging = device.createBuffer(wgpu::BufferDescriptor{}.setSize(sizeof(T))
             .setUsage(wgpu::BufferUsage::eCopyDst | wgpu::BufferUsage::eMapRead));
         const auto encoder = device.createCommandEncoder();
-        encoder.copyBufferToBuffer(*world->resource<pbr::LightMeta>().view_gpu_lights.buffer(),
-            get<pbr::ViewLightsUniformOffset>(view).offset, staging, 0, sizeof(pbr::GpuLights));
+        encoder.copyBufferToBuffer(buffer, offset, staging, 0, sizeof(T));
         world->resource<wgpu::Queue>().submit(encoder.finish());
-        struct Result { pbr::GpuLights lights{}; bool completed = false; bool mapped = false; };
+        struct Result { T value{}; bool completed = false; bool mapped = false; };
         const auto result = std::make_shared<Result>();
-        staging.mapAsync(wgpu::MapMode::eRead, 0, sizeof(pbr::GpuLights), wgpu::BufferMapCallbackInfo{}
+        staging.mapAsync(wgpu::MapMode::eRead, 0, sizeof(T), wgpu::BufferMapCallbackInfo{}
             .setMode(wgpu::CallbackMode::eAllowProcessEvents)
             .setCallback(wgpu::BufferMapCallback{[result, staging](wgpu::MapAsyncStatus status, wgpu::StringView) {
                 result->completed = true;
                 if (status != wgpu::MapAsyncStatus::eSuccess) return;
-                std::memcpy(&result->lights, staging.getConstMappedRange(0, sizeof(pbr::GpuLights)), sizeof(pbr::GpuLights));
+                std::memcpy(&result->value, staging.getConstMappedRange(0, sizeof(T)), sizeof(T));
                 staging.unmap();
                 result->mapped = true;
             }}));
         for (unsigned attempt = 0; attempt < 1000 && !result->completed; ++attempt) device.poll(wgpu::Bool{true});
         EXPECT_TRUE(result->mapped);
-        return result->lights;
+        return result->value;
+    }
+
+    pbr::GpuLights uploaded_lights(ecs::Entity view) {
+        return read_buffer<pbr::GpuLights>(*world->resource<pbr::LightMeta>().view_gpu_lights.buffer(),
+            get<pbr::ViewLightsUniformOffset>(view).offset);
     }
 };
 
@@ -509,4 +515,148 @@ TEST_F(ShadowViewPrepare, LimitWarningsAreGuardedByTheWriterAndEmittedOncePerSys
     EXPECT_EQ(occurrences("The amount of directional lights"), 1u);
     EXPECT_EQ(occurrences("The number of cascades configured"), 1u);
 }
+class LightDecalIndices : public ShadowViewPrepare, public testing::WithParamInterface<bool> {
+   protected:
+    void SetUp() override {
+        ShadowViewPrepare::SetUp();
+        if (testing::Test::HasFatalFailure()) return;
+        world->insert_resource(pbr::GlobalClusterableObjectMeta{GetParam()
+            ? wgpu::BufferBindingType::eUniform : wgpu::BufferBindingType::eStorage});
+        auto& buffer = world->resource_mut<pbr::GlobalClusterableObjectMeta>().gpu_clusterable_objects.buffer;
+        std::visit([](auto& value) { value.add_usages(wgpu::BufferUsage::eCopySrc); }, buffer);
+    }
+
+    pbr::RenderClusteredDecals& records() {
+        world->init_resource<pbr::RenderClusteredDecals>();
+        return world->resource_mut<pbr::RenderClusteredDecals>();
+    }
+
+    void record(ecs::Entity entity) { records().insert_decal(entity, {}, glm::mat4(1), 0); }
+
+    pbr::GpuClusterableObject uploaded_point(ecs::Entity entity) {
+        const auto& meta = world->resource<pbr::GlobalClusterableObjectMeta>();
+        return read_buffer<pbr::GpuClusterableObject>(meta.gpu_clusterable_objects.binding()->get(),
+            meta.entity_to_index.at(entity) * sizeof(pbr::GpuClusterableObject));
+    }
+};
+
+TEST_P(LightDecalIndices, AbsentAndEmptyResourcesKeepTheSentinel) {
+    const auto view = add_camera(4000);
+    const auto point = add_point(5000, 0.1f);
+    const auto spot = add_point(5001, 0.1f, true);
+    add_directional(5002, {view}, 1);
+    for (bool empty_resource : {false, true}) {
+        if (empty_resource) records();
+        prepare();
+        EXPECT_EQ(uploaded_point(point).decal_index, pbr::NO_CLUSTERED_DECAL);
+        EXPECT_EQ(uploaded_point(spot).decal_index, pbr::NO_CLUSTERED_DECAL);
+        EXPECT_EQ(uploaded_lights(view).directional_lights[0].decal_index, pbr::NO_CLUSTERED_DECAL);
+    }
+}
+
+TEST_P(LightDecalIndices, RenderIdentitySurvivesLightSortingAndUnrelatedRecords) {
+    const auto view = add_camera(4000);
+    const auto spot = add_point(5000, 0.1f, true);
+    const auto point = add_point(5001, 0.1f);
+    const auto directional = add_directional(5002, {view}, 1);
+    record(ecs::Entity::from_index(9000)); record(directional); record(spot); record(point);
+    prepare();
+    const auto& indices = world->resource<pbr::GlobalClusterableObjectMeta>().entity_to_index;
+    EXPECT_EQ(indices.at(point), 0u); EXPECT_EQ(indices.at(spot), 1u);
+    EXPECT_EQ(uploaded_point(point).decal_index, 3u);
+    EXPECT_EQ(uploaded_point(spot).decal_index, 2u);
+    EXPECT_EQ(uploaded_lights(view).directional_lights[0].decal_index, 1u);
+}
+TEST_P(LightDecalIndices, MainWorldIdentitiesDoNotAliasRenderEntityLookups) {
+    const auto view = add_camera(4000);
+    const auto point = add_point(5000, 0.1f);
+    const auto spot = add_point(5001, 0.1f, true);
+    const auto directional = add_directional(5002, {view}, 1);
+    for (const auto light : {point, spot, directional}) record(get<MainEntity>(light).id());
+    prepare();
+    EXPECT_EQ(uploaded_point(point).decal_index, pbr::NO_CLUSTERED_DECAL);
+    EXPECT_EQ(uploaded_point(spot).decal_index, pbr::NO_CLUSTERED_DECAL);
+    EXPECT_EQ(uploaded_lights(view).directional_lights[0].decal_index, pbr::NO_CLUSTERED_DECAL);
+}
+
+TEST_P(LightDecalIndices, ReplacedAndRemovedResourcesDoNotLeaveStaleIndices) {
+    const auto view = add_camera(4000);
+    const auto point = add_point(5000, 0.1f);
+    const auto spot = add_point(5001, 0.1f, true);
+    const auto directional = add_directional(5002, {view}, 1);
+    record(point); record(spot); record(directional);
+    prepare();
+    EXPECT_EQ(uploaded_point(point).decal_index, 0u);
+    EXPECT_EQ(uploaded_point(spot).decal_index, 1u);
+    EXPECT_EQ(uploaded_lights(view).directional_lights[0].decal_index, 2u);
+    world->insert_resource(pbr::RenderClusteredDecals{});
+    record(directional); record(point);
+    prepare();
+    EXPECT_EQ(uploaded_point(point).decal_index, 1u);
+    EXPECT_EQ(uploaded_point(spot).decal_index, pbr::NO_CLUSTERED_DECAL);
+    EXPECT_EQ(uploaded_lights(view).directional_lights[0].decal_index, 0u);
+    world->remove_resource<pbr::RenderClusteredDecals>();
+    prepare();
+    EXPECT_EQ(uploaded_point(point).decal_index, pbr::NO_CLUSTERED_DECAL);
+    EXPECT_EQ(uploaded_lights(view).directional_lights[0].decal_index, pbr::NO_CLUSTERED_DECAL);
+}
+
+TEST_P(LightDecalIndices, DirectionalFilteringAndCapsKeepPerViewRecordIdentities) {
+    const auto view = add_camera(4000);
+    const auto other_view = add_camera(4001);
+    world->entity_mut(other_view).insert(camera::RenderLayers::layer(1));
+    std::vector<ecs::Entity> lights;
+    for (std::size_t i = 0; i < pbr::MAX_DIRECTIONAL_LIGHTS + 2; ++i) {
+        const auto light = add_directional(static_cast<std::uint32_t>(5000 + i), {}, 0);
+        auto& value = world->entity_mut(light).get_mut<pbr::ExtractedDirectionalLight>()->get_mut();
+        value.shadows_enabled = false;
+        value.volumetric = i % 2 == 0;
+        if (i == 1) value.render_layers = camera::RenderLayers::layer(1);
+        lights.push_back(light);
+    }
+    for (auto it = lights.rbegin(); it != lights.rend(); ++it) record(*it);
+    const auto filtered = lights[1];
+    lights.erase(lights.begin() + 1);
+    std::ranges::sort(lights, {}, [&](ecs::Entity entity) {
+        return pbr::directional_light_sort_key(entity, get<pbr::ExtractedDirectionalLight>(entity));
+    });
+    prepare();
+    const auto first = uploaded_lights(view), second = uploaded_lights(other_view);
+    ASSERT_EQ(first.n_directional_lights, pbr::MAX_DIRECTIONAL_LIGHTS);
+    for (std::size_t i = 0; i < first.n_directional_lights; ++i)
+        EXPECT_EQ(first.directional_lights[i].decal_index, records().get(lights[i]));
+    ASSERT_EQ(second.n_directional_lights, 1u);
+    EXPECT_EQ(second.directional_lights[0].decal_index, records().get(filtered));
+    EXPECT_NE(get<pbr::ViewLightsUniformOffset>(view).offset,
+              get<pbr::ViewLightsUniformOffset>(other_view).offset);
+}
+
+TEST_P(LightDecalIndices, MainWorldTextureExtractionReachesEveryUploadedLightKind) {
+    const auto view = add_camera(4000);
+    const auto point = add_point(5000, 0.1f);
+    const auto spot = add_point(5001, 0.1f, true);
+    const auto directional = add_directional(5002, {view}, 1);
+    auto& main = app.world_mut();
+    world->insert_resource(epix::app::ExtractedWorld{main});
+    records();
+    camera::ViewVisibility visible; visible.set_visible();
+    const auto add_source = [&](ecs::Entity target, auto texture) {
+        return main.spawn(render::sync_world::RenderEntity{target}, texture,
+            epix::transform::GlobalTransform{}, visible).id();
+    };
+    add_source(point, pbr::PointLightTexture{});
+    const auto spot_source = add_source(spot, pbr::SpotLightTexture{});
+    add_source(directional, pbr::DirectionalLightTexture{});
+    run(pbr::extract_decals); prepare();
+    EXPECT_EQ(uploaded_point(spot).decal_index, 0u);
+    EXPECT_EQ(uploaded_point(point).decal_index, 1u);
+    EXPECT_EQ(uploaded_lights(view).directional_lights[0].decal_index, 2u);
+    main.entity_mut(spot_source).despawn();
+    run(pbr::extract_decals); prepare();
+    EXPECT_EQ(uploaded_point(spot).decal_index, pbr::NO_CLUSTERED_DECAL);
+    EXPECT_EQ(uploaded_point(point).decal_index, 0u);
+    EXPECT_EQ(uploaded_lights(view).directional_lights[0].decal_index, 1u);
+}
+
+INSTANTIATE_TEST_SUITE_P(StorageAndUniform, LightDecalIndices, testing::Bool());
 }  // namespace

@@ -37,7 +37,17 @@ record tests read uploaded fields in graphics draws. Neither claims projected
 decal rendering. The extended-material example checks extraction and removal
 without changing its six-panel scene.
 
+`prepare_lights` optionally reads `RenderClusteredDecals`. It writes point,
+spot and directional GPU `decal_index` fields using each light's render entity,
+not its main-world identity or its sorted light-buffer position. Missing resources,
+missing entries and indices not representable as `u32` use `NO_CLUSTERED_DECAL`.
+Directional layer filtering and per-view caps do not change that lookup identity.
+The record extraction must precede light preparation; the optional resource does
+not itself install extraction or enable the production clustered-decal feature.
+Permanent tests read the uploaded storage/uniform clusterable records and each
+view's directional-light uniform, including changes and removal between frames.
+
 Automatic plugin scheduling, umbrella/module publication, texture/sampler
-bindings, light GPU `decal_index` fields and projected shading remain open.
+bindings and projected shading remain open.
 The explicit test settings do not enable clustered decals on production devices
 or bypass native compiler limitations.
