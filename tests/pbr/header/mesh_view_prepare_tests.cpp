@@ -61,6 +61,8 @@ class MeshViewPrepare : public testing::Test {
         world = &app.get_sub_app_mut(render::Render)->get().world_mut();
         world->insert_resource(pbr::GlobalClusterableObjectMeta{wgpu::BufferBindingType::eStorage});
         resource<pbr::LightMeta>();
+        resource<pbr::DecalsBuffer>();
+        resource<pbr::RenderClusteredDecals>();
         resource<pbr::GlobalAmbientLight>();
         resource<pbr::PointLightShadowMap>().size = 16;
         resource<pbr::DirectionalLightShadowMap>().size = 32;

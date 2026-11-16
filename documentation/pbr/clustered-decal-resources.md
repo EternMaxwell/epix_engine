@@ -25,8 +25,19 @@ Vulkan. It is diagnostic graphics, not decal projection.
 
 This header is an independent resource foundation. For explicit per-frame
 extraction/clearing, light-texture extraction and cluster-index publication, see
-[clustered decal extraction](clustered-decal-extraction.md). Texture/sampler
-bindings, plugin scheduling, umbrella/module publication and actual
-projected-decal/StandardMaterial consumers remain separate audit work.
+[clustered decal extraction](clustered-decal-extraction.md). PBR initializes the
+record and buffer resources required by view preparation, even when the optional
+decal rendering feature is disabled. Feature-capable view layouts bind the whole
+uploaded buffer at 5, the native texture array at 6 and its shared sampler at 7.
+The internal resolver preserves scene image order, substitutes a 2D fallback
+for each missing image and selects the first loaded image's sampler, or the 2D
+fallback sampler when no image is ready. All decal images share that sampler.
+It reads the actual device's partially-bound-array feature: without it, views
+are padded to eight; with it, nonempty lists stay short and an empty list binds
+one fallback. An unallocated decal buffer produces no entries, so upload must
+precede view preparation. Native descriptor-array extensions carry the textures.
+
+Clustered-decal plugin scheduling, complete module/umbrella publication and actual
+projected-decal/StandardMaterial shader consumers remain separate audit work.
 The resource does not enforce a texture-binding capacity; insertion preserves
 the native method's behavior rather than silently adding a new cap.

@@ -26,6 +26,7 @@ namespace epix::pbr {
 
 namespace detail {
 struct ClusteredDecalExtractionAccess;
+struct RenderViewClusteredDecalBindGroupEntries;
 }
 
 /** @brief Native clustered-decal upload buffer. Empty scenes upload one default
@@ -54,6 +55,7 @@ EPIX_EXPORT class RenderClusteredDecals {
         entity_to_decal_index.clear();
     }
     friend struct detail::ClusteredDecalExtractionAccess;
+    friend struct detail::RenderViewClusteredDecalBindGroupEntries;
 
     std::int32_t get_or_insert_image(ImageId image_id) {
         if (const auto found = texture_to_binding_index.find(image_id); found != texture_to_binding_index.end())

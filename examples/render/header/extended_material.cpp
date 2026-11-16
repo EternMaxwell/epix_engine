@@ -219,6 +219,11 @@ int main(int argc, char** argv) {
     spdlog::info("[extended-material-profile] storage={} uniform_buffers={}",
         limits.maxStorageBuffersPerShaderStage, limits.maxUniformBuffersPerShaderStage);
     demo::register_shaders(app);
+    auto& render_world = app.get_sub_app_mut(render::Render)->get().world_mut();
+    if (!render_world.get_resource<pbr::DecalsBuffer>() ||
+        !render_world.get_resource<pbr::RenderClusteredDecals>())
+        throw std::runtime_error("PBR is missing the required decal view resources");
+    spdlog::info("[clustered-decal-view-resources] ready=true scene=unchanged");
     verify_forward_decal_material_contract();
     verify_clustered_decal_resource_contract(app.resource<wgpu::Device>(), app.resource<wgpu::Queue>());
     verify_clustered_decal_extraction_contract(app.resource<wgpu::Device>(), app.resource<wgpu::Queue>());

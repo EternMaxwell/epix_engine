@@ -152,6 +152,8 @@ EPIX_EXPORT EPIX_API void prepare_mesh_view_bind_groups(
     ecs::Res<render::texture::FallbackImageZero> fallback_image_zero,
     ecs::Res<render::RenderAssets<render::texture::GpuImage>> images,
     ecs::Res<core_graph::TonemappingLuts> tonemapping_luts,
+    ecs::Res<DecalsBuffer> decals_buffer,
+    ecs::Res<RenderClusteredDecals> render_decals,
     ecs::Query<ecs::Item<ecs::Entity,
                          const ViewShadowBindings&,
                          const ViewClusterBindings&,

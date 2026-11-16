@@ -47,7 +47,9 @@ not itself install extraction or enable the production clustered-decal feature.
 Permanent tests read the uploaded storage/uniform clusterable records and each
 view's directional-light uniform, including changes and removal between frames.
 
-Automatic plugin scheduling, umbrella/module publication, texture/sampler
-bindings and projected shading remain open.
+View preparation resolves and binds the uploaded decal buffer, texture array
+and sampler; see [binding behavior](clustered-decal-resources.md). The production
+feature remains disabled. Automatic extraction/upload/plugin scheduling,
+complete umbrella/module publication and projected shading remain open.
 The explicit test settings do not enable clustered decals on production devices
 or bypass native compiler limitations.

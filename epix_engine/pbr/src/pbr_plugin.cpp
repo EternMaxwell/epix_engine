@@ -89,6 +89,8 @@ void PbrPlugin::attach(epix::app::App& app) {
         world.add_observer(extracted_light_removed);
         world.add_observer(remove_light_view_entities);
         render_app->get().world_mut().init_resource<LightMeta>();
+        render_app->get().world_mut().init_resource<DecalsBuffer>();
+        render_app->get().world_mut().init_resource<RenderClusteredDecals>();
         render_app->get().add_systems(render::RenderStartup,
                                       ecs::into(init_global_clusterable_object_meta)
                                           .set_name("init global clusterable object meta"));

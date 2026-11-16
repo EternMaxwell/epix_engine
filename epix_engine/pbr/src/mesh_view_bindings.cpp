@@ -6,6 +6,7 @@
  *  SSAO, OIT, decals and atmosphere rendering remain separate unported subsystems; the
  *  no-probe/no-SSAO branches here bind Bevy's white fallbacks. */
 #include <epix/pbr/mesh_pipeline_resource.hpp>
+#include <epix/pbr/clustered_decal_bindings.hpp>
 
 #ifndef EPIX_CXX_MODULE
 #include <epix/core_graph/tonemapping.hpp>
@@ -63,6 +64,8 @@ void prepare_mesh_view_bind_groups(
     ecs::Res<render::texture::FallbackImageZero> fallback_image_zero,
     ecs::Res<render::RenderAssets<render::texture::GpuImage>> images,
     ecs::Res<core_graph::TonemappingLuts> tonemapping_luts,
+    ecs::Res<DecalsBuffer> decals_buffer,
+    ecs::Res<RenderClusteredDecals> render_decals,
     ecs::Query<ecs::Item<ecs::Entity,
                          const ViewShadowBindings&,
                          const ViewClusterBindings&,
@@ -152,6 +155,16 @@ void prepare_mesh_view_bind_groups(
         if (IRRADIANCE_VOLUMES_ARE_USABLE) {
             add_probe_texture(3u, fallback_image->d3.texture_view, 2);
             probe_entries.push_back(sampler_entry(4u, fallback_image->d3.sampler));
+        }
+        const auto decal_entries = detail::RenderViewClusteredDecalBindGroupEntries::get(
+            *render_decals, *decals_buffer, *images, *fallback_image, *render_device,
+            mesh_pipeline->clustered_decals_are_usable);
+        if (decal_entries) {
+            probe_entries.push_back(buffer_entry(5u, decal_entries->decals));
+            wgpu::BindGroupEntryExtras decal_array;
+            decal_array.setTextureViews(decal_entries->texture_views);
+            probe_entries.push_back(wgpu::BindGroupEntry{}.setBinding(6u).setNextInChain(decal_array));
+            probe_entries.push_back(sampler_entry(7u, decal_entries->sampler));
         }
         const auto binding_array = render_device->createBindGroup(
             wgpu::BindGroupDescriptor()
