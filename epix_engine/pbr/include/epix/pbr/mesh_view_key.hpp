@@ -41,6 +41,7 @@ EPIX_EXPORT struct MeshViewKeyInputs {
     ProjectionKind projection = ProjectionKind::Perspective;
     ShadowFilteringMethod shadow_filtering_method = SHADOW_FILTERING_METHOD_DEFAULT;
     bool tonemap_in_shader = false;
+    core_graph::Tonemapping tonemapping = core_graph::Tonemapping::None;
     bool deband_dither     = false;
     /** @brief `Has<ScreenSpaceAmbientOcclusion>`. **The component does not exist in
      *  this port** (`PBR-887`), so this bit is always clear here while Bevy sets it
@@ -54,12 +55,7 @@ EPIX_EXPORT struct MeshViewKeyInputs {
 };
 
 /** @brief Assemble a view's mesh key (Bevy's `view_key` assembly, `mesh.rs:355-437`),
- *  in Bevy's order.
- *
- *  The tail of that assembly - `screen_space_specular_transmission_pipeline_key` from
- *  the camera's quality setting - is **not** included yet: its mapping is a separate
- *  Bevy helper this round did not read, and inventing it would be worse than leaving
- *  it out with a name. */
+ *  including non-HDR tonemapping and the optional camera transmission quality. */
 [[nodiscard]] EPIX_EXPORT inline MeshPipelineKey make_mesh_view_key(const MeshViewKeyInputs& inputs) noexcept {
     MeshPipelineKey key = MeshPipelineKey::from_msaa_samples(inputs.msaa_samples) |
                           MeshPipelineKey::from_hdr(inputs.hdr);
@@ -91,8 +87,12 @@ EPIX_EXPORT struct MeshViewKeyInputs {
     // what the mapping exists for: `Hardware2x2` is this field's zero value.
     key |= shadow_filter_method_bits(inputs.shadow_filtering_method);
 
-    if (inputs.tonemap_in_shader) key |= MeshPipelineKey::TONEMAP_IN_SHADER;
-    if (inputs.deband_dither) key |= MeshPipelineKey::DEBAND_DITHER;
+    if (!inputs.hdr) {
+        if (inputs.tonemap_in_shader) {
+            key |= MeshPipelineKey::TONEMAP_IN_SHADER | tonemapping_pipeline_key(inputs.tonemapping);
+        }
+        if (inputs.deband_dither) key |= MeshPipelineKey::DEBAND_DITHER;
+    }
     if (inputs.screen_space_ambient_occlusion) key |= MeshPipelineKey::SCREEN_SPACE_AMBIENT_OCCLUSION;
     if (inputs.distance_fog) key |= MeshPipelineKey::DISTANCE_FOG;
     // Bevy tail: the transmission quality field, from the camera and only when there is
@@ -108,14 +108,10 @@ EPIX_EXPORT struct MeshViewKeyInputs {
 /** @brief The view components the specialisation check reads (Bevy
  *  `check_views_need_specialization` query, `bevy_pbr/src/render/mesh.rs:312-335`).
  *
- *  Thirteen items where Bevy has fifteen: the light-probe pair and the SSAO marker are
- *  omitted because this port has no `RenderViewLightProbes` and no
- *  `ScreenSpaceAmbientOcclusion` (`PBR-887`), and their bits are left clear. Bevy reads
- *  one `Projection` enum, and so does this port - `epix::camera::Projection` is the same
- *  variant type and `Camera3d` requires it - so the arm switches on the active
- *  alternative. An earlier version of this query asked for `PerspectiveProjection` and
- *  `OrthographicProjection` as separate components instead; they never matched, which is
- *  the defect `PBR-895` records. */
+ *  The SSAO marker remains omitted because this port has no
+ *  `ScreenSpaceAmbientOcclusion` (`PBR-887`), and its bit is left clear. Bevy reads
+ *  an optional `Projection` enum: views without one still receive a cache entry
+ *  and contribute no projection bits. Camera3d gates transmission quality only. */
 using ViewSpecializationItem = ecs::Item<
     const epix::render::view::ExtractedView&, const epix::render::view::Msaa&,
     ecs::Opt<const epix::core_graph::Tonemapping&>, ecs::Opt<const epix::core_graph::DebandDither&>,
@@ -123,8 +119,10 @@ using ViewSpecializationItem = ecs::Item<
     ecs::Has<epix::core_graph::core_3d::DepthPrepass>,
     ecs::Has<epix::core_graph::core_3d::MotionVectorPrepass>,
     ecs::Has<epix::core_graph::core_3d::DeferredPrepass>, ecs::Opt<const epix::camera::Camera3d&>,
-    ecs::Has<epix::render::camera::TemporalJitter>, const epix::camera::Projection&,
-    ecs::Has<DistanceFog>, ecs::Has<epix::core_graph::OrderIndependentTransparencySettings>,
+    ecs::Has<epix::render::camera::TemporalJitter>, ecs::Opt<const epix::camera::Projection&>,
+    ecs::Has<DistanceFog>, ecs::Has<RenderViewLightProbes<EnvironmentMapLight>>,
+    ecs::Has<RenderViewLightProbes<IrradianceVolume>>,
+    ecs::Has<epix::core_graph::OrderIndependentTransparencySettings>,
     ecs::Has<ExtractedAtmosphere>>;
 
 /** @brief Record each view key and stamp a tick when it changed (Bevy

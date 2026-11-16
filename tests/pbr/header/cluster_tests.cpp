@@ -6667,7 +6667,6 @@ TEST(Cluster, TheMeshViewKeyAssemblesBevysArms) {
         MeshPipelineKey::IRRADIANCE_VOLUME | MeshPipelineKey::OIT_ENABLED |
         MeshPipelineKey::ATMOSPHERE | MeshPipelineKey::INVERT_CULLING |
         MeshPipelineKey::VIEW_PROJECTION_ORTHOGRAPHIC | MeshPipelineKey::SHADOW_FILTER_METHOD_TEMPORAL |
-        MeshPipelineKey::TONEMAP_IN_SHADER | MeshPipelineKey::DEBAND_DITHER |
         MeshPipelineKey::SCREEN_SPACE_AMBIENT_OCCLUSION | MeshPipelineKey::DISTANCE_FOG;
     EXPECT_EQ(make_mesh_view_key(loaded), expected);
 

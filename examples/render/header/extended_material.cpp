@@ -10,6 +10,7 @@
 #include <epix/pbr/light_meta.hpp>
 #include <epix/pbr/shadow_phase.hpp>
 #include <epix/pbr/pbr_plugin.hpp>
+#include <epix/pbr/mesh_view_key.hpp>
 #include <epix/sdl3/core.hpp>
 #include <epix/sdl3/render.hpp>
 #include <epix/time.hpp>
@@ -157,6 +158,8 @@ void setup(ecs::Commands commands, ecs::ResMut<assets::Assets<mesh::Mesh>> meshe
 }
 void report_ready(ecs::Res<pbr::SpecializedMaterialPipelineCache> cache,
     ecs::Res<render::PipelineServer> pipelines,
+    ecs::Res<pbr::ViewKeyCache> view_keys,
+    ecs::Query<ecs::Item<const render::view::ExtractedView&>> views,
     ecs::Res<render::erased_render_asset::ErasedRenderAssets<pbr::PreparedMaterial>> materials,
     ecs::Local<unsigned> consecutive, ecs::Local<bool> reported) {
     if (*reported) return;
@@ -179,6 +182,21 @@ void report_ready(ecs::Res<pbr::SpecializedMaterialPipelineCache> cache,
     }
     if (meshes != 6 || bases != 3 || extensions != 3 || !ready) { *consecutive = 0; return; }
     if (++*consecutive < 2) return;
+    unsigned checked_views = 0;
+    for (auto&& [view] : views.iter()) {
+        const auto found = view_keys->keys.find(view.retained_view_entity);
+        if (found == view_keys->keys.end()) throw std::runtime_error("View specialization key is missing");
+        using Key = pbr::MeshPipelineKey;
+        const auto mask = Key::VIEW_PROJECTION_RESERVED_BITS | Key::TONEMAP_IN_SHADER |
+                          Key::TONEMAP_METHOD_RESERVED_BITS | Key::DEBAND_DITHER;
+        const auto expected = Key::VIEW_PROJECTION_ORTHOGRAPHIC |
+                              (view.hdr ? Key::NONE : Key::TONEMAP_IN_SHADER);
+        if ((found->second & mask) != expected)
+            throw std::runtime_error("Live view projection/tonemapping key differs from the scene");
+        ++checked_views;
+    }
+    if (checked_views != 1) throw std::runtime_error("Expected one live specialization view");
+    spdlog::info("[mesh-view-key] views=1 projection=orthographic tonemap=hdr-gated scene=unchanged");
     *reported = true;
     spdlog::info("[extended-material-ready] meshes=6 bases=3 extensions=3 ready=true");
 }

@@ -8,7 +8,7 @@ void check_views_need_specialization(ecs::ResMut<ViewKeyCache> view_key_cache,
                                      ecs::SystemChangeTick ticks) {
     for (auto&& [view, msaa, tonemapping, dither, shadow_filter_method, normal_prepass, depth_prepass,
                  motion_vector_prepass, deferred_prepass, camera_3d, temporal_jitter, projection,
-                 distance_fog, has_oit, has_atmosphere] : views.iter()) {
+                 distance_fog, has_environment_maps, has_irradiance_volumes, has_oit, has_atmosphere] : views.iter()) {
         MeshViewKeyInputs inputs;
         inputs.msaa_samples          = ::epix::render::view::samples(msaa);
         inputs.hdr                   = view.hdr;
@@ -17,29 +17,26 @@ void check_views_need_specialization(ecs::ResMut<ViewKeyCache> view_key_cache,
         inputs.motion_vector_prepass = motion_vector_prepass;
         inputs.deferred_prepass      = deferred_prepass;
         inputs.temporal_jitter       = temporal_jitter;
+        inputs.environment_map       = has_environment_maps;
+        inputs.irradiance_volume     = has_irradiance_volumes;
         inputs.oit_enabled           = has_oit;
         inputs.atmosphere            = has_atmosphere;
         inputs.invert_culling        = view.invert_culling;
         inputs.distance_fog          = distance_fog;
-        // The light-probe pair is omitted with its query items: this port has no
-        // `RenderViewLightProbes`, so both bits stay clear, as they would for a view with
-        // neither probe. Tonemapping and dither are read off the camera, as Bevy does.
+        // These optional components apply to every non-HDR view, not only Camera3d.
+        // The helper performs the HDR gate before adding the selected method bits.
+        inputs.tonemap_in_shader = tonemapping.has_value();
+        if (tonemapping) inputs.tonemapping = tonemapping->get();
+        inputs.deband_dither = dither.has_value() && dither->get() == ::epix::core_graph::DebandDither::Enabled;
         if (camera_3d) {
-            inputs.tonemap_in_shader = tonemapping.has_value();
-            inputs.deband_dither     = dither.has_value() && dither->get() == ::epix::core_graph::DebandDither::Enabled;
             inputs.screen_space_specular_transmission_quality =
                 camera_3d->get().screen_space_specular_transmission_quality;
         }
         if (shadow_filter_method) inputs.shadow_filtering_method = shadow_filter_method->get();
-        // Bevy reads one `Projection` and switches on its kind; this port's `Projection` is
-        // the same variant type and is required on every `Camera3d`, so the arm matches on
-        // the active alternative rather than asking whether two separate components exist.
-        // The separate `PerspectiveProjection`/`OrthographicProjection` query items this
-        // replaced were the bug PBR-895 records: the requirement supplies `Projection`, so
-        // those never matched and every camera read as nonstandard.
-        if (std::holds_alternative<::epix::camera::PerspectiveProjection>(projection.projection)) {
+        // Absence, like a custom projection, contributes zero projection bits.
+        if (projection && std::holds_alternative<::epix::camera::PerspectiveProjection>(projection->get().projection)) {
             inputs.projection = MeshViewKeyInputs::ProjectionKind::Perspective;
-        } else if (std::holds_alternative<::epix::camera::OrthographicProjection>(projection.projection)) {
+        } else if (projection && std::holds_alternative<::epix::camera::OrthographicProjection>(projection->get().projection)) {
             inputs.projection = MeshViewKeyInputs::ProjectionKind::Orthographic;
         } else {
             inputs.projection = MeshViewKeyInputs::ProjectionKind::Nonstandard;
