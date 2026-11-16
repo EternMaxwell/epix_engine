@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <utility>
 #include <variant>
+#include <spdlog/spdlog.h>
 #endif
 
 #include <epix/render/pipeline_server.hpp>
@@ -150,7 +151,6 @@ struct SpecializedMeshPipelines {
     /** @brief Deduplicating path: final vertex layout plus key to pipeline id. */
     std::unordered_map<::epix::mesh::VertexBufferLayout, std::unordered_map<typename S::Key, CachedPipelineId>>
         vertex_layout_cache;
-
     /**
      * @brief Get or create the specialized pipeline for `key` and `layout`.
      *
@@ -184,6 +184,17 @@ struct SpecializedMeshPipelines {
         auto [layout_map, _]   = vertex_layout_cache.try_emplace(descriptor->vertex.buffers.front());
         auto [entry, inserted] = layout_map->second.try_emplace(cache_key.key, CachedPipelineId{});
         if (!inserted) {
+#ifndef NDEBUG
+            if (const auto cached_descriptor = server.get_render_pipeline_descriptor(entry->second);
+                cached_descriptor && cached_descriptor->get() != *descriptor) {
+                spdlog::error(
+                    "The cached pipeline descriptor for {} is not equal to the generated descriptor for the given key. "
+                    "This means the SpecializedMeshPipeline implementation uses unused MeshVertexBufferLayout "
+                    "information to specialize the pipeline. This is not allowed because it would invalidate the "
+                    "pipeline cache.",
+                    meta::type_id<S>().short_name());
+            }
+#endif
             mesh_layout_cache.emplace(std::move(cache_key), entry->second);
             return CachedRenderPipelineId{entry->second.get()};
         }

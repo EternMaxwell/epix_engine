@@ -217,6 +217,8 @@ EPIX_EXPORT struct RenderPipelineDescriptor {
         return std::unexpected(NoFragmentStateError{});
     }
 };
+/** @brief Bevy's derived `PartialEq` for render descriptors. */
+EPIX_API bool operator==(const RenderPipelineDescriptor& lhs, const RenderPipelineDescriptor& rhs);
 
 /** @brief Full descriptor for creating a compute pipeline, including
  * layout, shader, and entry point. Uses a builder pattern. */

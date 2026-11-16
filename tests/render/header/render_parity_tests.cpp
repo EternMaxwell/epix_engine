@@ -4894,6 +4894,65 @@ class LogCapture {
 };
 }  // namespace
 
+namespace {
+/** @brief Deliberately invalid specializer: it keeps the produced vertex
+ * layout fixed while changing another descriptor field from unused mesh-layout
+ * identity. Bevy diagnoses this when the deduplicating cache entry is reused. */
+struct DescriptorSensitiveMeshPipeline {
+    using Key = std::uint32_t;
+
+    const ::epix::mesh::MeshVertexBufferLayout* differing_layout = nullptr;
+
+    std::expected<RenderPipelineDescriptor, SpecializedMeshPipelineError> specialize(
+        Key, const ::epix::mesh::MeshVertexBufferLayoutRef& layout) const {
+        RenderPipelineDescriptor descriptor{
+            .label  = "descriptor-sensitive",
+            .vertex = VertexState{.shader = epix::assets::Handle<epix::shader::Shader>{
+                                      epix::assets::AssetId<epix::shader::Shader>::invalid()}},
+        };
+        descriptor.primitive.cullMode = layout.value.get() == differing_layout ? wgpu::CullMode::eBack
+                                                                                : wgpu::CullMode::eNone;
+        descriptor.vertex.buffers.push_back(::epix::mesh::VertexBufferLayout()
+                                                .set_array_stride(sizeof(float) * 3)
+                                                .set_step_mode(wgpu::VertexStepMode::eVertex)
+                                                .set_attributes(std::array{
+                                                    ::epix::mesh::VertexAttribute()
+                                                        .set_offset(0)
+                                                        .set_format(wgpu::VertexFormat::eFloat32x3)
+                                                        .set_shader_location(0),
+                                                }));
+        return descriptor;
+    }
+};
+static_assert(SpecializedMeshPipeline<DescriptorSensitiveMeshPipeline>);
+}  // namespace
+
+TEST(SpecializedPipelines, DiagnosesDescriptorMismatchForProducedLayoutReuse) {
+    PipelineServer server{wgpu::Device{}};
+    SpecializedMeshPipelines<DescriptorSensitiveMeshPipeline> cache;
+    const auto [position_only, position_and_uv] = two_mesh_layouts();
+    const DescriptorSensitiveMeshPipeline specializer{.differing_layout = position_and_uv.value.get()};
+    LogCapture capture;
+
+    const auto first_descriptor = specializer.specialize(1u, position_only);
+    const auto second_descriptor = specializer.specialize(1u, position_and_uv);
+    ASSERT_TRUE(first_descriptor.has_value());
+    ASSERT_TRUE(second_descriptor.has_value());
+    EXPECT_NE(*first_descriptor, *second_descriptor);
+
+    const auto first = cache.specialize(server, specializer, 1u, position_only);
+    ASSERT_TRUE(first.has_value());
+    const auto reused = cache.specialize(server, specializer, 1u, position_and_uv);
+    ASSERT_TRUE(reused.has_value());
+    EXPECT_EQ(*reused, *first);
+#ifndef NDEBUG
+    EXPECT_TRUE(capture.contains("cached pipeline descriptor"));
+    EXPECT_TRUE(capture.contains("DescriptorSensitiveMeshPipeline"));
+#endif
+    EXPECT_EQ(server.pipeline_count(), 0u)
+        << "the regression must exercise a descriptor that is still queued, not only a processed pipeline";
+}
+
 /** @brief Bevy's `Display` for every `MissingRenderTargetInfoError` variant names
  *  the missing target *and* tells the caller how to fix it
  *  (`bevy_render/src/camera.rs:284-291`); the port carried only the first half
