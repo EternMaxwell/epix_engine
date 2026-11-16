@@ -488,6 +488,10 @@ std::uint8_t texture_format_components(wgpu::TextureFormat format) noexcept {
     }
 }
 
+std::size_t volume(const wgpu::Extent3D& extent) noexcept {
+    return static_cast<std::size_t>(extent.width * extent.height * extent.depthOrArrayLayers);
+}
+
 std::expected<std::size_t, TextureAccessError> texture_format_pixel_size(wgpu::TextureFormat format) {
     // Bevy rejects every format whose block dimensions are not `(1, 1)`.
     if (is_compressed_texture_format(format)) {

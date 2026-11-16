@@ -228,6 +228,12 @@ EPIX_EXPORT EPIX_API std::expected<std::size_t, TextureAccessError> texture_form
  * `eForce32`) report 0. */
 EPIX_EXPORT EPIX_API std::uint8_t texture_format_components(wgpu::TextureFormat format) noexcept;
 
+/** @brief Return the texel volume of a WebGPU extent (Bevy `Volume::volume` for
+ * `Extent3d`). The component product is evaluated at the extent's native
+ * `uint32_t` width before conversion to `std::size_t`, matching Bevy's Rust
+ * implementation, including its release-build wrapping behavior. */
+EPIX_EXPORT EPIX_API std::size_t volume(const wgpu::Extent3D& extent) noexcept;
+
 /** @brief wgpu's sample type for a format and aspect. Float32 filterability
  * follows the device feature, rather than the presence of a filtering sampler.
  * Combined depth/stencil and planar formats have no all-aspect sample type.
