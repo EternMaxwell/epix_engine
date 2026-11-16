@@ -108,6 +108,7 @@ else()
 endif()
 target_link_libraries(${EPIX_ENGINE_TARGET} PRIVATE
   Taskflow
+  epix_mikktspace
   stbimage
   libzstd_static
   # SDL3 keeps process-wide state (its window registry and its property sets),

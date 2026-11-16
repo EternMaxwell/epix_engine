@@ -54,6 +54,11 @@ indexed, duplicated, and inverted results side by side.
 `count_vertices()` returns the shortest attribute length and warns when attribute counts disagree.
 `MeshError` also reports missing slots, name mismatches, and requested type mismatches.
 
+`generate_tangents()` calculates MikkTSpace tangents for indexed or unindexed triangle lists;
+the consuming `with_generated_tangents()` returns the completed mesh. Both require positions,
+normals and UV0 and return `GenerateTangentsError` on validation failure. See
+[tangent generation](tangents.md) for error ordering, malformed input and dependency details.
+
 ## Primitive builders
 
 `MeshBuilder` and `Meshable` are C++ concepts corresponding to Bevy's mesh-construction traits. A

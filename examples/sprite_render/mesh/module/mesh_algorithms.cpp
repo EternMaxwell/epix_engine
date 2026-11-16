@@ -45,10 +45,16 @@ mesh::Mesh make_indexed_gradient_quad() {
         {0.48f, 0.22f, 0.96f, 1.0f},
     };
 
-    return mesh::Mesh(wgpu::PrimitiveTopology::eTriangleList, assets::RenderAssetUsages::RENDER_WORLD)
+    auto value = mesh::Mesh(wgpu::PrimitiveTopology::eTriangleList, assets::RenderAssetUsages::RENDER_WORLD)
         .with_inserted_attribute(mesh::Mesh::ATTRIBUTE_POSITION, positions)
         .with_inserted_attribute(mesh::Mesh::ATTRIBUTE_COLOR, colors)
+        .with_inserted_attribute(mesh::Mesh::ATTRIBUTE_NORMAL, std::vector<glm::vec3>(4, glm::vec3{0, 0, 1}))
+        .with_inserted_attribute(mesh::Mesh::ATTRIBUTE_UV_0,
+                                std::vector<glm::vec2>{{0, 1}, {1, 1}, {1, 0}, {0, 0}})
         .with_inserted_indices(mesh::Indices{std::vector<std::uint16_t>{0, 1, 2, 2, 3, 0}});
+    if (const auto result = value.generate_tangents(); !result) throw std::runtime_error(result.error().to_string());
+    std::println("[mesh-tangent-contract] vertices=4 indexed=u16 tangents=generated scene=unchanged");
+    return value;
 }
 
 struct MeshAlgorithmsExamplePlugin {

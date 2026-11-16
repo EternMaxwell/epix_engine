@@ -137,6 +137,44 @@ EPIX_EXPORT constexpr std::string_view to_string(MeshAccessError error) noexcept
     std::unreachable();
 }
 
+EPIX_EXPORT namespace generate_tangents_error {
+    struct UnsupportedTopology {
+        wgpu::PrimitiveTopology topology;
+        bool operator==(const UnsupportedTopology&) const = default;
+    };
+    struct MissingIndices {
+        bool operator==(const MissingIndices&) const = default;
+    };
+    struct MissingVertexAttribute {
+        std::string_view name;
+        bool operator==(const MissingVertexAttribute&) const = default;
+    };
+    struct InvalidVertexAttributeFormat {
+        std::string_view name;
+        wgpu::VertexFormat format;
+        bool operator==(const InvalidVertexAttributeFormat&) const = default;
+    };
+    // Reserved counterpart of Bevy's uninhabited GenerateTangentSpaceError arm.
+    // The pinned algorithm never returns this or MissingIndices.
+    struct MikktspaceError {
+        MikktspaceError() = delete;
+        bool operator==(const MikktspaceError&) const = default;
+    };
+}  // namespace generate_tangents_error
+
+/** @brief Tangent generation errors (Bevy `bevy_mesh::GenerateTangentsError`). */
+EPIX_EXPORT struct EPIX_API GenerateTangentsError
+    : std::variant<generate_tangents_error::UnsupportedTopology, generate_tangents_error::MissingIndices,
+                   generate_tangents_error::MissingVertexAttribute, generate_tangents_error::InvalidVertexAttributeFormat,
+                   generate_tangents_error::MikktspaceError, MeshAccessError> {
+    using Base = std::variant<generate_tangents_error::UnsupportedTopology, generate_tangents_error::MissingIndices,
+                              generate_tangents_error::MissingVertexAttribute,
+                              generate_tangents_error::InvalidVertexAttributeFormat,
+                              generate_tangents_error::MikktspaceError, MeshAccessError>;
+    using Base::Base;
+    std::string to_string() const;
+};
+
 EPIX_EXPORT namespace mesh_winding_invert_error {
     /** @brief Winding inversion is unsupported for the mesh topology. */
     struct WrongTopology {
@@ -986,6 +1024,14 @@ EPIX_EXPORT struct EPIX_API Mesh {
     /** @brief Fallible `with_computed_area_weighted_normals` (Bevy
      * `Mesh::try_with_computed_area_weighted_normals`). */
     std::expected<Mesh, MeshAccessError> try_with_computed_area_weighted_normals() &&;
+
+    /** @brief Calculate MikkTSpace tangents and replace ATTRIBUTE_TANGENT only
+     * on success (Bevy `Mesh::generate_tangents`). Accepts indexed/unindexed
+     * triangle lists and ignores trailing incomplete faces. Malformed referenced
+     * vertex arrays throw, corresponding to native bounds-check panics. */
+    std::expected<void, GenerateTangentsError> generate_tangents();
+    /** @brief Consume the mesh and return it with generated tangents. */
+    std::expected<Mesh, GenerateTangentsError> with_generated_tangents() &&;
 
     /** @brief Lazily iterate indexed triangle-list or triangle-strip faces. */
     std::expected<MeshTriangles, MeshTrianglesError> triangles() const;
