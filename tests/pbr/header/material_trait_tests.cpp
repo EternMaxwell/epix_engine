@@ -5,6 +5,7 @@
 #include <epix/pbr/material.hpp>
 #include <epix/pbr/material_bind_groups.hpp>
 #include <epix/pbr/material_plugin.hpp>
+#include <epix/pbr/pbr_plugin.hpp>
 #include <epix/render.hpp>
 #include <epix/render/alpha.hpp>
 #include <epix/shader.hpp>
@@ -28,6 +29,30 @@ namespace render = epix::render;
 namespace ecs    = epix::ecs;
 
 namespace {
+
+TEST(MaterialBindGroupAllocator, PbrStartupCreatesFallbackBindlessSamplers) {
+    App app = App::create();
+    app.add_events<epix::window::WindowClosed>();
+    app.add_plugins(epix::time::TimePlugin{}, AssetPlugin{}, epix::image::ImagePlugin{}, epix::shader::ShaderPlugin{});
+    try {
+        app.add_plugins(render::RenderPlugin{.synchronous_pipeline_compilation = true});
+    } catch (const std::exception& error) {
+        GTEST_SKIP() << "GPU/Vulkan not available: " << error.what();
+    }
+    app.add_plugins(epix::core_graph::CoreGraphPlugin{}, pbr::PbrPlugin{});
+    app.resource_scope([&app](epix::app::internal::Plugins& plugins) { plugins.ready_all(app); });
+
+    auto render_app = app.get_sub_app_mut(render::Render);
+    ASSERT_TRUE(render_app.has_value());
+    ASSERT_TRUE(render_app->get().run_schedule(render::RenderStartup));
+
+    const auto fallback = render_app->get().world().get_resource<pbr::FallbackBindlessResources>();
+    ASSERT_TRUE(fallback.has_value()) << "PbrPlugin startup must create the fallback sampler resource";
+    EXPECT_TRUE(static_cast<bool>(fallback->get().filtering_sampler));
+    EXPECT_TRUE(static_cast<bool>(fallback->get().non_filtering_sampler));
+    EXPECT_TRUE(static_cast<bool>(fallback->get().comparison_sampler));
+}
+
 /** @brief A material that overrides nothing: every member must then answer with
  *  Bevy's default. */
 struct PlainMaterial : pbr::Material<PlainMaterial> {};
