@@ -1,4 +1,4 @@
-#include <epix/pbr/scattering_medium.hpp>
+#include <epix/pbr/scattering_medium_plugin.hpp>
 
 #include <cstring>
 
@@ -59,6 +59,23 @@ ScatteringMediumSampler make_scattering_medium_sampler(const wgpu::Device& devic
         .setMagFilter(wgpu::FilterMode::eLinear)
         .setMinFilter(wgpu::FilterMode::eLinear);
     return ScatteringMediumSampler{.sampler = device.createSampler(descriptor)};
+}
+
+void ScatteringMediumPlugin::attach(epix::app::App& app) {
+    assets::app_register_asset<ScatteringMedium>(app);
+    // One template argument: the port pairs it with the source asset through the
+    // `RenderAsset` specialisation above, and a second argument would be an ordering
+    // plugin rather than a type.
+    app.add_plugins(epix::render::RenderAssetPlugin<GpuScatteringMedium>{});
+    if (auto render_app = app.get_sub_app_mut(epix::render::Render)) {
+        render_app->get().add_systems(epix::app::ScheduleInfo(epix::render::RenderStartup),
+                                      epix::ecs::into(init_scattering_medium_sampler)
+                                          .set_name("init scattering medium sampler"));
+    }
+}
+
+void init_scattering_medium_sampler(epix::ecs::Res<wgpu::Device> device, epix::ecs::Commands commands) {
+    commands.insert_resource(make_scattering_medium_sampler(device.get()));
 }
 
 }  // namespace epix::pbr

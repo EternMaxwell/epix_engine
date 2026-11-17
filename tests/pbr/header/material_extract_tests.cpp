@@ -11,6 +11,7 @@
 #include <epix/pbr/mesh_view_key.hpp>
 #include <epix/pbr/scattering_medium.hpp>
 #include <epix/pbr/scattering_medium_plugin.hpp>
+#include <epix/pbr/pbr_plugin.hpp>
 #include <epix/pbr/mesh_extraction.hpp>
 #include <epix/pbr/mesh_shaders.hpp>
 #include <epix/pbr/mesh_instance.hpp>
@@ -689,6 +690,17 @@ TEST(MaterialExtract, TheScatteringMediumPluginRegistersItsParts) {
     // logged no validation error, so the hand-run schedule is not reaching the system in
     // this harness. The registration is therefore verified by reading the plugin rather
     // than by the test, and that is recorded on the row instead of implied.    (void)render_sub;
+}
+
+TEST(MaterialExtract, PbrPluginInstallsTheScatteringMediumPlugin) {
+    App application = App::create();
+    application.add_plugins(epix::time::TimePlugin{}, epix::transform::TransformPlugin{}, epix::camera::CameraPlugin{},
+                             epix::assets::AssetPlugin{}, epix::image::ImagePlugin{}, epix::mesh::MeshPlugin{},
+                             epix::shader::ShaderPlugin{}, epix::render::FrameCountPlugin{});
+    application.add_plugins(pbr::PbrPlugin{});
+
+    EXPECT_TRUE(application.world().get_resource<epix::assets::Assets<pbr::ScatteringMedium>>().has_value())
+        << "PbrPlugin must aggregate ScatteringMediumPlugin like Bevy";
 }
 /** @brief The camera filtering method actually reaches its render entity (Bevy
  *  `extract_shadow_filtering_method`, `bevy_pbr/src/render/light.rs:234-245`).

@@ -12,6 +12,7 @@
 #include <epix/pbr/pbr_plugin.hpp>
 #include <epix/pbr/point_light.hpp>
 #include <epix/pbr/shadow_filtering_method.hpp>
+#include <epix/pbr/scattering_medium_plugin.hpp>
 #include <epix/pbr/spot_light.hpp>
 #include <epix/pbr/ssr.hpp>
 #include <epix/render.hpp>
@@ -63,6 +64,10 @@ void PbrPlugin::attach(epix::app::App& app) {
     // Bevy's tuple carries `LightProbePlugin` as well (`lib.rs:222-228`), which is what
     // gives a view its environment-map uniform offset.
     app.add_plugins(LightProbePlugin{});
+    // Bevy's PbrPlugin tuple also installs ScatteringMediumPlugin
+    // (`bevy_pbr/src/lib.rs:247`), which owns the medium asset and its GPU LUT
+    // RenderAsset registration.
+    app.add_plugins(ScatteringMediumPlugin{});
 
     // Bevy's tuple also syncs the light types and the shadow-filtering method to the render
     // world (`lib.rs:235-250`), and these are what make a light *exist* there: without them a
