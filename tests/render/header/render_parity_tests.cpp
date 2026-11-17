@@ -916,7 +916,7 @@ namespace {
 struct CpuBatchTestItem {
     Entity render_entity;
     sync_world::MainEntity main;
-    CachedPipelineId pipeline_id;
+    CachedRenderPipelineId pipeline_id;
     phase::DrawFunctionId draw_id;
     std::pair<std::uint32_t, std::uint32_t> batch_range_value{0, 1};
     phase::PhaseItemExtraIndex extra_index_value{};
@@ -925,7 +925,7 @@ struct CpuBatchTestItem {
     sync_world::MainEntity main_entity() const noexcept { return main; }
     std::uint32_t sort_key() const noexcept { return render_entity.index; }
     phase::DrawFunctionId draw_function() const noexcept { return draw_id; }
-    CachedPipelineId cached_pipeline() const noexcept { return pipeline_id; }
+    CachedRenderPipelineId cached_pipeline() const noexcept { return CachedRenderPipelineId{pipeline_id}; }
     bool indexed() const noexcept { return false; }
     const std::pair<std::uint32_t, std::uint32_t>& batch_range() const noexcept { return batch_range_value; }
     std::pair<std::uint32_t, std::uint32_t>& batch_range() noexcept { return batch_range_value; }
@@ -1007,11 +1007,11 @@ static_assert(batching::GetBatchDataImpl<CpuBatchTestAdapter>);
 TEST(CpuSortedBatching, JoinsOnlyCompatibleConsecutiveItems) {
     phase::SortedRenderPhase<CpuBatchTestItem> render_phase;
     render_phase.items = {
-        {Entity::from_index(1), sync_world::MainEntity{Entity::from_index(1)}, CachedPipelineId{5},
+        {Entity::from_index(1), sync_world::MainEntity{Entity::from_index(1)}, CachedRenderPipelineId{5},
          phase::DrawFunctionId{7}},
-        {Entity::from_index(2), sync_world::MainEntity{Entity::from_index(2)}, CachedPipelineId{5},
+        {Entity::from_index(2), sync_world::MainEntity{Entity::from_index(2)}, CachedRenderPipelineId{5},
          phase::DrawFunctionId{7}},
-        {Entity::from_index(3), sync_world::MainEntity{Entity::from_index(3)}, CachedPipelineId{5},
+        {Entity::from_index(3), sync_world::MainEntity{Entity::from_index(3)}, CachedRenderPipelineId{5},
          phase::DrawFunctionId{7}},
     };
 
@@ -1033,9 +1033,9 @@ TEST(CpuSortedBatching, JoinsOnlyCompatibleConsecutiveItems) {
     system_world.insert_resource(batching::BatchedInstanceBuffer<std::uint32_t>{limits});
     phase::SortedRenderPhase<CpuBatchTestItem> system_phase;
     system_phase.items = {
-        {Entity::from_index(10), sync_world::MainEntity{Entity::from_index(10)}, CachedPipelineId{5},
+        {Entity::from_index(10), sync_world::MainEntity{Entity::from_index(10)}, CachedRenderPipelineId{5},
          phase::DrawFunctionId{7}},
-        {Entity::from_index(11), sync_world::MainEntity{Entity::from_index(11)}, CachedPipelineId{5},
+        {Entity::from_index(11), sync_world::MainEntity{Entity::from_index(11)}, CachedRenderPipelineId{5},
          phase::DrawFunctionId{7}},
     };
     phase::ViewSortedRenderPhases<CpuBatchTestItem> system_phases;
@@ -1073,7 +1073,7 @@ namespace {
 struct CpuBinnedBatchTestItem {
     Entity render_entity;
     sync_world::MainEntity main;
-    CachedPipelineId pipeline_id;
+    CachedRenderPipelineId pipeline_id;
     phase::DrawFunctionId draw_id;
     std::pair<std::uint32_t, std::uint32_t> batch_range_value{0, 1};
     phase::PhaseItemExtraIndex extra_index_value{};
@@ -1083,7 +1083,7 @@ struct CpuBinnedBatchTestItem {
     Entity entity() const noexcept { return render_entity; }
     sync_world::MainEntity main_entity() const noexcept { return main; }
     phase::DrawFunctionId draw_function() const noexcept { return draw_id; }
-    CachedPipelineId cached_pipeline() const noexcept { return pipeline_id; }
+    CachedRenderPipelineId cached_pipeline() const noexcept { return CachedRenderPipelineId{pipeline_id}; }
     const std::pair<std::uint32_t, std::uint32_t>& batch_range() const noexcept { return batch_range_value; }
     std::pair<std::uint32_t, std::uint32_t>& batch_range() noexcept { return batch_range_value; }
     const phase::PhaseItemExtraIndex& extra_index() const noexcept { return extra_index_value; }
@@ -1504,11 +1504,11 @@ TEST(GpuSortedPreprocessing, BuildsIndirectRunsAndCommandMetadata) {
     // indirect run rather than extending the first two-item batch.
     phase::SortedRenderPhase<CpuBatchTestItem> render_phase;
     render_phase.items = {
-        {Entity::from_index(1), sync_world::MainEntity{Entity::from_index(1)}, CachedPipelineId{5},
+        {Entity::from_index(1), sync_world::MainEntity{Entity::from_index(1)}, CachedRenderPipelineId{5},
          phase::DrawFunctionId{7}},
-        {Entity::from_index(2), sync_world::MainEntity{Entity::from_index(2)}, CachedPipelineId{5},
+        {Entity::from_index(2), sync_world::MainEntity{Entity::from_index(2)}, CachedRenderPipelineId{5},
          phase::DrawFunctionId{7}},
-        {Entity::from_index(3), sync_world::MainEntity{Entity::from_index(3)}, CachedPipelineId{5},
+        {Entity::from_index(3), sync_world::MainEntity{Entity::from_index(3)}, CachedRenderPipelineId{5},
          phase::DrawFunctionId{7}},
     };
     batching::UntypedPhaseBatchedInstanceBuffers<std::uint32_t> phase_buffers;
@@ -1638,7 +1638,7 @@ TEST(ViewSortedRenderPhases, InsertOrClearResetsExistingRetainedView) {
     ASSERT_EQ(phases.size(), 1u);
     auto& first = phases.at(retained);
     first.add(CpuBatchTestItem{Entity::from_index(82), sync_world::MainEntity{Entity::from_index(82)},
-                               CachedPipelineId{4}, phase::DrawFunctionId{3}});
+                               CachedRenderPipelineId{4}, phase::DrawFunctionId{3}});
     ASSERT_EQ(first.items.size(), 1u);
     const auto* allocation = std::addressof(first);
 
@@ -3547,6 +3547,21 @@ TEST(PipelineCacheId, InvalidSentinels) {
     EXPECT_NE(INVALID_RENDER_PIPELINE_ID, CachedRenderPipelineId{0});
 }
 
+TEST(PipelineCacheId, PublicPipelineCacheAccessorsUseTypedIds) {
+    static_assert(std::is_same_v<decltype(std::declval<const PipelineServer&>().queue_render_pipeline(
+                                     std::declval<RenderPipelineDescriptor>())),
+                                 CachedRenderPipelineId>);
+    static_assert(std::is_same_v<decltype(std::declval<const PipelineServer&>().queue_compute_pipeline(
+                                     std::declval<ComputePipelineDescriptor>())),
+                                 CachedComputePipelineId>);
+    static_assert(std::is_same_v<decltype(std::declval<const PipelineServer&>().get_render_pipeline_state(
+                                     std::declval<CachedRenderPipelineId>())),
+                                 std::optional<std::reference_wrapper<const CachedPipelineState>>>);
+    static_assert(std::is_same_v<decltype(std::declval<const PipelineServer&>().get_compute_pipeline_state(
+                                     std::declval<CachedComputePipelineId>())),
+                                 std::optional<std::reference_wrapper<const CachedPipelineState>>>);
+}
+
 // WgpuSettings defaults mirror Bevy settings.rs (HighPerformance +
 // Functionality + auto backend); env overrides honor WGPU_BACKEND /
 // WGPU_POWER_PREF / WGPU_SETTINGS_PRIO.
@@ -4616,7 +4631,7 @@ namespace {
 struct CachedPipelineTestItem {
     epix::ecs::Entity m_entity;
     phase::DrawFunctionId m_draw_function;
-    CachedPipelineId m_pipeline;
+    CachedRenderPipelineId m_pipeline;
     std::pair<std::uint32_t, std::uint32_t> batch_range_value{0, 1};
     phase::PhaseItemExtraIndex m_extra_index{};
 
@@ -4627,7 +4642,7 @@ struct CachedPipelineTestItem {
     std::pair<std::uint32_t, std::uint32_t>& batch_range() noexcept { return batch_range_value; }
     const phase::PhaseItemExtraIndex& extra_index() const noexcept { return m_extra_index; }
     phase::PhaseItemExtraIndex& extra_index() noexcept { return m_extra_index; }
-    CachedPipelineId cached_pipeline() const { return m_pipeline; }
+    CachedRenderPipelineId cached_pipeline() const { return CachedRenderPipelineId{m_pipeline}; }
 };
 static_assert(epix::render::phase::CachedRenderPipelinePhaseItem<CachedPipelineTestItem>);
 
@@ -4674,7 +4689,7 @@ TEST(SetItemPipeline, SkipsOnPipelineMiss) {
 
     CachedPipelineTestItem item;
     item.m_entity   = epix::ecs::Entity::from_index(1);
-    item.m_pipeline = CachedPipelineId{42u};  // uncached
+    item.m_pipeline = CachedRenderPipelineId{42u};  // uncached
 
     // `SetItemPipeline` is a tag type now: its state and `render` live in the
     // `RenderCommand<C, P>` specialisation, which is what the command sequence

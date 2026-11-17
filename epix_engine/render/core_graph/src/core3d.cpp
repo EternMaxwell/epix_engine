@@ -572,7 +572,7 @@ namespace {
 /** @brief Everything the prepass skybox draw needs, gathered from one view.
  *  Bevy's prepass node carries these as query items (`prepass/node.rs:215-235`). */
 struct SkyboxPrepassDraw {
-    ::epix::render::CachedPipelineId pipeline_id;
+    ::epix::render::CachedRenderPipelineId pipeline_id;
     wgpu::BindGroup bind_group;
     /** @brief This view's `ViewUniform` entry offset (the first dynamic offset). */
     std::uint32_t view_uniform_offset = 0;

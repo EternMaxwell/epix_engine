@@ -44,7 +44,7 @@ struct ScreenshotState {
         glm::uvec2 size{};
         wgpu::TextureFormat format = wgpu::TextureFormat::eUndefined;
         bool restore_output        = false;
-        CachedPipelineId pipeline_id;
+        CachedRenderPipelineId pipeline_id;
         // Bevy caches both of these in `ScreenshotPreparedState` when the capture
         // is prepared (`screenshot.rs:108-114`, `:356-400`): the transfer buffer is
         // a dedicated `screenshot-transfer-buffer`, not one taken from the readback
@@ -351,7 +351,7 @@ static void prepare_screenshots(ResMut<ScreenshotState> state,
         const auto temporary_view = temporary.createView();
         attachments->attachments.insert_or_assign(target->identity(),
                                                   view::OutputColorAttachment::create(temporary_view, format));
-        const CachedPipelineId pipeline_id = blit_pipelines->specialize(*pipeline_server, *blit_pipeline, format);
+        const CachedRenderPipelineId pipeline_id = blit_pipelines->specialize(*pipeline_server, *blit_pipeline, format);
         // Bevy allocates the transfer buffer here, per screenshot and dedicated to
         // it (`screenshot-transfer-buffer`, screenshot.rs:377-382), and caches it
         // together with the bind group the blit needs, so submission only records

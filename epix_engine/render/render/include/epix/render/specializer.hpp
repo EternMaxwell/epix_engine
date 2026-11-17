@@ -119,12 +119,12 @@ struct Variants {
 template <>
 struct Specializable<RenderPipeline> {
     using Descriptor = RenderPipelineDescriptor;
-    using CachedId   = CachedPipelineId;
+    using CachedId   = CachedRenderPipelineId;
 
-    CachedPipelineId queue(PipelineServer& server, RenderPipelineDescriptor descriptor) const {
+    CachedRenderPipelineId queue(PipelineServer& server, RenderPipelineDescriptor descriptor) const {
         return server.queue_render_pipeline(std::move(descriptor));
     }
-    const RenderPipelineDescriptor& get_descriptor(PipelineServer& server, CachedPipelineId id) const {
+    const RenderPipelineDescriptor& get_descriptor(PipelineServer& server, CachedRenderPipelineId id) const {
         auto descriptor = server.get_render_pipeline_descriptor(id);
         if (!descriptor) {
             throw std::runtime_error("Render pipeline descriptor not available");
@@ -137,12 +137,12 @@ struct Specializable<RenderPipeline> {
 template <>
 struct Specializable<ComputePipeline> {
     using Descriptor = ComputePipelineDescriptor;
-    using CachedId   = CachedPipelineId;
+    using CachedId   = CachedComputePipelineId;
 
-    CachedPipelineId queue(PipelineServer& server, ComputePipelineDescriptor descriptor) const {
+    CachedComputePipelineId queue(PipelineServer& server, ComputePipelineDescriptor descriptor) const {
         return server.queue_compute_pipeline(std::move(descriptor));
     }
-    const ComputePipelineDescriptor& get_descriptor(PipelineServer& server, CachedPipelineId id) const {
+    const ComputePipelineDescriptor& get_descriptor(PipelineServer& server, CachedComputePipelineId id) const {
         auto descriptor = server.get_compute_pipeline_descriptor(id);
         if (!descriptor) {
             throw std::runtime_error("Compute pipeline descriptor not available");

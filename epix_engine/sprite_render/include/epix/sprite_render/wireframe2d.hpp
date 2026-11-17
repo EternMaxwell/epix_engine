@@ -151,7 +151,7 @@ EPIX_EXPORT struct WireframeEntitySpecializationTicks {
  *  then the vertex and index slabs, exactly as Bevy derives `Ord` over them. */
 EPIX_EXPORT struct Wireframe2dBatchSetKey {
     /** @brief The cached render pipeline. */
-    render::CachedPipelineId pipeline;
+    render::CachedRenderPipelineId pipeline;
     /** @brief The wireframe material asset. */
     assets::UntypedAssetId asset_id;
     /** @brief The draw function. */
@@ -194,7 +194,7 @@ EPIX_EXPORT struct Wireframe2dPhaseItem {
      *  (`:186`). */
     render::phase::DrawFunctionId draw_function() const noexcept { return batch_set_key_value.draw_function; }
     /** @brief The pipeline also comes from the batch set key (`:214`). */
-    render::CachedPipelineId cached_pipeline() const noexcept { return batch_set_key_value.pipeline; }
+    render::CachedRenderPipelineId cached_pipeline() const noexcept { return render::CachedRenderPipelineId{batch_set_key_value.pipeline}; }
     const std::pair<std::uint32_t, std::uint32_t>& batch_range() const noexcept { return batch_range_value; }
     std::pair<std::uint32_t, std::uint32_t>& batch_range() noexcept { return batch_range_value; }
     const render::phase::PhaseItemExtraIndex& extra_index() const noexcept { return extra_index_value; }
@@ -276,7 +276,7 @@ namespace epix::sprite_render {
  *  maps to the tick it was specialized at and the pipeline id. */
 EPIX_EXPORT struct SpecializedWireframeViewPipelineCache {
     /** @brief Per-entity (tick, pipeline) pairs. */
-    render::sync_world::MainEntityHashMap<std::pair<ecs::Tick, render::CachedPipelineId>> map;
+    render::sync_world::MainEntityHashMap<std::pair<ecs::Tick, render::CachedRenderPipelineId>> map;
 };
 
 /** @brief Per-view specialized wireframe pipelines (Bevy

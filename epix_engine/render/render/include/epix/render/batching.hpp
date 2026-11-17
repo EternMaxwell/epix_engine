@@ -842,7 +842,7 @@ void batch_and_prepare_gpu_sorted_phase(
     bool enable_gpu_occlusion_culling,
     typename GetBatchData<Adapter>::Param& batch_param) {
     using CompareData = typename GetBatchData<Adapter>::CompareData;
-    using BatchMeta   = std::tuple<CachedPipelineId, phase::DrawFunctionId, CompareData>;
+    using BatchMeta   = std::tuple<CachedRenderPipelineId, phase::DrawFunctionId, CompareData>;
     struct ActiveBatch {
         std::size_t phase_item_start = 0;
         std::uint32_t instance_start = 0;
@@ -933,7 +933,7 @@ void batch_and_prepare_gpu_sorted_render_phase(
  * one draw (Bevy `BatchMeta`). */
 template <typename CompareData>
 struct CpuBatchMeta {
-    CachedPipelineId pipeline;
+    CachedRenderPipelineId pipeline;
     phase::DrawFunctionId draw_function;
     std::optional<std::uint32_t> dynamic_offset;
     CompareData compare_data;

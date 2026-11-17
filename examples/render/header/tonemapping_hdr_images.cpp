@@ -98,7 +98,7 @@ constexpr std::array kTiles{
 };
 
 struct TonemappingComparisonPipelines {
-    std::array<render::CachedPipelineId, kTiles.size()> ids;
+    std::array<render::CachedRenderPipelineId, kTiles.size()> ids;
 };
 
 constexpr struct TonemappingComparisonNodeLabel {

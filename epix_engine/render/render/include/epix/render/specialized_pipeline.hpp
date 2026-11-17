@@ -46,14 +46,16 @@ template <typename S>
     requires SpecializedRenderPipeline<S>
 struct SpecializedRenderPipelines {
     /** @brief Cached pipeline ids keyed by specialization key. */
-    std::unordered_map<typename S::Key, CachedPipelineId> cache;
+    std::unordered_map<typename S::Key, CachedRenderPipelineId> cache;
 
     /** @brief Get the cached pipeline for `key`, queueing a new pipeline if absent. */
-    CachedPipelineId specialize(const PipelineServer& server, const S& specialized_pipeline, typename S::Key key) {
+    CachedRenderPipelineId specialize(const PipelineServer& server,
+                                      const S& specialized_pipeline,
+                                      typename S::Key key) {
         if (auto it = cache.find(key); it != cache.end()) {
             return it->second;
         }
-        CachedPipelineId id = server.queue_render_pipeline(specialized_pipeline.specialize(key));
+        CachedRenderPipelineId id = server.queue_render_pipeline(specialized_pipeline.specialize(key));
         cache.emplace(std::move(key), id);
         return id;
     }
@@ -78,13 +80,15 @@ template <typename S>
     requires SpecializedComputePipeline<S>
 struct SpecializedComputePipelines {
     /** @brief Cached pipeline ids keyed by specialization key. */
-    std::unordered_map<typename S::Key, CachedPipelineId> cache;
+    std::unordered_map<typename S::Key, CachedComputePipelineId> cache;
 
-    CachedPipelineId specialize(const PipelineServer& server, const S& specialized_pipeline, typename S::Key key) {
+    CachedComputePipelineId specialize(const PipelineServer& server,
+                                       const S& specialized_pipeline,
+                                       typename S::Key key) {
         if (auto it = cache.find(key); it != cache.end()) {
             return it->second;
         }
-        CachedPipelineId id = server.queue_compute_pipeline(specialized_pipeline.specialize(key));
+        CachedComputePipelineId id = server.queue_compute_pipeline(specialized_pipeline.specialize(key));
         cache.emplace(std::move(key), id);
         return id;
     }
@@ -147,9 +151,10 @@ struct SpecializedMeshPipelines {
     };
 
     /** @brief Fast path: interned mesh layout plus key to pipeline id. */
-    std::unordered_map<MeshLayoutKey, CachedPipelineId, MeshLayoutKeyHash> mesh_layout_cache;
+    std::unordered_map<MeshLayoutKey, CachedRenderPipelineId, MeshLayoutKeyHash> mesh_layout_cache;
     /** @brief Deduplicating path: final vertex layout plus key to pipeline id. */
-    std::unordered_map<::epix::mesh::VertexBufferLayout, std::unordered_map<typename S::Key, CachedPipelineId>>
+    std::unordered_map<::epix::mesh::VertexBufferLayout,
+                       std::unordered_map<typename S::Key, CachedRenderPipelineId>>
         vertex_layout_cache;
     /**
      * @brief Get or create the specialized pipeline for `key` and `layout`.
@@ -164,7 +169,7 @@ struct SpecializedMeshPipelines {
         const ::epix::mesh::MeshVertexBufferLayoutRef& layout) {
         const MeshLayoutKey cache_key{.layout = layout, .key = key};
         if (auto it = mesh_layout_cache.find(cache_key); it != mesh_layout_cache.end()) {
-            return CachedRenderPipelineId{it->second.get()};
+            return it->second;
         }
 
         auto descriptor = specialized_pipeline.specialize(std::move(key), layout);
@@ -182,7 +187,7 @@ struct SpecializedMeshPipelines {
             throw std::logic_error("A specialized mesh pipeline must produce one vertex buffer.");
         }
         auto [layout_map, _]   = vertex_layout_cache.try_emplace(descriptor->vertex.buffers.front());
-        auto [entry, inserted] = layout_map->second.try_emplace(cache_key.key, CachedPipelineId{});
+        auto [entry, inserted] = layout_map->second.try_emplace(cache_key.key, CachedRenderPipelineId{});
         if (!inserted) {
 #ifndef NDEBUG
             if (const auto cached_descriptor = server.get_render_pipeline_descriptor(entry->second);
@@ -196,12 +201,12 @@ struct SpecializedMeshPipelines {
             }
 #endif
             mesh_layout_cache.emplace(std::move(cache_key), entry->second);
-            return CachedRenderPipelineId{entry->second.get()};
+            return entry->second;
         }
-        const CachedPipelineId id = server.queue_render_pipeline(std::move(*descriptor));
+        const CachedRenderPipelineId id = server.queue_render_pipeline(std::move(*descriptor));
         entry->second             = id;
         mesh_layout_cache.emplace(std::move(cache_key), id);
-        return CachedRenderPipelineId{id.get()};
+        return id;
     }
 };
 

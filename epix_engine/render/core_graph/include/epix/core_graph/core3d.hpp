@@ -200,7 +200,7 @@ EPIX_EXPORT enum class Node3d {
  * duplicating it. */
 EPIX_EXPORT struct OpaqueNoLightmap3dBatchSetKey {
     /** @brief The identifier of the render pipeline. */
-    render::CachedPipelineId pipeline_id;
+    render::CachedRenderPipelineId pipeline_id;
     /** @brief The function used to draw. */
     render::phase::DrawFunctionId draw_func;
     /** @brief The ID of a bind group specific to the material instance. */
@@ -230,7 +230,7 @@ EPIX_EXPORT struct OpaqueNoLightmap3dBinKey {
  * `core_3d/mod.rs:272`). */
 EPIX_EXPORT struct Opaque3dBatchSetKey {
     /** @brief The identifier of the render pipeline. */
-    render::CachedPipelineId pipeline_id;
+    render::CachedRenderPipelineId pipeline_id;
     /** @brief The function used to draw. */
     render::phase::DrawFunctionId draw_func;
     /** @brief The ID of a bind group specific to the material instance. */
@@ -269,7 +269,7 @@ EPIX_EXPORT struct Opaque3d {
     ecs::Entity entity() const noexcept { return representative_entity.first; }
     render::sync_world::MainEntity main_entity() const noexcept { return representative_entity.second; }
     render::phase::DrawFunctionId draw_function() const noexcept { return batch_set_key_value.draw_func; }
-    render::CachedPipelineId cached_pipeline() const noexcept { return batch_set_key_value.pipeline_id; }
+    render::CachedRenderPipelineId cached_pipeline() const noexcept { return render::CachedRenderPipelineId{batch_set_key_value.pipeline_id}; }
     const std::pair<std::uint32_t, std::uint32_t>& batch_range() const noexcept { return batch_range_value; }
     std::pair<std::uint32_t, std::uint32_t>& batch_range() noexcept { return batch_range_value; }
     const render::phase::PhaseItemExtraIndex& extra_index() const noexcept { return extra_index_value; }
@@ -300,7 +300,7 @@ EPIX_EXPORT struct AlphaMask3d {
     ecs::Entity entity() const noexcept { return representative_entity.first; }
     render::sync_world::MainEntity main_entity() const noexcept { return representative_entity.second; }
     render::phase::DrawFunctionId draw_function() const noexcept { return batch_set_key_value.draw_func; }
-    render::CachedPipelineId cached_pipeline() const noexcept { return batch_set_key_value.pipeline_id; }
+    render::CachedRenderPipelineId cached_pipeline() const noexcept { return render::CachedRenderPipelineId{batch_set_key_value.pipeline_id}; }
     const std::pair<std::uint32_t, std::uint32_t>& batch_range() const noexcept { return batch_range_value; }
     std::pair<std::uint32_t, std::uint32_t>& batch_range() noexcept { return batch_range_value; }
     const render::phase::PhaseItemExtraIndex& extra_index() const noexcept { return extra_index_value; }
@@ -332,7 +332,7 @@ EPIX_EXPORT struct Opaque3dPrepass {
     ecs::Entity entity() const noexcept { return representative_entity.first; }
     render::sync_world::MainEntity main_entity() const noexcept { return representative_entity.second; }
     render::phase::DrawFunctionId draw_function() const noexcept { return batch_set_key_value.draw_func; }
-    render::CachedPipelineId cached_pipeline() const noexcept { return batch_set_key_value.pipeline_id; }
+    render::CachedRenderPipelineId cached_pipeline() const noexcept { return render::CachedRenderPipelineId{batch_set_key_value.pipeline_id}; }
     const std::pair<std::uint32_t, std::uint32_t>& batch_range() const noexcept { return batch_range_value; }
     std::pair<std::uint32_t, std::uint32_t>& batch_range() noexcept { return batch_range_value; }
     const render::phase::PhaseItemExtraIndex& extra_index() const noexcept { return extra_index_value; }
@@ -363,7 +363,7 @@ EPIX_EXPORT struct AlphaMask3dPrepass {
     ecs::Entity entity() const noexcept { return representative_entity.first; }
     render::sync_world::MainEntity main_entity() const noexcept { return representative_entity.second; }
     render::phase::DrawFunctionId draw_function() const noexcept { return batch_set_key_value.draw_func; }
-    render::CachedPipelineId cached_pipeline() const noexcept { return batch_set_key_value.pipeline_id; }
+    render::CachedRenderPipelineId cached_pipeline() const noexcept { return render::CachedRenderPipelineId{batch_set_key_value.pipeline_id}; }
     const std::pair<std::uint32_t, std::uint32_t>& batch_range() const noexcept { return batch_range_value; }
     std::pair<std::uint32_t, std::uint32_t>& batch_range() noexcept { return batch_range_value; }
     const render::phase::PhaseItemExtraIndex& extra_index() const noexcept { return extra_index_value; }
@@ -411,7 +411,7 @@ EPIX_EXPORT struct Opaque3dDeferred {
     ecs::Entity entity() const noexcept { return representative_entity.first; }
     render::sync_world::MainEntity main_entity() const noexcept { return representative_entity.second; }
     render::phase::DrawFunctionId draw_function() const noexcept { return batch_set_key_value.draw_func; }
-    render::CachedPipelineId cached_pipeline() const noexcept { return batch_set_key_value.pipeline_id; }
+    render::CachedRenderPipelineId cached_pipeline() const noexcept { return render::CachedRenderPipelineId{batch_set_key_value.pipeline_id}; }
     const std::pair<std::uint32_t, std::uint32_t>& batch_range() const noexcept { return batch_range_value; }
     std::pair<std::uint32_t, std::uint32_t>& batch_range() noexcept { return batch_range_value; }
     const render::phase::PhaseItemExtraIndex& extra_index() const noexcept { return extra_index_value; }
@@ -442,7 +442,7 @@ EPIX_EXPORT struct AlphaMask3dDeferred {
     ecs::Entity entity() const noexcept { return representative_entity.first; }
     render::sync_world::MainEntity main_entity() const noexcept { return representative_entity.second; }
     render::phase::DrawFunctionId draw_function() const noexcept { return batch_set_key_value.draw_func; }
-    render::CachedPipelineId cached_pipeline() const noexcept { return batch_set_key_value.pipeline_id; }
+    render::CachedRenderPipelineId cached_pipeline() const noexcept { return render::CachedRenderPipelineId{batch_set_key_value.pipeline_id}; }
     const std::pair<std::uint32_t, std::uint32_t>& batch_range() const noexcept { return batch_range_value; }
     std::pair<std::uint32_t, std::uint32_t>& batch_range() noexcept { return batch_range_value; }
     const render::phase::PhaseItemExtraIndex& extra_index() const noexcept { return extra_index_value; }
@@ -475,7 +475,7 @@ EPIX_EXPORT struct Transmissive3d {
     /** @brief View-space distance from the camera. */
     float distance;
     /** @brief Cached render pipeline ID. */
-    render::CachedPipelineId pipeline_id;
+    render::CachedRenderPipelineId pipeline_id;
     /** @brief The render entity and its main-world entity. */
     std::pair<ecs::Entity, render::sync_world::MainEntity> entity_value;
     /** @brief Draw function ID for rendering this item. */
@@ -499,7 +499,7 @@ EPIX_EXPORT struct Transmissive3d {
                          [](const Transmissive3d& a, const Transmissive3d& b) { return a.sort_key() < b.sort_key(); });
     }
     render::phase::DrawFunctionId draw_function() const noexcept { return draw_func; }
-    render::CachedPipelineId cached_pipeline() const noexcept { return pipeline_id; }
+    render::CachedRenderPipelineId cached_pipeline() const noexcept { return render::CachedRenderPipelineId{pipeline_id}; }
     bool indexed() const noexcept { return indexed_value; }
     const std::pair<std::uint32_t, std::uint32_t>& batch_range() const noexcept { return batch_range_value; }
     std::pair<std::uint32_t, std::uint32_t>& batch_range() noexcept { return batch_range_value; }
@@ -516,7 +516,7 @@ EPIX_EXPORT struct Transparent3d {
     /** @brief View-space distance from the camera. */
     float distance;
     /** @brief Cached render pipeline ID. */
-    render::CachedPipelineId pipeline_id;
+    render::CachedRenderPipelineId pipeline_id;
     /** @brief The render entity and its main-world entity. */
     std::pair<ecs::Entity, render::sync_world::MainEntity> entity_value;
     /** @brief Draw function ID for rendering this item. */
@@ -540,7 +540,7 @@ EPIX_EXPORT struct Transparent3d {
                          [](const Transparent3d& a, const Transparent3d& b) { return a.sort_key() < b.sort_key(); });
     }
     render::phase::DrawFunctionId draw_function() const noexcept { return draw_func; }
-    render::CachedPipelineId cached_pipeline() const noexcept { return pipeline_id; }
+    render::CachedRenderPipelineId cached_pipeline() const noexcept { return render::CachedRenderPipelineId{pipeline_id}; }
     bool indexed() const noexcept { return indexed_value; }
     const std::pair<std::uint32_t, std::uint32_t>& batch_range() const noexcept { return batch_range_value; }
     std::pair<std::uint32_t, std::uint32_t>& batch_range() noexcept { return batch_range_value; }
@@ -642,7 +642,7 @@ EPIX_EXPORT struct DeferredLightingIdDepthTexture {
  * during render startup and the node only waits for it. */
 EPIX_EXPORT struct CopyDeferredLightingIdPipeline {
     render::BindGroupLayoutDescriptor layout;
-    render::CachedPipelineId pipeline_id = render::INVALID_RENDER_PIPELINE_ID;
+    render::CachedRenderPipelineId pipeline_id = render::INVALID_RENDER_PIPELINE_ID;
 };
 
 /** @brief Writes each view's `deferred_lighting_pass_id` texture into the depth
@@ -883,7 +883,7 @@ EPIX_EXPORT EPIX_API void prepare_prepass_textures(
 template <>
 struct std::hash<epix::core_graph::core_3d::OpaqueNoLightmap3dBatchSetKey> {
     std::size_t operator()(const epix::core_graph::core_3d::OpaqueNoLightmap3dBatchSetKey& key) const noexcept {
-        std::size_t hash   = std::hash<epix::render::CachedPipelineId>{}(key.pipeline_id);
+        std::size_t hash   = std::hash<epix::render::CachedRenderPipelineId>{}(key.pipeline_id);
         const auto combine = [&hash](std::size_t value) { hash ^= value + 0x9e3779b9 + (hash << 6) + (hash >> 2); };
         combine(std::hash<epix::render::phase::DrawFunctionId>{}(key.draw_func));
         if (key.material_bind_group_index) combine(std::hash<std::uint32_t>{}(*key.material_bind_group_index));
@@ -903,7 +903,7 @@ struct std::hash<epix::core_graph::core_3d::OpaqueNoLightmap3dBinKey> {
 template <>
 struct std::hash<epix::core_graph::core_3d::Opaque3dBatchSetKey> {
     std::size_t operator()(const epix::core_graph::core_3d::Opaque3dBatchSetKey& key) const noexcept {
-        std::size_t hash   = std::hash<epix::render::CachedPipelineId>{}(key.pipeline_id);
+        std::size_t hash   = std::hash<epix::render::CachedRenderPipelineId>{}(key.pipeline_id);
         const auto combine = [&hash](std::size_t value) { hash ^= value + 0x9e3779b9 + (hash << 6) + (hash >> 2); };
         combine(std::hash<epix::render::phase::DrawFunctionId>{}(key.draw_func));
         if (key.material_bind_group_index) combine(std::hash<std::uint32_t>{}(*key.material_bind_group_index));

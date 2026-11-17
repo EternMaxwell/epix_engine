@@ -18,7 +18,7 @@ constexpr auto k_recoverable_shader_error_log_timeout            = std::chrono::
 constexpr std::size_t k_recoverable_shader_error_log_retry_count = 120;
 
 void note_recoverable_shader_error(PipelineStateRecoverableShaderError& state,
-                                   CachedPipelineId id,
+                                   shader::CachedPipelineId id,
                                    std::string_view pipeline_name) {
     if (state.logged) {
         return;
@@ -131,34 +131,41 @@ wgpu::BindGroupLayout PipelineServer::get_bind_group_layout(const BindGroupLayou
     return bind_group_layout_cache->lock()->get(device, descriptor);
 }
 
-auto PipelineServer::get_pipeline_state(CachedPipelineId id) const noexcept
+auto PipelineServer::get_render_pipeline_state(CachedRenderPipelineId id) const noexcept
     -> std::optional<std::reference_wrapper<const CachedPipelineState>> {
     if (pipelines.size() <= id.get()) {
         return std::nullopt;
     }
-    return std::cref(pipelines[id].state);
+    return std::cref(pipelines[id.get()].state);
 }
-auto PipelineServer::get_render_pipeline_descriptor(CachedPipelineId id) const noexcept
+auto PipelineServer::get_compute_pipeline_state(CachedComputePipelineId id) const noexcept
+    -> std::optional<std::reference_wrapper<const CachedPipelineState>> {
+    if (pipelines.size() <= id.get()) {
+        return std::nullopt;
+    }
+    return std::cref(pipelines[id.get()].state);
+}
+auto PipelineServer::get_render_pipeline_descriptor(CachedRenderPipelineId id) const noexcept
     -> std::optional<std::reference_wrapper<const RenderPipelineDescriptor>> {
     if (pipelines.size() <= id.get()) {
         return std::nullopt;
     }
-    if (std::holds_alternative<RenderPipelineDescriptor>(pipelines[id].descriptor)) {
-        return std::cref(std::get<RenderPipelineDescriptor>(pipelines[id].descriptor));
+    if (std::holds_alternative<RenderPipelineDescriptor>(pipelines[id.get()].descriptor)) {
+        return std::cref(std::get<RenderPipelineDescriptor>(pipelines[id.get()].descriptor));
     }
     return std::nullopt;
 }
-auto PipelineServer::get_compute_pipeline_descriptor(CachedPipelineId id) const noexcept
+auto PipelineServer::get_compute_pipeline_descriptor(CachedComputePipelineId id) const noexcept
     -> std::optional<std::reference_wrapper<const ComputePipelineDescriptor>> {
     if (pipelines.size() <= id.get()) {
         return std::nullopt;
     }
-    if (std::holds_alternative<ComputePipelineDescriptor>(pipelines[id].descriptor)) {
-        return std::cref(std::get<ComputePipelineDescriptor>(pipelines[id].descriptor));
+    if (std::holds_alternative<ComputePipelineDescriptor>(pipelines[id.get()].descriptor)) {
+        return std::cref(std::get<ComputePipelineDescriptor>(pipelines[id.get()].descriptor));
     }
     return std::nullopt;
 }
-auto PipelineServer::get_render_pipeline(CachedPipelineId id) const noexcept
+auto PipelineServer::get_render_pipeline(CachedRenderPipelineId id) const noexcept
     -> std::expected<std::reference_wrapper<const RenderPipeline>, GetPipelineError> {
     if (pipelines.size() <= id.get()) {
         if (new_pipelines.lock()->size() > (id.get() - pipelines.size())) {
@@ -166,7 +173,7 @@ auto PipelineServer::get_render_pipeline(CachedPipelineId id) const noexcept
         }
         return std::unexpected(GetPipelineInvalidId{});
     }
-    const auto& state = pipelines[id].state;
+    const auto& state = pipelines[id.get()].state;
     if (std::holds_alternative<Pipeline>(state)) {
         const Pipeline& pipeline = std::get<Pipeline>(state);
         if (std::holds_alternative<RenderPipeline>(pipeline)) {
@@ -179,7 +186,7 @@ auto PipelineServer::get_render_pipeline(CachedPipelineId id) const noexcept
     }
     return std::unexpected(GetPipelineNotReady{});
 }
-auto PipelineServer::get_compute_pipeline(CachedPipelineId id) const noexcept
+auto PipelineServer::get_compute_pipeline(CachedComputePipelineId id) const noexcept
     -> std::expected<std::reference_wrapper<const ComputePipeline>, GetPipelineError> {
     if (pipelines.size() <= id.get()) {
         if (new_pipelines.lock()->size() > (id.get() - pipelines.size())) {
@@ -187,7 +194,7 @@ auto PipelineServer::get_compute_pipeline(CachedPipelineId id) const noexcept
         }
         return std::unexpected(GetPipelineInvalidId{});
     }
-    const auto& state = pipelines[id].state;
+    const auto& state = pipelines[id.get()].state;
     if (std::holds_alternative<Pipeline>(state)) {
         const Pipeline& pipeline = std::get<Pipeline>(state);
         if (std::holds_alternative<ComputePipeline>(pipeline)) {
@@ -200,19 +207,19 @@ auto PipelineServer::get_compute_pipeline(CachedPipelineId id) const noexcept
     }
     return std::unexpected(GetPipelineNotReady{});
 }
-CachedPipelineId PipelineServer::queue_render_pipeline(RenderPipelineDescriptor descriptor) const {
+CachedRenderPipelineId PipelineServer::queue_render_pipeline(RenderPipelineDescriptor descriptor) const {
     auto queued_pipelines = new_pipelines.lock();
-    CachedPipelineId id   = static_cast<CachedPipelineId>(pipelines.size() + queued_pipelines->size());
+    CachedRenderPipelineId id{static_cast<std::uint64_t>(pipelines.size() + queued_pipelines->size())};
     queued_pipelines->push_back(CachedPipeline{std::move(descriptor), PipelineStateQueued{}});
     return id;
 }
-CachedPipelineId PipelineServer::queue_compute_pipeline(ComputePipelineDescriptor descriptor) const {
+CachedComputePipelineId PipelineServer::queue_compute_pipeline(ComputePipelineDescriptor descriptor) const {
     auto queued_pipelines = new_pipelines.lock();
-    CachedPipelineId id   = static_cast<CachedPipelineId>(pipelines.size() + queued_pipelines->size());
+    CachedComputePipelineId id{static_cast<std::uint64_t>(pipelines.size() + queued_pipelines->size())};
     queued_pipelines->push_back(CachedPipeline{std::move(descriptor), PipelineStateQueued{}});
     return id;
 }
-void PipelineServer::block_on_render_pipeline(CachedPipelineId id) {
+void PipelineServer::block_on_render_pipeline(CachedRenderPipelineId id) {
     // Match PipelineCache: only an id that has not yet entered the processed
     // vector requires a queue pass; only a creating task is synchronously
     // joined. This is safe because this resource has one owning world.
@@ -222,7 +229,7 @@ void PipelineServer::block_on_render_pipeline(CachedPipelineId id) {
     if (pipelines.size() <= id.get()) {
         return;
     }
-    auto& state = pipelines[id].state;
+    auto& state = pipelines[id.get()].state;
     if (auto* creating = std::get_if<PipelineStateCreating>(&state)) {
         auto result = creating->get();
         state       = result ? CachedPipelineState{std::move(*result)} : CachedPipelineState{std::move(result.error())};
@@ -237,7 +244,7 @@ void PipelineServer::set_shader(assets::AssetId<Shader> id, Shader shader) {
                   shader.path.string());
     auto shader_cache       = this->shader_cache->lock();
     auto affected_pipelines = shader_cache->set_shader(id, std::move(shader));
-    for (CachedPipelineId pipeline_id : affected_pipelines) {
+    for (shader::CachedPipelineId pipeline_id : affected_pipelines) {
         pipelines[pipeline_id].state = PipelineStateQueued{};
         waiting_pipelines_.insert(pipeline_id);
     }
@@ -246,7 +253,7 @@ void PipelineServer::remove_shader(assets::AssetId<Shader> id) {
     spdlog::debug("[render.pipeline] Removing shader '{}'.", assets::UntypedAssetId(id));
     auto shader_cache       = this->shader_cache->lock();
     auto affected_pipelines = shader_cache->remove(id);
-    for (CachedPipelineId pipeline_id : affected_pipelines) {
+    for (shader::CachedPipelineId pipeline_id : affected_pipelines) {
         pipelines[pipeline_id].state = PipelineStateQueued{};
         waiting_pipelines_.insert(pipeline_id);
     }
@@ -260,7 +267,7 @@ void PipelineServer::process_queue() {
             spdlog::debug("[render.pipeline] Processing {} new pipelines.", queued_pipelines.size());
         }
         for (auto&& pipeline : queued_pipelines) {
-            CachedPipelineId id = static_cast<CachedPipelineId>(pipelines.size());
+            shader::CachedPipelineId id = static_cast<shader::CachedPipelineId>(pipelines.size());
             pipelines.push_back(std::move(pipeline));
             waiting_pipelines.insert(id);
         }
@@ -271,7 +278,7 @@ void PipelineServer::process_queue() {
     }
 }
 
-void PipelineServer::process_pipeline(CachedPipeline& cached_pipeline, CachedPipelineId id) {
+void PipelineServer::process_pipeline(CachedPipeline& cached_pipeline, shader::CachedPipelineId id) {
     auto schedule_creation = [&](auto task) {
         if (synchronous_pipeline_compilation) {
             auto result           = task();

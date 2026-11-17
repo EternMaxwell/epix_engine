@@ -59,7 +59,7 @@ epix::assets::Handle<epix::sprite_render::Wireframe2dMaterial> get_wireframe_mat
 
 std::size_t std::hash<epix::sprite_render::Wireframe2dBatchSetKey>::operator()(
     const epix::sprite_render::Wireframe2dBatchSetKey& key) const noexcept {
-    std::size_t hash   = std::hash<epix::render::CachedPipelineId>{}(key.pipeline);
+    std::size_t hash   = std::hash<epix::render::CachedRenderPipelineId>{}(key.pipeline);
     const auto combine = [&hash](std::size_t value) { hash ^= value + 0x9e3779b9 + (hash << 6) + (hash >> 2); };
     combine(std::hash<epix::assets::UntypedAssetId>{}(key.asset_id));
     combine(std::hash<epix::render::phase::DrawFunctionId>{}(key.draw_function));

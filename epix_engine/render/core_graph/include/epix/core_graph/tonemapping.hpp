@@ -112,7 +112,7 @@ EPIX_EXPORT struct EPIX_API TonemappingPipeline {
 /** @brief Per-view selected tonemapping pipeline (Bevy
  * `ViewTonemappingPipeline`). */
 EPIX_EXPORT struct ViewTonemappingPipeline {
-    render::CachedPipelineId pipeline_id;
+    render::CachedRenderPipelineId pipeline_id;
 };
 
 /** @brief Resolve the method's LUT texture and sampler, falling back to the

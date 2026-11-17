@@ -74,7 +74,7 @@ EPIX_EXPORT struct Transparent2D {
     /** @brief View-space depth used as the sort key (Bevy `Transparent2d::sort_key`). */
     float depth;
     /** @brief Cached render pipeline ID. */
-    render::CachedPipelineId pipeline_id;
+    render::CachedRenderPipelineId pipeline_id;
     /** @brief Draw function ID for rendering this item. */
     render::phase::DrawFunctionId draw_func;
     /** @brief Instance range covered by this item's batch (Bevy batch_range:
@@ -103,7 +103,7 @@ EPIX_EXPORT struct Transparent2D {
                          [](const Transparent2D& a, const Transparent2D& b) { return a.sort_key() < b.sort_key(); });
     }
     render::phase::DrawFunctionId draw_function() const noexcept { return draw_func; }
-    render::CachedPipelineId cached_pipeline() const noexcept { return pipeline_id; }
+    render::CachedRenderPipelineId cached_pipeline() const noexcept { return render::CachedRenderPipelineId{pipeline_id}; }
     bool indexed() const noexcept { return indexed_value; }
     const std::pair<std::uint32_t, std::uint32_t>& batch_range() const noexcept { return batch_range_value; }
     std::pair<std::uint32_t, std::uint32_t>& batch_range() noexcept { return batch_range_value; }
@@ -126,7 +126,7 @@ EPIX_EXPORT struct BatchSetKey2D {
  * Direct wgpu has no `BindGroupId`; image/material asset identity is the
  * stable Epix equivalent used for the material-bind-group key. */
 EPIX_EXPORT struct Opaque2DBinKey {
-    render::CachedPipelineId pipeline_id;
+    render::CachedRenderPipelineId pipeline_id;
     render::phase::DrawFunctionId draw_func;
     assets::UntypedAssetId asset_id;
     std::optional<assets::UntypedAssetId> material_bind_group_id;
@@ -136,7 +136,7 @@ EPIX_EXPORT struct Opaque2DBinKey {
 /** @brief Bin key for alpha-masked Core2D meshes. Kept distinct from
  * Opaque2DBinKey exactly as Bevy keeps the two phase types distinct. */
 EPIX_EXPORT struct AlphaMask2DBinKey {
-    render::CachedPipelineId pipeline_id;
+    render::CachedRenderPipelineId pipeline_id;
     render::phase::DrawFunctionId draw_func;
     assets::UntypedAssetId asset_id;
     std::optional<assets::UntypedAssetId> material_bind_group_id;
@@ -154,7 +154,7 @@ EPIX_EXPORT struct Opaque2D {
     ecs::Entity entity() const noexcept { return representative_entity.first; }
     render::sync_world::MainEntity main_entity() const noexcept { return representative_entity.second; }
     render::phase::DrawFunctionId draw_function() const noexcept { return bin_key_value.draw_func; }
-    render::CachedPipelineId cached_pipeline() const noexcept { return bin_key_value.pipeline_id; }
+    render::CachedRenderPipelineId cached_pipeline() const noexcept { return render::CachedRenderPipelineId{bin_key_value.pipeline_id}; }
     const std::pair<std::uint32_t, std::uint32_t>& batch_range() const noexcept { return batch_range_value; }
     std::pair<std::uint32_t, std::uint32_t>& batch_range() noexcept { return batch_range_value; }
     const render::phase::PhaseItemExtraIndex& extra_index() const noexcept { return extra_index_value; }
@@ -184,7 +184,7 @@ EPIX_EXPORT struct AlphaMask2D {
     ecs::Entity entity() const noexcept { return representative_entity.first; }
     render::sync_world::MainEntity main_entity() const noexcept { return representative_entity.second; }
     render::phase::DrawFunctionId draw_function() const noexcept { return bin_key_value.draw_func; }
-    render::CachedPipelineId cached_pipeline() const noexcept { return bin_key_value.pipeline_id; }
+    render::CachedRenderPipelineId cached_pipeline() const noexcept { return render::CachedRenderPipelineId{bin_key_value.pipeline_id}; }
     const std::pair<std::uint32_t, std::uint32_t>& batch_range() const noexcept { return batch_range_value; }
     std::pair<std::uint32_t, std::uint32_t>& batch_range() noexcept { return batch_range_value; }
     const render::phase::PhaseItemExtraIndex& extra_index() const noexcept { return extra_index_value; }
@@ -275,7 +275,7 @@ struct std::hash<epix::core_graph::core_2d::BatchSetKey2D> {
 
 template <typename Key>
 inline std::size_t epix_core2d_bin_key_hash(const Key& key) noexcept {
-    std::size_t hash   = std::hash<epix::render::CachedPipelineId>{}(key.pipeline_id);
+    std::size_t hash   = std::hash<epix::render::CachedRenderPipelineId>{}(key.pipeline_id);
     const auto combine = [&hash](std::size_t value) { hash ^= value + 0x9e3779b9 + (hash << 6) + (hash >> 2); };
     combine(std::hash<epix::render::phase::DrawFunctionId>{}(key.draw_func));
     combine(std::hash<epix::assets::UntypedAssetId>{}(key.asset_id));

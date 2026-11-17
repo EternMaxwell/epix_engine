@@ -16,7 +16,7 @@ namespace epix::core_graph {
 
 /** @brief Per-view selected output pipeline (Bevy `ViewUpscalingPipeline`). */
 EPIX_EXPORT struct ViewUpscalingPipeline {
-    render::CachedPipelineId pipeline_id;
+    render::CachedRenderPipelineId pipeline_id;
 };
 
 /** @brief Typed output-copy render-graph node (Bevy `UpscalingNode`). */

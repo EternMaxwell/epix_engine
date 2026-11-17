@@ -29,7 +29,7 @@ struct Item {
     // this visual-test phase item aggregate-initializable until it is populated
     // with the corresponding main-world entity below.
     render::sync_world::MainEntity main{Entity::PLACEHOLDER};
-    render::CachedPipelineId pipeline_id{};
+    render::CachedRenderPipelineId pipeline_id{};
     render::phase::DrawFunctionId draw_id{};
     std::pair<std::uint32_t, std::uint32_t> batch_range_value{0, 1};
     render::phase::PhaseItemExtraIndex extra{};
@@ -38,7 +38,7 @@ struct Item {
     render::sync_world::MainEntity main_entity() const noexcept { return main; }
     std::uint32_t sort_key() const noexcept { return render_entity.index; }
     render::phase::DrawFunctionId draw_function() const noexcept { return draw_id; }
-    render::CachedPipelineId cached_pipeline() const noexcept { return pipeline_id; }
+    render::CachedRenderPipelineId cached_pipeline() const noexcept { return render::CachedRenderPipelineId{pipeline_id}; }
     bool indexed() const noexcept { return false; }
     const std::pair<std::uint32_t, std::uint32_t>& batch_range() const noexcept { return batch_range_value; }
     std::pair<std::uint32_t, std::uint32_t>& batch_range() noexcept { return batch_range_value; }
@@ -242,7 +242,7 @@ struct SortedGeometryNode : render::graph::Node {
         for (std::uint32_t index = 0; index < 5; ++index) {
             phase.items.push_back({.render_entity = Entity::from_index(100 + index),
                                    .main          = render::sync_world::MainEntity{Entity::from_index(index)},
-                                   .pipeline_id   = render::CachedPipelineId{1},
+                                   .pipeline_id   = render::CachedRenderPipelineId{1},
                                    .draw_id       = draw_id});
         }
         render::batching::UntypedPhaseBatchedInstanceBuffers<std::uint32_t> phase_buffers;

@@ -143,8 +143,8 @@ void probe_material_shaders(
     for (const auto& [id, material] : materials->iter())
         spdlog::info("[material-shaders] Prepared material overrides={}", material.properties->shaders.size());
     for (std::size_t index = 0; index < pipelines->pipeline_count(); ++index) {
-        const render::CachedPipelineId id{index};
-        const auto state = pipelines->get_pipeline_state(id);
+        const render::CachedRenderPipelineId id{index};
+        const auto state = pipelines->get_render_pipeline_state(id);
         spdlog::info("[material-shaders] Pipeline {} state={} ready={}", index,
                      state ? state->get().index() : 99, pipelines->get_render_pipeline(id).has_value());
         if (state) {

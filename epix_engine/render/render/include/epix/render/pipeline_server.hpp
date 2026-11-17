@@ -40,14 +40,34 @@ struct LayoutCacheKey {
     std::vector<std::array<std::uint32_t, 3>> push_constant_ranges;
     bool operator==(const LayoutCacheKey&) const noexcept = default;
 };
-EPIX_EXPORT using CachedPipelineId = shader::CachedPipelineId;
-/** @brief Typed id for cached render pipelines (Bevy 'CachedRenderPipelineId'). */
-EPIX_EXPORT struct CachedRenderPipelineId : CachedPipelineId {
-    using CachedPipelineId::CachedPipelineId;
+/** @brief Strong render-pipeline cache id (Bevy's private tuple newtype).
+ *
+ * There is deliberately no implicit conversion to an integer or to the
+ * compute-pipeline id. */
+EPIX_EXPORT struct CachedRenderPipelineId {
+    using value_type = std::uint64_t;
+
+    constexpr CachedRenderPipelineId() noexcept = default;
+    explicit constexpr CachedRenderPipelineId(value_type value) noexcept : value_(value) {}
+    constexpr value_type get() const noexcept { return value_; }
+    friend constexpr bool operator==(const CachedRenderPipelineId&, const CachedRenderPipelineId&) noexcept = default;
+    friend constexpr auto operator<=>(const CachedRenderPipelineId&, const CachedRenderPipelineId&) noexcept = default;
+
+   private:
+    value_type value_ = 0;
 };
-/** @brief Typed id for cached compute pipelines (Bevy 'CachedComputePipelineId'). */
-EPIX_EXPORT struct CachedComputePipelineId : CachedPipelineId {
-    using CachedPipelineId::CachedPipelineId;
+/** @brief Strong compute-pipeline cache id (Bevy's private tuple newtype). */
+EPIX_EXPORT struct CachedComputePipelineId {
+    using value_type = std::uint64_t;
+
+    constexpr CachedComputePipelineId() noexcept = default;
+    explicit constexpr CachedComputePipelineId(value_type value) noexcept : value_(value) {}
+    constexpr value_type get() const noexcept { return value_; }
+    friend constexpr bool operator==(const CachedComputePipelineId&, const CachedComputePipelineId&) noexcept = default;
+    friend constexpr auto operator<=>(const CachedComputePipelineId&, const CachedComputePipelineId&) noexcept = default;
+
+   private:
+    value_type value_ = 0;
 };
 /** @brief Sentinel id for an invalid render pipeline (Bevy
  * CachedRenderPipelineId::INVALID = usize::MAX). */
@@ -188,8 +208,11 @@ EPIX_EXPORT struct EPIX_API PipelineServer {
 
     PipelineServer(wgpu::Device device, bool synchronous_pipeline_compilation = false);
 
-    /** @brief Get the current state of a cached pipeline by id. */
-    auto get_pipeline_state(CachedPipelineId id) const noexcept
+    /** @brief Get the current state of a cached render pipeline. */
+    auto get_render_pipeline_state(CachedRenderPipelineId id) const noexcept
+        -> std::optional<std::reference_wrapper<const CachedPipelineState>>;
+    /** @brief Get the current state of a cached compute pipeline. */
+    auto get_compute_pipeline_state(CachedComputePipelineId id) const noexcept
         -> std::optional<std::reference_wrapper<const CachedPipelineState>>;
     /** @brief Number of cached pipelines (Bevy pipelines().count()). */
     std::size_t pipeline_count() const noexcept { return pipelines.size(); }
@@ -200,24 +223,24 @@ EPIX_EXPORT struct EPIX_API PipelineServer {
      * `waiting_pipelines()`). The underlying set remains private. */
     auto waiting_pipelines() const noexcept { return std::views::all(waiting_pipelines_); }
     /** @brief Get the render pipeline descriptor for a cached pipeline. */
-    auto get_render_pipeline_descriptor(CachedPipelineId id) const noexcept
+    auto get_render_pipeline_descriptor(CachedRenderPipelineId id) const noexcept
         -> std::optional<std::reference_wrapper<const RenderPipelineDescriptor>>;
     /** @brief Get the compute pipeline descriptor for a cached pipeline. */
-    auto get_compute_pipeline_descriptor(CachedPipelineId id) const noexcept
+    auto get_compute_pipeline_descriptor(CachedComputePipelineId id) const noexcept
         -> std::optional<std::reference_wrapper<const ComputePipelineDescriptor>>;
     /** @brief Get the compiled render pipeline, or an error if not ready. */
-    auto get_render_pipeline(CachedPipelineId id) const noexcept
+    auto get_render_pipeline(CachedRenderPipelineId id) const noexcept
         -> std::expected<std::reference_wrapper<const RenderPipeline>, GetPipelineError>;
     /** @brief Get the compiled compute pipeline, or an error if not ready. */
-    auto get_compute_pipeline(CachedPipelineId id) const noexcept
+    auto get_compute_pipeline(CachedComputePipelineId id) const noexcept
         -> std::expected<std::reference_wrapper<const ComputePipeline>, GetPipelineError>;
     /** @brief Queue a render pipeline for creation. */
-    CachedPipelineId queue_render_pipeline(RenderPipelineDescriptor descriptor) const;
+    CachedRenderPipelineId queue_render_pipeline(RenderPipelineDescriptor descriptor) const;
     /** @brief Queue a compute pipeline for creation. */
-    CachedPipelineId queue_compute_pipeline(ComputePipelineDescriptor descriptor) const;
+    CachedComputePipelineId queue_compute_pipeline(ComputePipelineDescriptor descriptor) const;
     /** @brief Process a newly queued render pipeline and wait for its
      * in-flight creation task (Bevy `PipelineCache::block_on_render_pipeline`). */
-    void block_on_render_pipeline(CachedPipelineId id);
+    void block_on_render_pipeline(CachedRenderPipelineId id);
     /** @brief Get the interned bind group layout for a descriptor (Bevy
      * `PipelineCache::get_bind_group_layout`). Const because the cache is behind
      * the server's mutex, as Bevy's is reachable through `Res<PipelineCache>`. */
@@ -231,7 +254,7 @@ EPIX_EXPORT struct EPIX_API PipelineServer {
     void sync_shader_events(utils::input_iterable<assets::AssetEvent<shader::Shader>> events,
                             const assets::Assets<shader::Shader>& shaders);
     void process_queue();
-    void process_pipeline(CachedPipeline& cached_pipeline, CachedPipelineId id);
+    void process_pipeline(CachedPipeline& cached_pipeline, shader::CachedPipelineId id);
 
     static void process_pipeline_system(epix::ecs::ResMut<PipelineServer> pipeline_server);
     static void extract_shaders(
@@ -249,9 +272,23 @@ EPIX_EXPORT struct EPIX_API PipelineServer {
     /** Device-wide defaults appended to cached shader copies, as in Bevy's extraction. */
     std::vector<shader::ShaderDefVal> global_shader_defs_;
     std::vector<CachedPipeline> pipelines;
-    std::unordered_set<CachedPipelineId> waiting_pipelines_;
+    std::unordered_set<shader::CachedPipelineId> waiting_pipelines_;
     utils::Mutex<std::vector<CachedPipeline>> new_pipelines;
     std::unique_ptr<BS::thread_pool<BS::tp::none>> pipeline_create_task_pool;
     bool synchronous_pipeline_compilation = false;
 };
 }  // namespace epix::render
+
+template <>
+struct std::hash<epix::render::CachedRenderPipelineId> {
+    std::size_t operator()(const epix::render::CachedRenderPipelineId& value) const noexcept {
+        return std::hash<std::uint64_t>{}(value.get());
+    }
+};
+
+template <>
+struct std::hash<epix::render::CachedComputePipelineId> {
+    std::size_t operator()(const epix::render::CachedComputePipelineId& value) const noexcept {
+        return std::hash<std::uint64_t>{}(value.get());
+    }
+};

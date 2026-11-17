@@ -122,7 +122,7 @@ float4 fragment(epix::forward_io::VertexOutput input):SV_Target {
 
 struct ControlledShadows {
     assets::Handle<shader::Shader> depth_shader;
-    std::optional<render::CachedPipelineId> depth_pipeline;
+    std::optional<render::CachedRenderPipelineId> depth_pipeline;
     render::BindGroupLayoutDescriptor depth_layout;
     wgpu::Texture point_texture,directional_texture;
     wgpu::TextureView point_view,directional_view;

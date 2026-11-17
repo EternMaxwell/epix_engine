@@ -17,7 +17,7 @@ namespace epix::pbr {
 /** @brief Batch-set identity for shadow casters (Bevy ShadowBatchSetKey,
  * render/light.rs:2100-2123). Unlike opaque batches this has no lightmap. */
 EPIX_EXPORT struct ShadowBatchSetKey {
-    render::CachedPipelineId pipeline_id;
+    render::CachedRenderPipelineId pipeline_id;
     render::phase::DrawFunctionId draw_func;
     std::optional<std::uint32_t> material_bind_group_index;
     render::mesh::SlabId vertex_slab{};
@@ -46,7 +46,7 @@ EPIX_EXPORT struct Shadow {
     ecs::Entity entity() const noexcept { return representative_entity.first; }
     render::sync_world::MainEntity main_entity() const noexcept { return representative_entity.second; }
     render::phase::DrawFunctionId draw_function() const noexcept { return batch_set_key_value.draw_func; }
-    render::CachedPipelineId cached_pipeline() const noexcept { return batch_set_key_value.pipeline_id; }
+    render::CachedRenderPipelineId cached_pipeline() const noexcept { return render::CachedRenderPipelineId{batch_set_key_value.pipeline_id}; }
     const std::pair<std::uint32_t, std::uint32_t>& batch_range() const noexcept { return batch_range_value; }
     std::pair<std::uint32_t, std::uint32_t>& batch_range() noexcept { return batch_range_value; }
     const render::phase::PhaseItemExtraIndex& extra_index() const noexcept { return extra_index_value; }
@@ -72,7 +72,7 @@ static_assert(render::phase::PhaseItemBatchSetKey<ShadowBatchSetKey>);
 template <>
 struct std::hash<epix::pbr::ShadowBatchSetKey> {
     std::size_t operator()(const epix::pbr::ShadowBatchSetKey& key) const noexcept {
-        std::size_t hash = std::hash<epix::render::CachedPipelineId>{}(key.pipeline_id);
+        std::size_t hash = std::hash<epix::render::CachedRenderPipelineId>{}(key.pipeline_id);
         const auto combine = [&hash](std::size_t value) {
             hash ^= value + 0x9e3779b9 + (hash << 6) + (hash >> 2);
         };

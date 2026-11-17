@@ -109,7 +109,7 @@ EPIX_EXPORT struct EPIX_API SkyboxPipeline {
 /** @brief The specialized skybox pipeline chosen for one view (Bevy
  *  `SkyboxPipelineId`). */
 EPIX_EXPORT struct SkyboxPipelineId {
-    render::CachedPipelineId pipeline_id;
+    render::CachedRenderPipelineId pipeline_id;
 };
 
 /** @brief A view's skybox bind group and the dynamic offset of its uniform
@@ -187,7 +187,7 @@ EPIX_EXPORT struct EPIX_API SkyboxPrepassPipeline {
 /** @brief The specialized skybox prepass pipeline chosen for one view (Bevy
  *  `RenderSkyboxPrepassPipeline`). */
 EPIX_EXPORT struct RenderSkyboxPrepassPipeline {
-    render::CachedPipelineId pipeline_id;
+    render::CachedRenderPipelineId pipeline_id;
 };
 
 /** @brief A view's skybox prepass bind group, which the prepass node adds to its

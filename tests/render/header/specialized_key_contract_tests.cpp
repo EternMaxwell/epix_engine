@@ -83,7 +83,7 @@ TEST(SpecializedKeyContract, RealMeshLayoutCacheSurvivesAUserHashFailure) {
     const UserCache::MeshLayoutKey key{{}, UserKey{13, operations}};
     ASSERT_FALSE(noexcept(UserCache::MeshLayoutKeyHash{}(key)));
     UserCache cache;
-    cache.mesh_layout_cache.emplace(key, render::CachedPipelineId{});
+    cache.mesh_layout_cache.emplace(key, render::CachedRenderPipelineId{});
     ASSERT_EQ(cache.mesh_layout_cache.size(), 1u);
     operations->fail_hash = true;
     EXPECT_THROW((void)cache.mesh_layout_cache.find(key), std::runtime_error);
@@ -97,7 +97,7 @@ TEST(SpecializedKeyContract, RealMeshLayoutCacheSurvivesAUserEqualityFailure) {
     const UserCache::MeshLayoutKey key{{}, UserKey{17, operations}};
     ASSERT_FALSE(noexcept(key == key));
     UserCache cache;
-    cache.mesh_layout_cache.emplace(key, render::CachedPipelineId{});
+    cache.mesh_layout_cache.emplace(key, render::CachedRenderPipelineId{});
     operations->fail_equality = true;
     EXPECT_THROW((void)cache.mesh_layout_cache.find(key), std::runtime_error);
     operations->fail_equality = false;

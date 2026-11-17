@@ -81,8 +81,8 @@ FullscreenMaterialLabel fullscreen_material_node_label() {
 EPIX_EXPORT struct FullscreenMaterialPipeline {
     render::BindGroupLayoutDescriptor layout;
     wgpu::Sampler sampler;
-    render::CachedPipelineId pipeline_id;
-    render::CachedPipelineId pipeline_id_hdr;
+    render::CachedRenderPipelineId pipeline_id;
+    render::CachedRenderPipelineId pipeline_id_hdr;
 };
 
 /** @brief Typed full-screen triangle render node (Bevy

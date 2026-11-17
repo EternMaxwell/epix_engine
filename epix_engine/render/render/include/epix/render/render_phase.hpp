@@ -187,7 +187,7 @@ concept SortedPhaseItem = PhaseItem<P> && requires(const P item) {
 EPIX_EXPORT template <typename P>
 concept CachedRenderPipelinePhaseItem = PhaseItem<P> && requires(const P item) {
     // the pipeline cache key for this item
-    { item.cached_pipeline() } -> std::convertible_to<CachedPipelineId>;
+    { item.cached_pipeline() } -> std::same_as<CachedRenderPipelineId>;
 };
 
 /** @brief Error returned by draw functions, with type indicating whether

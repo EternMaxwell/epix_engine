@@ -78,7 +78,7 @@ EPIX_EXPORT struct EPIX_API DownsampleDepthPipeline {
     /** @brief The bind group layout shared by both phases. */
     render::BindGroupLayoutDescriptor bind_group_layout;
     /** @brief The compiled pipeline, once `PipelineServer` has built it. */
-    std::optional<render::CachedPipelineId> pipeline_id;
+    std::optional<render::CachedComputePipelineId> pipeline_id;
     /** @brief The shader the phases are specialized from. */
     assets::Handle<shader::Shader> shader;
 

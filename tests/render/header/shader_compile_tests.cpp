@@ -156,7 +156,7 @@ TEST(ShaderCompile, EveryLoadedRenderShaderCompilesOnADevice) {
             ++gated;
             continue;
         }
-        const auto module = cache.get(render::CachedPipelineId{}, id, {});
+        const auto module = cache.get(epix::shader::CachedPipelineId{}, id, {});
         EXPECT_TRUE(module.has_value()) << "compiling '" << shader->get().import_path.module_name() << "' failed";
         ++compiled;
     }
