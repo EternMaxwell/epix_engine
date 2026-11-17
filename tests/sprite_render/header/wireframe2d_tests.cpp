@@ -121,7 +121,7 @@ TEST(Wireframe2dPlugin, RegistersItsResourcesAssetsAndEmbeddedShader) {
 TEST(Wireframe2dBatchSetKey, OrdersByPipelineThenAssetThenDrawFunctionThenSlabs) {
     TestAssets assets;
     const sprite_render::Wireframe2dBatchSetKey base{
-        .pipeline      = render::CachedPipelineId{1},
+        .pipeline      = render::CachedRenderPipelineId{1},
         .asset_id      = UntypedAssetId{assets.first_material},
         .draw_function = render::phase::DrawFunctionId{1},
         .vertex_slab   = render::mesh::SlabId{1},
@@ -132,7 +132,7 @@ TEST(Wireframe2dBatchSetKey, OrdersByPipelineThenAssetThenDrawFunctionThenSlabs)
     EXPECT_FALSE(base < same);
 
     auto higher_pipeline     = base;
-    higher_pipeline.pipeline = render::CachedPipelineId{2};
+    higher_pipeline.pipeline = render::CachedRenderPipelineId{2};
     EXPECT_TRUE(base < higher_pipeline);
 
     auto higher_asset     = base;
@@ -186,7 +186,7 @@ TEST(Wireframe2dPhaseItem, ReadsDrawFunctionAndPipelineFromTheBatchSetKey) {
     const epix::ecs::Entity main_entity   = epix::ecs::Entity::from_index(3u);
 
     const sprite_render::Wireframe2dBatchSetKey batch_set_key{
-        .pipeline      = render::CachedPipelineId{11},
+        .pipeline      = render::CachedRenderPipelineId{11},
         .asset_id      = UntypedAssetId{assets.first_material},
         .draw_function = render::phase::DrawFunctionId{22},
         .vertex_slab   = render::mesh::SlabId{3},
@@ -201,7 +201,7 @@ TEST(Wireframe2dPhaseItem, ReadsDrawFunctionAndPipelineFromTheBatchSetKey) {
     EXPECT_EQ(item.entity(), render_entity);
     EXPECT_EQ(item.main_entity(), render::sync_world::MainEntity{main_entity});
     EXPECT_EQ(item.draw_function().get(), render::phase::DrawFunctionId{22}.get());
-    EXPECT_EQ(item.cached_pipeline().get(), render::CachedPipelineId{11}.get());
+    EXPECT_EQ(item.cached_pipeline().get(), render::CachedRenderPipelineId{11}.get());
     EXPECT_EQ(item.batch_range().first, 0u);
     EXPECT_EQ(item.batch_range().second, 1u);
     EXPECT_EQ(item.bin_key_value.asset_id, bin_key.asset_id);

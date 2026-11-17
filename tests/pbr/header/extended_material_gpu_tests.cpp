@@ -133,7 +133,7 @@ TEST_P(ExtendedMaterialGpu, GraphicsUsesBothAllocatedUniformsAndBothIndependentS
     const auto empty = render::BindGroupLayoutDescriptor::create("extension test empty", std::vector<wgpu::BindGroupLayoutEntry>{});
     const auto empty_group = rr::create_bind_group(device, server.get_bind_group_layout(empty),
         std::span<const wgpu::BindGroupEntry>{}, "extension test empty");
-    std::array<render::CachedPipelineId, 4> pipelines;
+    std::array<render::CachedRenderPipelineId, 4> pipelines;
     for (unsigned n = 0; n < inputs.size(); ++n) {
         const auto& properties = *prepared[n].properties;
         const auto* fragment = properties.get_shader<pbr::MaterialFragmentShader>(); ASSERT_NE(fragment, nullptr);

@@ -71,7 +71,7 @@ render::BindGroupLayoutDescriptor create_mesh2d_uniform_mesh_layout() {
 
 /** @brief Queue the mesh2d pipeline for one shader-def variant, using the
  *  layouts `init_mesh_2d_pipeline` created (or the uniform fallback's). */
-render::CachedPipelineId queue_mesh2d_pipeline(App& app,
+render::CachedRenderPipelineId queue_mesh2d_pipeline(App& app,
                                                const render::BindGroupLayoutDescriptor& view_layout,
                                                const render::BindGroupLayoutDescriptor& mesh_layout,
                                                const assets::Handle<shader::Shader>& shader,
@@ -265,9 +265,9 @@ TEST(Mesh2dShader, CompilesAfterInitMesh2dPipelineLoadsIt) {
     }
     const auto& pipelines = app.resource<render::PipelineServer>();
 
-    const auto describe = [&pipelines](render::CachedPipelineId id) {
+    const auto describe = [&pipelines](render::CachedRenderPipelineId id) {
         using Error = shader::ShaderCacheError;
-        const auto state = pipelines.get_pipeline_state(id);
+        const auto state = pipelines.get_render_pipeline_state(id);
         if (!state) return std::string("no cached state");
         if (std::holds_alternative<render::PipelineStateQueued>(state->get())) return std::string("still queued");
         const auto* recoverable = std::get_if<render::PipelineStateRecoverableShaderError>(&state->get());

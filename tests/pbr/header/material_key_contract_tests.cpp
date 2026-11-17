@@ -136,7 +136,7 @@ TEST(MaterialKeyContract, ActualMeshLayoutCachePropagatesComparisonFailureAndRec
     };
     ASSERT_FALSE(noexcept(key == key));
     Cache cache;
-    cache.mesh_layout_cache.emplace(key, epix::render::CachedPipelineId{37});
+    cache.mesh_layout_cache.emplace(key, epix::render::CachedRenderPipelineId{37});
     operations->fail_equality = true;
     EXPECT_THROW((void)cache.mesh_layout_cache.find(key), std::runtime_error);
     operations->fail_equality = false;

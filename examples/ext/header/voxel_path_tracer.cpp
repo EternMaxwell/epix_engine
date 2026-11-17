@@ -601,9 +601,9 @@ struct VoxelRenderState {
     wgpu::BindGroup bloom_dst_a_bg;  // dst = bloom_a (storage)
     wgpu::BindGroup bloom_dst_b_bg;  // dst = bloom_b (storage)
     // Bloom pipeline IDs
-    CachedPipelineId bloom_thresh_pipeline_id;
-    CachedPipelineId bloom_blur_h_pipeline_id;
-    CachedPipelineId bloom_blur_v_pipeline_id;
+    CachedComputePipelineId bloom_thresh_pipeline_id;
+    CachedComputePipelineId bloom_blur_h_pipeline_id;
+    CachedComputePipelineId bloom_blur_v_pipeline_id;
     // Bind group layouts
     render::BindGroupLayoutDescriptor trace_scene_layout;  // group 0: camera+svo+colors
     render::BindGroupLayoutDescriptor trace_out_layout;    // group 1: hdr_tex+depth_tex (write)
@@ -616,9 +616,9 @@ struct VoxelRenderState {
     wgpu::BindGroup taa_in_bg[2];   // [i] reads from accum[1-i]
     wgpu::BindGroup taa_out_bg[2];  // [i] writes to accum[i]
     wgpu::BindGroup blit_bg[2];     // [i] blits from accum[i]
-    CachedPipelineId trace_pipeline_id;
-    CachedPipelineId taa_pipeline_id;
-    CachedPipelineId blit_pipeline_id;
+    CachedComputePipelineId trace_pipeline_id;
+    CachedComputePipelineId taa_pipeline_id;
+    CachedRenderPipelineId blit_pipeline_id;
     bool resources_created = false;
     bool pipelines_queued  = false;
     bool svo_valid         = false;

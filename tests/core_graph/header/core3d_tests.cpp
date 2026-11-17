@@ -121,7 +121,7 @@ TEST(Core3dPhaseKeys, MatchBevyOpaqueAndAlphaMaskBatchSets) {
     static_assert(phase::PhaseItemBatchSetKey<Opaque3dBatchSetKey>);
     static_assert(phase::PhaseItemBatchSetKey<OpaqueNoLightmap3dBatchSetKey>);
 
-    const Opaque3dBatchSetKey unindexed{.pipeline_id = CachedPipelineId{3}, .draw_func = phase::DrawFunctionId{1}};
+    const Opaque3dBatchSetKey unindexed{.pipeline_id = CachedRenderPipelineId{3}, .draw_func = phase::DrawFunctionId{1}};
     EXPECT_FALSE(unindexed.indexed());
     auto indexed                      = unindexed;
     indexed.index_slab                = epix::render::mesh::SlabId{7};
@@ -131,7 +131,7 @@ TEST(Core3dPhaseKeys, MatchBevyOpaqueAndAlphaMaskBatchSets) {
     EXPECT_NE(unindexed, indexed);
     EXPECT_NE(std::hash<Opaque3dBatchSetKey>{}(unindexed), std::hash<Opaque3dBatchSetKey>{}(indexed));
 
-    const OpaqueNoLightmap3dBatchSetKey mask_unindexed{.pipeline_id = CachedPipelineId{3},
+    const OpaqueNoLightmap3dBatchSetKey mask_unindexed{.pipeline_id = CachedRenderPipelineId{3},
                                                        .draw_func   = phase::DrawFunctionId{1}};
     EXPECT_FALSE(mask_unindexed.indexed());
     EXPECT_EQ(std::hash<OpaqueNoLightmap3dBatchSetKey>{}(mask_unindexed),
@@ -162,20 +162,20 @@ TEST(Core3dBinnedPhases, CreateFromKeysAndReportDrawData) {
     const auto extra  = phase::PhaseItemExtraIndex::dynamic_offset(9);
 
     const auto opaque = Opaque3d::create(
-        Opaque3dBatchSetKey{.pipeline_id = CachedPipelineId{11}, .draw_func = phase::DrawFunctionId{2}},
+        Opaque3dBatchSetKey{.pipeline_id = CachedRenderPipelineId{11}, .draw_func = phase::DrawFunctionId{2}},
         Opaque3dBinKey{.asset_id = asset}, {entity, sync_world::MainEntity{entity}}, {5, 8}, extra);
     EXPECT_EQ(opaque.entity(), entity);
     EXPECT_EQ(opaque.main_entity(), sync_world::MainEntity{entity});
-    EXPECT_EQ(opaque.cached_pipeline(), CachedPipelineId{11});
+    EXPECT_EQ(opaque.cached_pipeline(), CachedRenderPipelineId{11});
     EXPECT_EQ(opaque.draw_function(), phase::DrawFunctionId{2});
     EXPECT_EQ(opaque.batch_range(), (std::pair<std::uint32_t, std::uint32_t>{5, 8}));
     EXPECT_EQ(opaque.extra_index(), extra);
 
     const auto mask = AlphaMask3d::create(
-        OpaqueNoLightmap3dBatchSetKey{.pipeline_id = CachedPipelineId{12}, .draw_func = phase::DrawFunctionId{3}},
+        OpaqueNoLightmap3dBatchSetKey{.pipeline_id = CachedRenderPipelineId{12}, .draw_func = phase::DrawFunctionId{3}},
         OpaqueNoLightmap3dBinKey{.asset_id = asset}, {entity, sync_world::MainEntity{entity}}, {1, 2},
         phase::PhaseItemExtraIndex::None);
-    EXPECT_EQ(mask.cached_pipeline(), CachedPipelineId{12});
+    EXPECT_EQ(mask.cached_pipeline(), CachedRenderPipelineId{12});
     EXPECT_EQ(mask.draw_function(), phase::DrawFunctionId{3});
 }
 
@@ -193,7 +193,7 @@ TEST(Core3dSortedPhases, SortBackToFrontAndDisableTransmissiveBatching) {
     const auto entity = Entity::from_index(7);
     const auto make   = [&entity](float distance, bool indexed) {
         return Transparent3d{.distance          = distance,
-                             .pipeline_id       = CachedPipelineId{1},
+                             .pipeline_id       = CachedRenderPipelineId{1},
                              .entity_value      = {entity, sync_world::MainEntity{entity}},
                              .draw_func         = phase::DrawFunctionId{1},
                              .batch_range_value = {0, 1},
@@ -212,14 +212,14 @@ TEST(Core3dSortedPhases, SortBackToFrontAndDisableTransmissiveBatching) {
     EXPECT_FALSE(phase.items[1].indexed());
 
     Transmissive3d transmissive{.distance          = 1.5f,
-                                .pipeline_id       = CachedPipelineId{2},
+                                .pipeline_id       = CachedRenderPipelineId{2},
                                 .entity_value      = {entity, sync_world::MainEntity{entity}},
                                 .draw_func         = phase::DrawFunctionId{2},
                                 .batch_range_value = {0, 1},
                                 .indexed_value     = true};
     EXPECT_FLOAT_EQ(transmissive.sort_key(), 1.5f);
     EXPECT_TRUE(transmissive.indexed());
-    EXPECT_EQ(transmissive.cached_pipeline(), CachedPipelineId{2});
+    EXPECT_EQ(transmissive.cached_pipeline(), CachedRenderPipelineId{2});
 }
 
 // Bevy's transmissive node splits its sorted items into at most
@@ -527,7 +527,7 @@ TEST(Core3dTransmissionTextures, RequiresStepsItemsPhasesAndSize) {
 
     const auto transmissive_item = [](Entity entity) {
         return Transmissive3d{.distance          = 1.0f,
-                              .pipeline_id       = CachedPipelineId{1},
+                              .pipeline_id       = CachedRenderPipelineId{1},
                               .entity_value      = {entity, sync_world::MainEntity{entity}},
                               .draw_func         = phase::DrawFunctionId{1},
                               .batch_range_value = {0, 1}};

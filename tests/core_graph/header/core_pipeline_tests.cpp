@@ -567,23 +567,23 @@ TEST(Core2dBinnedPhases, MatchBevyOpaqueAndAlphaMaskKeys) {
     const BatchSetKey2D indexed{.indexed_value = true};
     EXPECT_TRUE(indexed.indexed());
 
-    const Opaque2DBinKey opaque_key{.pipeline_id = CachedPipelineId{4},
+    const Opaque2DBinKey opaque_key{.pipeline_id = CachedRenderPipelineId{4},
                                     .draw_func = phase::DrawFunctionId{2},
                                     .asset_id = asset};
     const auto opaque_extra = phase::PhaseItemExtraIndex::dynamic_offset(12);
     const auto opaque = Opaque2D::create(indexed, opaque_key, {entity, sync_world::MainEntity{entity}}, {7, 9},
                                          opaque_extra);
-    EXPECT_EQ(opaque.cached_pipeline(), CachedPipelineId{4});
+    EXPECT_EQ(opaque.cached_pipeline(), CachedRenderPipelineId{4});
     EXPECT_EQ(opaque.draw_function(), phase::DrawFunctionId{2});
     EXPECT_EQ(opaque.batch_range(), (std::pair<std::uint32_t, std::uint32_t>{7, 9}));
     EXPECT_EQ(opaque.extra_index(), opaque_extra);
 
-    const AlphaMask2DBinKey mask_key{.pipeline_id = CachedPipelineId{5},
+    const AlphaMask2DBinKey mask_key{.pipeline_id = CachedRenderPipelineId{5},
                                       .draw_func = phase::DrawFunctionId{3},
                                       .asset_id = asset};
     const auto mask = AlphaMask2D::create(indexed, mask_key, {entity, sync_world::MainEntity{entity}}, {1, 2},
                                            phase::PhaseItemExtraIndex::None);
-    EXPECT_EQ(mask.cached_pipeline(), CachedPipelineId{5});
+    EXPECT_EQ(mask.cached_pipeline(), CachedRenderPipelineId{5});
     EXPECT_EQ(mask.draw_function(), phase::DrawFunctionId{3});
 }
 

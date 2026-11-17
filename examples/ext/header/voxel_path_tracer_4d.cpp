@@ -593,10 +593,10 @@ struct Voxel4DRenderState {
     wgpu::BindGroup bloom_src_a_bg, bloom_src_b_bg;
     wgpu::BindGroup bloom_dst_a_bg, bloom_dst_b_bg;
     // Pipeline IDs
-    CachedPipelineId trace_pipeline_id;
-    CachedPipelineId taa_pipeline_id;
-    CachedPipelineId blit_pipeline_id;
-    CachedPipelineId bloom_thresh_id, bloom_h_id, bloom_v_id;
+    CachedComputePipelineId trace_pipeline_id;
+    CachedComputePipelineId taa_pipeline_id;
+    CachedRenderPipelineId blit_pipeline_id;
+    CachedComputePipelineId bloom_thresh_id, bloom_h_id, bloom_v_id;
     // State
     glm::uvec2 output_size{0, 0};
     int accum_idx = 0;

@@ -219,7 +219,7 @@ TEST(SpriteBatching, KeepsRangesIndependentAcrossTwoViewsAndUsesBevyIndices) {
     const auto item = core_graph::core_2d::Transparent2D{
         .representative_entity = {render_entity, render::sync_world::MainEntity{main_entity}},
         .depth                 = 0.0f,
-        .pipeline_id           = render::CachedPipelineId{0},
+        .pipeline_id           = render::CachedRenderPipelineId{0},
         .draw_func             = render::phase::DrawFunctionId{0},
         .batch_range_value     = {0, 0},
         .extra_index_value     = {},

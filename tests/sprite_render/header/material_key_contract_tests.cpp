@@ -95,7 +95,7 @@ TEST(Material2dKeyContract, ActualPipelineCacheSurvivesUserHashFailure) {
     const Cache::MeshLayoutKey key{.key = Key{.bind_group_data = UserKey{13, operations}}};
     ASSERT_FALSE(noexcept(Cache::MeshLayoutKeyHash{}(key)));
     Cache cache;
-    cache.mesh_layout_cache.emplace(key, render::CachedPipelineId{41});
+    cache.mesh_layout_cache.emplace(key, render::CachedRenderPipelineId{41});
     operations->fail_hash = true;
     EXPECT_THROW((void)cache.mesh_layout_cache.find(key), std::runtime_error);
     operations->fail_hash = false;
@@ -110,7 +110,7 @@ TEST(Material2dKeyContract, ActualPipelineCacheSurvivesUserEqualityFailure) {
     const Cache::MeshLayoutKey key{.key = Key{.bind_group_data = UserKey{17, operations}}};
     ASSERT_FALSE(noexcept(key == key));
     Cache cache;
-    cache.mesh_layout_cache.emplace(key, render::CachedPipelineId{43});
+    cache.mesh_layout_cache.emplace(key, render::CachedRenderPipelineId{43});
     operations->fail_equality = true;
     EXPECT_THROW((void)cache.mesh_layout_cache.find(key), std::runtime_error);
     operations->fail_equality = false;

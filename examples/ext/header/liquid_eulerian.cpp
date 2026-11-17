@@ -558,26 +558,26 @@ struct GpuPressureProjector {
 
     std::optional<assets::Handle<shader::Shader>> svo_library_handle_;
 
-    render::CachedPipelineId pipeline_even_id{};
-    render::CachedPipelineId pipeline_odd_id{};
-    render::CachedPipelineId gravity_pipeline_id{};
-    render::CachedPipelineId post_u_pipeline_id{};
-    render::CachedPipelineId post_v_pipeline_id{};
-    render::CachedPipelineId visc_u_even_pipeline_id{};
-    render::CachedPipelineId visc_u_odd_pipeline_id{};
-    render::CachedPipelineId visc_v_even_pipeline_id{};
-    render::CachedPipelineId visc_v_odd_pipeline_id{};
-    render::CachedPipelineId visc_wall_u_pipeline_id{};
-    render::CachedPipelineId visc_wall_v_pipeline_id{};
-    render::CachedPipelineId extrap_cell_even_pipeline_id{};
-    render::CachedPipelineId extrap_cell_odd_pipeline_id{};
-    render::CachedPipelineId advect_u_pipeline_id{};
-    render::CachedPipelineId advect_v_pipeline_id{};
-    render::CachedPipelineId density_pipeline_id{};
-    render::CachedPipelineId surface_u_pipeline_id{};
-    render::CachedPipelineId surface_v_pipeline_id{};
-    render::CachedPipelineId clamp_u_pipeline_id{};
-    render::CachedPipelineId clamp_v_pipeline_id{};
+    render::CachedComputePipelineId pipeline_even_id{};
+    render::CachedComputePipelineId pipeline_odd_id{};
+    render::CachedComputePipelineId gravity_pipeline_id{};
+    render::CachedComputePipelineId post_u_pipeline_id{};
+    render::CachedComputePipelineId post_v_pipeline_id{};
+    render::CachedComputePipelineId visc_u_even_pipeline_id{};
+    render::CachedComputePipelineId visc_u_odd_pipeline_id{};
+    render::CachedComputePipelineId visc_v_even_pipeline_id{};
+    render::CachedComputePipelineId visc_v_odd_pipeline_id{};
+    render::CachedComputePipelineId visc_wall_u_pipeline_id{};
+    render::CachedComputePipelineId visc_wall_v_pipeline_id{};
+    render::CachedComputePipelineId extrap_cell_even_pipeline_id{};
+    render::CachedComputePipelineId extrap_cell_odd_pipeline_id{};
+    render::CachedComputePipelineId advect_u_pipeline_id{};
+    render::CachedComputePipelineId advect_v_pipeline_id{};
+    render::CachedComputePipelineId density_pipeline_id{};
+    render::CachedComputePipelineId surface_u_pipeline_id{};
+    render::CachedComputePipelineId surface_v_pipeline_id{};
+    render::CachedComputePipelineId clamp_u_pipeline_id{};
+    render::CachedComputePipelineId clamp_v_pipeline_id{};
 
     // Creates GPU buffers and builds the chunk-position SVO. Called lazily each frame.
     void init(const wgpu::Device& device) {
@@ -1961,7 +1961,7 @@ void computeMain(uint3 gid : SV_DispatchThreadID) {
     bool ensure_ready(const wgpu::Device& device, render::PipelineServer& ps) {
         if (!queued_ || ready) return ready;
 
-        const auto get_cp = [&](render::CachedPipelineId id) -> const wgpu::ComputePipeline* {
+        const auto get_cp = [&](render::CachedComputePipelineId id) -> const wgpu::ComputePipeline* {
             auto result = ps.get_compute_pipeline(id);
             if (!result.has_value()) return nullptr;
             return &result->get().pipeline();
