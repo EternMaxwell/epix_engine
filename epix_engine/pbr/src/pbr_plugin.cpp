@@ -54,7 +54,7 @@ void PbrPlugin::attach(epix::app::App& app) {
     // Preserve the plugin group's typed flags through the mesh and shared prepass phases.
     app.add_plugins(MeshRenderPlugin{.use_gpu_instance_buffer_builder = use_gpu_instance_buffer_builder,
                                      .debug_flags = debug_flags});
-    app.add_plugins(MaterialsPlugin{.debug_flags = debug_flags});
+    app.add_plugins(MaterialsPlugin{.prepass_enabled = prepass_enabled, .debug_flags = debug_flags});
     app.add_plugins(epix::render::ExtractResourcePlugin<DefaultOpaqueRendererMethod>{});
     app.add_plugins(LightmapPlugin{});
     app.add_plugins(LightPlugin{});

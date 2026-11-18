@@ -713,6 +713,8 @@ EPIX_EXPORT EPIX_API void write_material_bind_group_buffers(ecs::ResMut<Material
  *  need, so what this carries is the shared registries, the material pipeline resource
  *  and the pair that builds then uploads the allocators' bind groups. */
 EPIX_EXPORT struct EPIX_API MaterialsPlugin {
+    /** @brief Passed through from Bevy's `PbrPlugin::prepass_enabled`. */
+    bool prepass_enabled = true;
     /** @brief Debugging options forwarded to the shared prepass plugin. */
     render::RenderDebugFlags debug_flags{};
 

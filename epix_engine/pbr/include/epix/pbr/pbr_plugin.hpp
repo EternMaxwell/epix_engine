@@ -32,6 +32,8 @@ namespace epix::pbr {
  *  this port already loads them - beside the pipelines that import them - rather than
  *  moving here for the sake of matching Bevy's file layout. */
 EPIX_EXPORT struct EPIX_API PbrPlugin {
+    /** @brief Controls whether the shared prepass plugins are installed. */
+    bool prepass_enabled = true;
     /** @brief Passed through to `MeshRenderPlugin`, as Bevy passes its own. */
     bool use_gpu_instance_buffer_builder = false;
 

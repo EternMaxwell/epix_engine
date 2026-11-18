@@ -355,6 +355,15 @@ TEST(TemporalPlugin, SharedMaterialsPluginInstallsMainHistoryOnceWithoutRenderAp
     EXPECT_EQ(inserts, 2u);
 }
 
+TEST(TemporalPlugin, MaterialsPluginCanDisableThePrepassHistoryPath) {
+    auto app = epix::app::App::create();
+    app.add_plugins(pbr::MaterialsPlugin{.prepass_enabled = false});
+    const auto camera_entity = app.world_mut().spawn(camera::Camera3d{}, camera::Camera{},
+        epix::transform::GlobalTransform{}).id();
+    ASSERT_TRUE(app.run_schedule(epix::app::PreUpdate));
+    EXPECT_FALSE(app.world().entity(camera_entity).contains<History>());
+}
+
 TEST_F(TemporalPrepass, InactiveCameraStillSnapshotsViewMatricesButUnrelatedCameraAndTransformsDoNot) {
     const auto [camera_entity, render_entity] = main_camera(false, false);
     const auto unrelated_camera = app.world_mut().spawn(camera::Camera{},
