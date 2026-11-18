@@ -313,7 +313,7 @@ TEST(ImageSave, Rgb8DropsAlphaWithoutCompositing) {
     // Two pixels whose alpha differs, so a file that kept alpha, or that
     // premultiplied the colour by it, cannot look like the correct result.
     const std::array<std::uint8_t, 8> pixels{10, 20, 30, 0, 40, 50, 60, 255};
-    const auto source = image::Image::create2d(2, 1, wgpu::TextureFormat::eRGBA8Unorm, pixels);
+    const auto source = image::Image::create2d(2, 1, wgpu::TextureFormat::eRGBA8UnormSrgb, pixels);
     ASSERT_TRUE(source.has_value());
 
     const auto path = fixture_dir() / "core_loader_rgb8.png";
@@ -338,11 +338,69 @@ TEST(ImageSave, Rgb8DropsAlphaWithoutCompositing) {
 
     std::filesystem::remove(path);
 
-    // Bevy's `to_rgb8` is an 8-bit conversion, so a float source has no RGB8 form
-    // and is refused rather than written as garbage.
+    // Bevy's `try_into_dynamic` supports only the screenshot conversion formats.
+    // Linear RGBA8 and float sources therefore fail before the encoder runs.
+    const auto linear_image = image::Image::create2d(2, 1, wgpu::TextureFormat::eRGBA8Unorm, pixels);
+    ASSERT_TRUE(linear_image.has_value());
+    EXPECT_FALSE(image::Image::save_rgb8(path, *linear_image).has_value());
+    EXPECT_FALSE(std::filesystem::exists(path));
+
     const auto float_image = image::Image::create2d(2, 1, wgpu::TextureFormat::eR32Float);
     EXPECT_FALSE(image::Image::save_rgb8(path, float_image).has_value());
     EXPECT_FALSE(std::filesystem::exists(path));
+}
+
+TEST(ImageSave, Rgb8UsesDynamicImageChannelConversions) {
+    const auto path = fixture_dir() / "core_loader_rgb8_conversions.png";
+    std::filesystem::remove(path);
+
+    const std::array<std::uint8_t, 2> luma{10, 40};
+    const auto luma_image = image::Image::create2d(2, 1, wgpu::TextureFormat::eR8Unorm, luma);
+    ASSERT_TRUE(luma_image.has_value());
+    ASSERT_TRUE(image::Image::save_rgb8(path, *luma_image).has_value());
+    auto reloaded = image::Image::load(path);
+    ASSERT_TRUE(reloaded.has_value()) << image::to_string(reloaded.error());
+    auto bytes = reloaded->raw_view();
+    ASSERT_EQ(bytes.size(), 8u);
+    EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[0]), 10u);
+    EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[1]), 10u);
+    EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[2]), 10u);
+    EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[4]), 40u);
+    EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[5]), 40u);
+    EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[6]), 40u);
+    std::filesystem::remove(path);
+
+    const std::array<std::uint8_t, 4> luma_alpha{10, 99, 40, 199};
+    const auto luma_alpha_image = image::Image::create2d(2, 1, wgpu::TextureFormat::eRG8Unorm, luma_alpha);
+    ASSERT_TRUE(luma_alpha_image.has_value());
+    ASSERT_TRUE(image::Image::save_rgb8(path, *luma_alpha_image).has_value());
+    reloaded = image::Image::load(path);
+    ASSERT_TRUE(reloaded.has_value()) << image::to_string(reloaded.error());
+    bytes = reloaded->raw_view();
+    ASSERT_EQ(bytes.size(), 8u);
+    EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[0]), 10u);
+    EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[1]), 10u);
+    EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[2]), 10u);
+    EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[4]), 40u);
+    EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[5]), 40u);
+    EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[6]), 40u);
+    std::filesystem::remove(path);
+
+    const std::array<std::uint8_t, 8> bgra{30, 20, 10, 255, 60, 50, 40, 255};
+    const auto bgra_image = image::Image::create2d(2, 1, wgpu::TextureFormat::eBGRA8UnormSrgb, bgra);
+    ASSERT_TRUE(bgra_image.has_value());
+    ASSERT_TRUE(image::Image::save_rgb8(path, *bgra_image).has_value());
+    reloaded = image::Image::load(path);
+    ASSERT_TRUE(reloaded.has_value()) << image::to_string(reloaded.error());
+    bytes = reloaded->raw_view();
+    ASSERT_EQ(bytes.size(), 8u);
+    EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[0]), 10u);
+    EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[1]), 20u);
+    EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[2]), 30u);
+    EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[4]), 40u);
+    EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[5]), 50u);
+    EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[6]), 60u);
+    std::filesystem::remove(path);
 }
 
 // Both entry points share one decode path, so a filesystem load and an

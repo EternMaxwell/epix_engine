@@ -1034,7 +1034,8 @@ EPIX_EXPORT class EPIX_API Image {
      * channel count from the buffer it is handed.
      *
      * @param path Destination file path.
-     * @param image The image to write; must be an 8-bit RGBA or RGB format.
+     * @param image The image to write; it must be one of the formats supported
+     * by @c try_into_dynamic().
      * @return Void on success or an ImageSaveError. */
     static std::expected<void, ImageSaveError> save_rgb8(const std::filesystem::path& path, const Image& image);
 
