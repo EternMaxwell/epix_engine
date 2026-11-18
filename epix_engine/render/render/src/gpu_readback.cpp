@@ -2,6 +2,8 @@
 
 #include <cstring>
 #include <epix/render.hpp>
+#include <format>
+#include <stdexcept>
 #include <string_view>
 
 #include "texture_upload.hpp"
@@ -30,11 +32,13 @@ wgpu::Buffer GpuReadbackBufferPool::get(const wgpu::Device& device, std::uint64_
 }
 
 void GpuReadbackBufferPool::return_buffer(const wgpu::Buffer& buffer) {
+    if (!buffer) {
+        throw std::runtime_error("Returned invalid readback buffer.");
+    }
     const std::uint64_t size = buffer.getSize();
     auto it                  = this->buffers.find(size);
     if (it == this->buffers.end()) {
-        spdlog::warn("[render.gpu_readback] Returned buffer of untracked size {}.", size);
-        return;
+        throw std::runtime_error(std::format("Returned buffer of untracked size {}.", size));
     }
     bool found = false;
     for (auto& buf : it->second) {
@@ -111,8 +115,10 @@ void epix::render::sync_readbacks(app::Extract<ecs::ResMut<ecs::Events<ReadbackC
             if (data) {
                 events.get_mut().push(ReadbackComplete{entity, std::move(*data)});
             } else {
-                // map failed: return the staging buffer so it is not leaked
-                spdlog::warn("[render.gpu_readback] Failed to map readback buffer; returning it to the pool.");
+                // The native callback panics on a map failure. Keep the callback
+                // boundary exception-free, then surface the same fatal result from
+                // the synchronous ExtractSchedule system.
+                throw std::runtime_error("Failed to map readback buffer.");
             }
             if (readback.pooled_buffer) {
                 buffer_pool.get_mut().return_buffer(buffer);

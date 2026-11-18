@@ -9,6 +9,7 @@
 #include <expected>
 #include <future>
 #include <ranges>
+#include <stdexcept>
 #include <thread>
 #include <epix/assets.hpp>
 #include <epix/camera.hpp>
@@ -724,6 +725,7 @@ TEST(GpuReadback, LayoutDataLeavesUnsetFieldsAlone) {
 // evicted once idle for max_unused_frames; empty size buckets are removed.
 TEST(GpuReadback, BufferPoolEviction) {
     readback::GpuReadbackBufferPool pool;
+    EXPECT_THROW(pool.return_buffer(wgpu::Buffer{}), std::runtime_error);
     pool.buffers[64] = {
         readback::GpuReadbackBuffer{wgpu::Buffer{}, true, 0},   // taken: never ages
         readback::GpuReadbackBuffer{wgpu::Buffer{}, false, 0},  // unused: ages
