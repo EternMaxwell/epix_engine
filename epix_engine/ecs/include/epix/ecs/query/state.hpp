@@ -28,6 +28,11 @@ namespace epix::ecs {
  *  @tparam F Query filter (default: no filter). */
 EPIX_EXPORT template <query_data D, query_filter F = Filter<>>
 struct QueryState {
+   private:
+    template <typename W>
+    static constexpr bool query_world = std::same_as<W, World> ||
+        (std::same_as<W, const World> && readonly_query_data<D>);
+
    public:
     /** @brief Create an uninitialized QueryState (no archetype matching yet). */
     static QueryState create_uninit(World& world) {
@@ -62,15 +67,18 @@ struct QueryState {
      *  @param world The world to iterate over.
      *  @param last_run Tick of the last system run (for change detection).
      *  @param this_run Current tick. */
-    QueryIter<D, F> create_iter(World& world, Tick last_run, Tick this_run) const {
+    template <typename... Args>
+        requires internal::query_invocation<D, F, Args...>
+    QueryIter<D, F> create_iter(World& world, Tick last_run, Tick this_run, Args&&... args) const {
         validate_world(world);
-        return QueryIter<D, F>(&world, this, last_run, this_run);
+        return QueryIter<D, F>(&world, this, last_run, this_run,
+                               internal::QueryArgLayout<D, F>::own(std::forward<Args>(args)...));
     }
     /** @brief Const-world overload of create_iter (read-only queries only). */
-    QueryIter<D, F> create_iter(const World& world, Tick last_run, Tick this_run) const
-        requires readonly_query_data<D>
-    {
-        return create_iter(const_cast<World&>(world), last_run, this_run);
+    template <typename... Args>
+        requires readonly_query_data<D> && internal::query_invocation<D, F, Args...>
+    QueryIter<D, F> create_iter(const World& world, Tick last_run, Tick this_run, Args&&... args) const {
+        return create_iter(const_cast<World&>(world), last_run, this_run, std::forward<Args>(args)...);
     }
 
     /** @brief Check if the given archetype is matched by this query. */
@@ -147,63 +155,47 @@ struct QueryState {
         return query_manual_with_ticks(world, internal::world_last_change_tick(world),
                                        internal::world_change_tick(world));
     }
-    /** @brief Create a QueryIter, updating archetypes first. */
-    QueryIter<D, F> iter_with_ticks(World& world, Tick last_run, Tick this_run) {
-        update_archetypes(world);
-        return create_iter(world, last_run, this_run);
+    // Manual methods keep the existing cache/tick behavior. In particular,
+    // get_manual historically refreshes archetypes, while iter_manual does not.
+    template <typename W, typename... Args>
+        requires query_world<W> && internal::query_invocation<D, F, Args...>
+    QueryIter<D, F> iter_with_ticks(W& world, Tick last_run, Tick this_run, Args&&... args) {
+        return query_with_ticks(world, last_run, this_run).iter(std::forward<Args>(args)...);
     }
-    /** @brief Create a QueryIter using the world's current ticks. */
-    QueryIter<D, F> iter(World& world) {
-        update_archetypes(world);
-        return create_iter(world, internal::world_last_change_tick(world), internal::world_change_tick(world));
+    template <typename W, typename... Args>
+        requires query_world<W> && internal::query_invocation<D, F, Args...>
+    QueryIter<D, F> iter(W& world, Args&&... args) {
+        return query(world).iter(std::forward<Args>(args)...);
     }
-    /** @brief Create a QueryIter without updating archetypes. */
-    QueryIter<D, F> iter_manual_with_ticks(World& world, Tick last_run, Tick this_run) {
-        return create_iter(world, last_run, this_run);
+    template <typename W, typename... Args>
+        requires query_world<W> && internal::query_invocation<D, F, Args...>
+    QueryIter<D, F> iter_manual_with_ticks(W& world, Tick last_run, Tick this_run, Args&&... args) {
+        return create_iter(world, last_run, this_run, std::forward<Args>(args)...);
     }
-    /** @brief Create a QueryIter without updating archetypes, using the world's ticks. */
-    QueryIter<D, F> iter_manual(World& world) {
-        return create_iter(world, internal::world_last_change_tick(world), internal::world_change_tick(world));
+    template <typename W, typename... Args>
+        requires query_world<W> && internal::query_invocation<D, F, Args...>
+    QueryIter<D, F> iter_manual(W& world, Args&&... args) {
+        return query_manual(world).iter(std::forward<Args>(args)...);
     }
-    /** @brief Fetch query data for a specific entity, updating archetypes first. */
-    typename internal::AddOptional<typename QueryData<D>::Item>::type get_manual_with_ticks(World& world,
-                                                                                            Entity entity,
-                                                                                            Tick last_run,
-                                                                                            Tick this_run) {
-        update_archetypes(world);
-        return internal::world_entities(world).get(entity).and_then(
-            [this, &world, entity, last_run, this_run](EntityLocation location) ->
-            typename internal::AddOptional<typename QueryData<D>::Item>::type {
-                if (!contains_archetype(location.archetype_id)) return std::nullopt;
-                auto& archetype = internal::world_archetypes(world).get(location.archetype_id).value().get();
-                auto fetch      = WorldQuery<D>::init_fetch(world, fetch_state(), last_run, this_run);
-                auto filter     = WorldQuery<F>::init_fetch(world, filter_state(), last_run, this_run);
-                auto& table     = internal::world_storage_mut(world).tables.get_mut(archetype.table_id()).value().get();
-
-                WorldQuery<D>::set_archetype(fetch, fetch_state(), archetype, table);
-                WorldQuery<F>::set_archetype(filter, filter_state(), archetype, table);
-                if (!QueryFilter<F>::filter_fetch(filter, entity, location.table_idx)) return std::nullopt;
-                return QueryData<D>::fetch(fetch, entity, location.table_idx);
-            });
+    template <typename W, typename... Args>
+        requires query_world<W> && internal::query_invocation<D, F, Args...>
+    auto get_with_ticks(W& world, Entity entity, Tick last_run, Tick this_run, Args&&... args) {
+        return query_with_ticks(world, last_run, this_run).get(entity, std::forward<Args>(args)...);
     }
-    /** @brief Fetch query data for a specific entity, updating archetypes first. */
-    typename internal::AddOptional<typename QueryData<D>::Item>::type get_with_ticks(World& world,
-                                                                                     Entity entity,
-                                                                                     Tick last_run,
-                                                                                     Tick this_run) {
-        update_archetypes(world);
-        return get_manual_with_ticks(world, entity, last_run, this_run);
+    template <typename W, typename... Args>
+        requires query_world<W> && internal::query_invocation<D, F, Args...>
+    auto get(W& world, Entity entity, Args&&... args) {
+        return query(world).get(entity, std::forward<Args>(args)...);
     }
-    /** @brief Fetch query data for a specific entity using the world's ticks. */
-    typename internal::AddOptional<typename QueryData<D>::Item>::type get_manual(World& world, Entity entity) {
-        return get_manual_with_ticks(world, entity, internal::world_last_change_tick(world),
-                                     internal::world_change_tick(world));
+    template <typename W, typename... Args>
+        requires query_world<W> && internal::query_invocation<D, F, Args...>
+    auto get_manual_with_ticks(W& world, Entity entity, Tick last_run, Tick this_run, Args&&... args) {
+        return get_with_ticks(world, entity, last_run, this_run, std::forward<Args>(args)...);
     }
-    /** @brief Fetch query data for a specific entity (updates archetypes, uses world ticks). */
-    typename internal::AddOptional<typename QueryData<D>::Item>::type get(World& world, Entity entity) {
-        update_archetypes(world);
-        return get_manual_with_ticks(world, entity, internal::world_last_change_tick(world),
-                                     internal::world_change_tick(world));
+    template <typename W, typename... Args>
+        requires query_world<W> && internal::query_invocation<D, F, Args...>
+    auto get_manual(W& world, Entity entity, Args&&... args) {
+        return get(world, entity, std::forward<Args>(args)...);
     }
     /** @brief Const-world overload of query_with_ticks. */
     Query<D, F> query_with_ticks(const World& world, Tick last_run, Tick this_run)
@@ -228,64 +220,6 @@ struct QueryState {
         requires readonly_query_data<D>
     {
         return query_manual(const_cast<World&>(world));
-    }
-    /** @brief Const-world overload of iter_with_ticks. */
-    QueryIter<D, F> iter_with_ticks(const World& world, Tick last_run, Tick this_run)
-        requires readonly_query_data<D>
-    {
-        return iter_with_ticks(const_cast<World&>(world), last_run, this_run);
-    }
-    /** @brief Const-world overload of iter. */
-    QueryIter<D, F> iter(const World& world)
-        requires readonly_query_data<D>
-    {
-        return iter(const_cast<World&>(world));
-    }
-    /** @brief Const-world overload of iter_manual_with_ticks. */
-    QueryIter<D, F> iter_manual_with_ticks(const World& world, Tick last_run, Tick this_run)
-        requires readonly_query_data<D>
-    {
-        return iter_manual_with_ticks(const_cast<World&>(world), last_run, this_run);
-    }
-    /** @brief Const-world overload of iter_manual. */
-    QueryIter<D, F> iter_manual(const World& world)
-        requires readonly_query_data<D>
-    {
-        return iter_manual(const_cast<World&>(world));
-    }
-    /** @brief Const-world overload of get_manual_with_ticks. */
-    typename internal::AddOptional<typename QueryData<D>::Item>::type get_manual_with_ticks(const World& world,
-                                                                                            Entity entity,
-                                                                                            Tick last_run,
-                                                                                            Tick this_run)
-        requires readonly_query_data<D>
-    {
-        return get_manual_with_ticks(const_cast<World&>(world), entity, last_run, this_run);
-    }
-    /** @brief Const-world overload of get_with_ticks. */
-    typename internal::AddOptional<typename QueryData<D>::Item>::type get_with_ticks(const World& world,
-                                                                                     Entity entity,
-                                                                                     Tick last_run,
-                                                                                     Tick this_run)
-        requires readonly_query_data<D>
-    {
-        update_archetypes(world);
-        return get_manual_with_ticks(world, entity, last_run, this_run);
-    }
-    /** @brief Const-world overload of get_manual. */
-    typename internal::AddOptional<typename QueryData<D>::Item>::type get_manual(const World& world, Entity entity)
-        requires readonly_query_data<D>
-    {
-        return get_manual_with_ticks(world, entity, internal::world_last_change_tick(world),
-                                     internal::world_change_tick(world));
-    }
-    /** @brief Const-world overload of get. */
-    typename internal::AddOptional<typename QueryData<D>::Item>::type get(const World& world, Entity entity)
-        requires readonly_query_data<D>
-    {
-        update_archetypes(world);
-        return get_manual_with_ticks(world, entity, internal::world_last_change_tick(world),
-                                     internal::world_change_tick(world));
     }
 
    private:

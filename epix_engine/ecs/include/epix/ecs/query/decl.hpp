@@ -1,12 +1,15 @@
 #pragma once
 
 #ifndef EPIX_CXX_MODULE
+#include <array>
 #include <concepts>
 #include <epix/common.hpp>
 #include <epix/utils.hpp>
 #include <functional>
 #include <optional>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 #endif
 
 #include <epix/ecs/archetype/archetype.hpp>
@@ -32,18 +35,105 @@ struct QueryFilter {};
 EPIX_EXPORT struct EPIX_API FilteredAccess;
 
 namespace internal {
+struct NoQueryArgs {};
+
+template <typename Q, typename = void>
+struct QueryArgsOf {
+    using type = NoQueryArgs;
+};
+template <typename Q>
+struct QueryArgsOf<Q, std::void_t<typename WorldQuery<Q>::Args>> {
+    using type = typename WorldQuery<Q>::Args;
+};
+template <typename Q>
+using query_args_t = typename QueryArgsOf<Q>::type;
+template <typename Q>
+constexpr bool has_query_args = !std::same_as<query_args_t<Q>, NoQueryArgs>;
+
+template <typename Q>
+concept query_fetch_constructor = std::copyable<query_args_t<Q>> &&
+    ((has_query_args<Q> && requires(World& world, const typename WorldQuery<Q>::State& state, Tick tick,
+                                   query_args_t<Q> args) {
+        { WorldQuery<Q>::init_fetch(world, state, tick, tick, std::move(args)) } ->
+            std::same_as<typename WorldQuery<Q>::Fetch>;
+    }) || (!has_query_args<Q> && requires(World& world, const typename WorldQuery<Q>::State& state, Tick tick) {
+        { WorldQuery<Q>::init_fetch(world, state, tick, tick) } -> std::same_as<typename WorldQuery<Q>::Fetch>;
+    }));
+
+// Keep the public no/single/tuple spelling at each composition boundary.
+// Inside that boundary use one tuple of positional slots, regardless of arity.
+template <typename Tuple>
+struct QueryArgShape;
+template <typename... A>
+struct QueryArgShape<std::tuple<A...>> {
+    using Values = std::tuple<A...>;
+    using First = std::tuple_element_t<0, std::tuple<A..., NoQueryArgs>>;
+    using Packed = std::conditional_t<(sizeof...(A) <= 1), First, Values>;
+    static Values own(const A&... args) { return {args...}; }
+    // Conversions to the declared argument types live through the callback.
+    static decltype(auto) with(auto&& fn, const A&... args) { return fn(std::tie(args...)); }
+    static decltype(auto) unpack(const Packed& args) {
+        if constexpr (sizeof...(A) == 0) return Values{};
+        else if constexpr (sizeof...(A) == 1) return std::tie(args);
+        else return (args);
+    }
+};
+
+template <typename... Qs>
+struct QueryArgLayout : QueryArgShape<decltype(std::tuple_cat(
+    std::declval<std::conditional_t<has_query_args<Qs>, std::tuple<query_args_t<Qs>>, std::tuple<>>>()...))> {
+    template <std::size_t I>
+    static decltype(auto) get(const auto& args) {
+        if constexpr (!present[I]) return NoQueryArgs{};
+        else {
+            constexpr auto slot = [] {
+                std::size_t n = 0;
+                for (std::size_t j = 0; j < I; ++j) n += present[j];
+                return n;
+            }();
+            return std::get<slot>(args);
+        }
+    }
+private:
+    static constexpr std::array<bool, sizeof...(Qs)> present{has_query_args<Qs>...};
+};
+
+template <typename D, typename F, typename... Args>
+concept query_invocation = requires(Args&&... args) {
+    QueryArgLayout<D, F>::own(std::forward<Args>(args)...);
+};
+
+// Argument-aware descriptors must retain needed argument values in Fetch,
+// not references into the invocation. An iterator can outlive its QueryIter range.
+struct QueryFetchInit {
+    World& world;
+    Tick last, now;
+
+    template <typename Q>
+    auto make(const typename WorldQuery<Q>::State& state, const query_args_t<Q>& args) const {
+        using Wq = WorldQuery<Q>;
+        if constexpr (!has_query_args<Q>) return Wq::init_fetch(world, state, last, now);
+        else if constexpr (requires { Wq::init_fetch(world, state, last, now, args); }) {
+            return Wq::init_fetch(world, state, last, now, args);
+        } else {
+            // Preserve the existing contract for a leaf that accepts Args&&.
+            return Wq::init_fetch(world, state, last, now, query_args_t<Q>(args));
+        }
+    }
+};
+
 template <typename Q>
 concept world_query = requires(WorldQuery<Q> q) {
     typename WorldQuery<Q>::Fetch;
     typename WorldQuery<Q>::State;
     requires std::copyable<typename WorldQuery<Q>::Fetch>;
+    requires query_fetch_constructor<Q>;
     requires std::movable<typename WorldQuery<Q>::State>;
     requires std::copyable<typename WorldQuery<Q>::State>;
     requires requires(const WorldQuery<Q>::State& state, WorldQuery<Q>::State& state_mut, WorldQuery<Q>::Fetch& fetch,
                       World& world, Tick tick, const Archetype& archetype, Table& table, const FilteredAccess& access,
                       FilteredAccess& access_mut, const Components& components,
                       utils::function_ref<bool(TypeId)> contains_component) {
-        { WorldQuery<Q>::init_fetch(world, state, tick, tick) } -> std::same_as<typename WorldQuery<Q>::Fetch>;
         { WorldQuery<Q>::set_archetype(fetch, state, archetype, table) } -> std::same_as<void>;
         // { Q::set_table(fetch, state, table) } -> std::same_as<void>;
         {

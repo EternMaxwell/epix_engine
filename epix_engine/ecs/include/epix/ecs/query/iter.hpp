@@ -70,11 +70,14 @@ struct QueryIterCursor {
                     const Archetypes* archetypes,
                     const QueryState<D, F>* state,
                     Tick last_run,
-                    Tick this_run)
+                    Tick this_run,
+                    const typename internal::QueryArgLayout<D, F>::Values& args)
         : archetype_ids(state->matched_archetype_ids()),
           archetype_entities(),
-          fetch(WorldQuery<D>::init_fetch(*world, state->fetch_state(), last_run, this_run)),
-          filter(WorldQuery<F>::init_fetch(*world, state->filter_state(), last_run, this_run)),
+          fetch(internal::QueryFetchInit{*world, last_run, this_run}.make<D>(
+              state->fetch_state(), internal::QueryArgLayout<D, F>::template get<0>(args))),
+          filter(internal::QueryFetchInit{*world, last_run, this_run}.make<F>(
+              state->filter_state(), internal::QueryArgLayout<D, F>::template get<1>(args))),
           current_idx(0),
           tables(tables),
           archetypes(archetypes),
@@ -154,21 +157,28 @@ struct QueryIter : std::ranges::view_interface<QueryIter<D, F>> {
     using iterator = QueryIterCursor<D, F>;
     using sentinel = std::default_sentinel_t;
 
-    /** @brief Construct a query-result view from world, state, and tick range. */
+    /** @brief Construct a query-result view for argument-free descriptors. */
     QueryIter(World* world, const QueryState<D, F>* state, Tick last_run, Tick this_run)
+        requires internal::query_invocation<D, F>
+        : QueryIter(world, state, last_run, this_run, {}) {}
+
+    /** @brief Construct a query-result view from world, state, ticks and invocation arguments. */
+    QueryIter(World* world, const QueryState<D, F>* state, Tick last_run, Tick this_run,
+              typename internal::QueryArgLayout<D, F>::Values args)
         : world_(world),
           tables_(&internal::world_storage_mut(*world).tables),
           archetypes_(&internal::world_archetypes(*world)),
           state_(state),
           last_run_(last_run),
-          this_run_(this_run) {}
+          this_run_(this_run),
+          args_(std::move(args)) {}
 
     /** @brief Create a cursor positioned at the first matching item. */
-    iterator begin() { return iterator(world_, tables_, archetypes_, state_, last_run_, this_run_); }
+    iterator begin() { return iterator(world_, tables_, archetypes_, state_, last_run_, this_run_, args_); }
     iterator begin() const
         requires readonly_query_data<D>
     {
-        return iterator(world_, tables_, archetypes_, state_, last_run_, this_run_);
+        return iterator(world_, tables_, archetypes_, state_, last_run_, this_run_, args_);
     }
     /** @brief Return the lightweight end sentinel. */
     sentinel end() const noexcept { return {}; }
@@ -194,6 +204,7 @@ struct QueryIter : std::ranges::view_interface<QueryIter<D, F>> {
     const QueryState<D, F>* state_;
     Tick last_run_;
     Tick this_run_;
+    [[no_unique_address]] typename internal::QueryArgLayout<D, F>::Values args_;
 };
 }  // namespace epix::ecs
 

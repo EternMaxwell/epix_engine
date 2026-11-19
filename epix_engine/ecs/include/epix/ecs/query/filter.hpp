@@ -139,12 +139,19 @@ template <internal::world_query... Fs>
 struct WorldQuery<Or<Fs...>> {
     using Fetch = std::tuple<OrFetch<Fs>...>;
     using State = std::tuple<typename WorldQuery<Fs>::State...>;
-    static Fetch init_fetch(World& world, const State& state, Tick last_run, Tick this_run) {
+    using Layout = internal::QueryArgLayout<Fs...>;
+    using Args = typename Layout::Packed;
+    static Fetch init_fetch(World& world, const State& state, Tick last, Tick now, const Args& args) {
+        const internal::QueryFetchInit init{world, last, now};
+        const auto& slots = Layout::unpack(args);
         return [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-            return std::make_tuple(
-                OrFetch<Fs>{.fetch   = WorldQuery<Fs>::init_fetch(world, std::get<Is>(state), last_run, this_run),
-                            .matches = false}...);
+            return Fetch{OrFetch<Fs>{.fetch = init.make<Fs>(std::get<Is>(state), Layout::template get<Is>(slots))}...};
         }(std::index_sequence_for<Fs...>{});
+    }
+    static Fetch init_fetch(World& world, const State& state, Tick last, Tick now)
+        requires std::same_as<Args, internal::NoQueryArgs>
+    {
+        return init_fetch(world, state, last, now, {});
     }
     static void set_archetype(Fetch& fetch, const State& state, const Archetype& archetype, Table& table) {
         [&]<std::size_t... Is>(std::index_sequence<Is...>) {
