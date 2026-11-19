@@ -670,6 +670,41 @@ std::pair<ShaderImport, std::vector<ShaderImport>> Shader::preprocess(std::strin
     std::optional<ShaderImport> import_path;
     std::vector<ShaderImport> imports;
 
+    const auto append_wgsl_imports = [&](std::string_view text) {
+        while (true) {
+            while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r'))
+                text.remove_prefix(1);
+            if (text.empty()) return;
+
+            std::string_view provider;
+            if (text.front() == '"') {
+                const auto end_quote = text.find('"', 1);
+                provider            = end_quote == std::string_view::npos ? text.substr(1) : text.substr(1, end_quote - 1);
+                text                 = end_quote == std::string_view::npos ? std::string_view{} : text.substr(end_quote + 1);
+                imports.emplace_back(
+                    ShaderImport::asset_path(resolve_asset_path_literal(path, epix::assets::AssetPath(std::string(provider)))));
+            } else {
+                const auto delimiter = text.find_first_of(" \t\r,{ }");
+                provider              = text.substr(0, delimiter == std::string_view::npos ? text.size() : delimiter);
+                while (provider.ends_with("::")) provider.remove_suffix(2);
+                if (!provider.empty()) imports.emplace_back(ShaderImport::custom(normalize_custom_shader_path(provider)));
+                text = delimiter == std::string_view::npos ? std::string_view{} : text.substr(delimiter);
+            }
+
+            std::size_t braces = 0;
+            bool quoted        = false;
+            std::size_t index  = 0;
+            for (; index < text.size(); ++index) {
+                if (text[index] == '"') quoted = !quoted;
+                if (quoted) continue;
+                if (text[index] == '{') ++braces;
+                else if (text[index] == '}' && braces != 0) --braces;
+                else if (text[index] == ',' && braces == 0) break;
+            }
+            text = index == text.size() ? std::string_view{} : text.substr(index + 1);
+        }
+    };
+
     std::size_t pos = 0;
     while (pos < source.size()) {
         std::size_t nl        = source.find('\n', pos);
@@ -696,22 +731,10 @@ std::pair<ShaderImport, std::vector<ShaderImport>> Shader::preprocess(std::strin
             // e.g. #define_import_path some::module::name
             import_path = ShaderImport::custom(normalize_custom_shader_path(rest));
         } else if (directive == "import" && !rest.empty()) {
-            if (rest.starts_with('"')) {
-                // #import "asset/path.wgsl"  (optionally with source:// prefix)
-                // Resolve immediately to the concrete asset path visible from this shader.
-                auto end_q    = rest.find('"', 1);
-                std::string p = end_q == std::string_view::npos ? std::string(rest.substr(1))
-                                                                : std::string(rest.substr(1, end_q - 1));
-                imports.emplace_back(
-                    ShaderImport::asset_path(resolve_asset_path_literal(path, epix::assets::AssetPath(std::move(p)))));
-            } else {
-                // #import some::module::name  (possibly with "as alias")
-                std::size_t as_pos = rest.find(" as ");
-                std::string name   = std::string(as_pos == std::string_view::npos ? rest : rest.substr(0, as_pos));
-                // trim trailing whitespace
-                while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) name.pop_back();
-                imports.emplace_back(ShaderImport::custom(normalize_custom_shader_path(name)));
-            }
+            // The dependency is the provider before an optional item list or
+            // alias. Item selection is handled later by the composer, but the
+            // asset graph must depend on the provider itself.
+            append_wgsl_imports(rest);
         }
     }
 

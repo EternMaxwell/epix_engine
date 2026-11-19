@@ -53,6 +53,21 @@ TEST(ShaderPreprocessWgsl, ResolvesAllFourImportFormsToDistinctTargets) {
     EXPECT_NE(imports[3].as_asset_path().path.generic_string(), "shared/relative.wgsl");
 }
 
+TEST(ShaderPreprocessWgsl, TracksProvidersForGroupedAliasedAndMultipleImports) {
+    const auto [import_path, imports] = Shader::preprocess(
+        "#import ui::math::{clamp, mix as blend}, ui::second as Second\n"
+        "#import \"common/math.wgsl\"::{dot, length}\n",
+        "embedded://mesh/main.wgsl");
+
+    EXPECT_TRUE(import_path.is_asset_path());
+    ASSERT_EQ(imports.size(), 3u);
+    ASSERT_TRUE(imports[0].is_custom());
+    EXPECT_EQ(imports[0].as_custom(), "ui/math");
+    ASSERT_TRUE(imports[1].is_custom());
+    EXPECT_EQ(imports[1].as_custom(), "ui/second");
+    expect_asset_import(imports[2], "embedded", "mesh/common/math.wgsl");
+}
+
 TEST(ShaderPreprocessSlang, FallsBackToAssetPathWhenNoModuleExists) {
     auto [import_path, imports] = Shader::preprocess_slang("", "shaders/main.slang");
 
