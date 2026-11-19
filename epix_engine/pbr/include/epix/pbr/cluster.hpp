@@ -12,6 +12,9 @@
 #include <epix/camera.hpp>
 #include <epix/common.hpp>
 #include <epix/pbr/light_cluster.hpp>
+#include <epix/pbr/light_probe.hpp>
+#include <epix/pbr/point_light.hpp>
+#include <epix/pbr/spot_light.hpp>
 #include <epix/render.hpp>
 #include <glm/glm.hpp>
 #include <optional>
@@ -466,6 +469,10 @@ EPIX_EXPORT struct ViewClusterBindings {
         ++n_indices;
     }
 
+    /** @brief Preserve an unresolved object's slot (Bevy #22621).
+     * The storage shader treats this unsigned representation as signed -1. */
+    void push_dummy_index() { push_index(~std::uint32_t{0}); }
+
     /** @brief The number of indices pushed (Bevy `n_indices`). */
     std::size_t indices_count() const noexcept { return n_indices; }
     /** @brief The number of offsets pushed (Bevy `n_offsets`). */
@@ -552,14 +559,22 @@ EPIX_EXPORT struct ExtractedClusterableObjectElement {
     enum class Kind {
         /** @brief The counts for the cluster whose objects follow. */
         ClusterHeader,
-        /** @brief One clusterable object. */
-        ClusterableObjectEntity,
+        /** @brief A light with a render-world entity. */
+        Light,
+        /** @brief A reflection probe identified in the main world. */
+        ReflectionProbe,
+        /** @brief An irradiance volume identified in the main world. */
+        IrradianceVolume,
+        /** @brief A decal with a render-world entity. */
+        Decal,
     } kind = Kind::ClusterHeader;
 
     /** @brief The counts, when `kind` is `ClusterHeader`. */
     ClusterableObjectCounts counts{};
-    /** @brief The object, when `kind` is `ClusterableObjectEntity`. */
+    /** @brief Render-world identity, for a light or decal. */
     ecs::Entity entity{};
+    /** @brief Main-world identity, for either probe kind. */
+    render::sync_world::MainEntity main_entity{ecs::Entity{}};
 };
 
 /** @brief The clusterable objects a view extracted, as the flat list above (Bevy
@@ -575,62 +590,16 @@ EPIX_EXPORT struct ExtractedClusterableObjects {
  *  inserts the bindings; it is a function here so the walk itself - which is
  *  where the behaviour lives - can be verified without a device.
  *
- *  Three rules come from the walk: a cluster's offset is the *current* index
- *  count, so it points at the first index the cluster's objects will add; an
- *  object with no entry in the global index map is skipped; and in the uniform
- *  form, where the index list cannot grow past `MAX_INDICES`, hitting that limit
- *  stops the walk for the whole view, keeping what was already written. The
- *  storage form has no such limit. */
+ * Unresolved objects retain a -1 slot, so later ranges remain aligned with
+ * the cluster counts. Probes resolve through the view's gathered record map,
+ * not the global light/decal map (Bevy #22621). */
 EPIX_EXPORT EPIX_API ViewClusterBindings prepare_view_cluster_bindings(
     const std::vector<ExtractedClusterableObjectElement>& data,
     const std::unordered_map<ecs::Entity, std::size_t>& entity_to_index,
     wgpu::BufferBindingType binding_type,
-    bool supports_storage_buffers);
-
-/** @brief What one view's extraction produces (Bevy `extract_clusters`,
- *  `bevy_pbr/src/cluster.rs:278-285`): the flat records plus the view's cluster
- *  geometry. */
-EPIX_EXPORT struct ExtractedViewClusters {
-    ExtractedClusterableObjects objects;
-    ExtractedClusterConfig config;
-};
-
-/** @brief Build a view's extracted cluster records from its `Clusters`
- *  component (Bevy `extract_clusters`, `bevy_pbr/src/cluster.rs:259-285`).
- *
- *  The mapper is called with each clusterable object's main-world entity and
- *  fills the render-world entity to record; returning false means that entity
- *  was not synced, and Bevy skips it rather than failing - the same
- *  `mapper.get(...).is_ok()` shape. Bevy also reserves
- *  `clusters.len() + total_entities` up front, which the reserve below mirrors.
- *
- *  The system half - the `Extract` query with `RenderEntity`, the removal from
- *  inactive cameras, and the component insertion - lands with the plugin that
- *  schedules it; this is the part with the behaviour. */
-EPIX_EXPORT template <typename Mapper>
-    requires std::invocable<Mapper&, ecs::Entity, ecs::Entity&> &&
-                 std::convertible_to<std::invoke_result_t<Mapper&, ecs::Entity, ecs::Entity&>, bool>
-ExtractedViewClusters extract_view_clusters(const Clusters& clusters, Mapper&& mapper) {
-    std::size_t entity_count = 0;
-    for (const auto& cluster : clusters.clusterable_objects) entity_count += cluster.entities.size();
-
-    ExtractedViewClusters extracted;
-    extracted.objects.data.reserve(clusters.clusterable_objects.size() + entity_count);
-    for (const auto& cluster : clusters.clusterable_objects) {
-        extracted.objects.data.push_back(ExtractedClusterableObjectElement{
-            .kind = ExtractedClusterableObjectElement::Kind::ClusterHeader, .counts = cluster.counts});
-        for (const ecs::Entity clusterable : cluster.entities) {
-            ecs::Entity render_entity{};
-            if (!mapper(clusterable, render_entity)) continue;  // not synced: Bevy skips it
-            extracted.objects.data.push_back(ExtractedClusterableObjectElement{
-                .kind = ExtractedClusterableObjectElement::Kind::ClusterableObjectEntity, .entity = render_entity});
-        }
-    }
-
-    extracted.config = ExtractedClusterConfig{
-        .near_plane = clusters.near_plane, .far_plane = clusters.far_plane, .dimensions = clusters.dimensions};
-    return extracted;
-}
+    bool supports_storage_buffers,
+    const RenderViewLightProbes<EnvironmentMapLight>* environment_maps = nullptr,
+    const RenderViewLightProbes<IrradianceVolume>* irradiance_volumes = nullptr);
 
 /** @brief Extract each view's cluster records into the render world (Bevy
  *  `extract_clusters`, `bevy_pbr/src/cluster.rs:245-287`).
@@ -641,9 +610,8 @@ ExtractedViewClusters extract_view_clusters(const Clusters& clusters, Mapper&& m
  *  and an active one has them inserted on its render entity, which is the
  *  `RenderEntity` the query already required.
  *
- *  The mapper query is Bevy's: it resolves each clusterable object's main-world
- *  entity to its render entity inside `extract_view_clusters`, and an object
- *  that has no `RenderEntity` is skipped rather than failing. Bevy reads the
+ *  The mapper retains main-world probe identities even without `RenderEntity`
+ *  (Bevy #22621). Lights and decals still use render-world identities. Bevy reads the
  *  render entity through `Commands::get_entity(..).expect(..)`; Epix's
  *  `Commands::entity` does not validate, so the expectation has no counterpart
  *  here. */
@@ -652,6 +620,9 @@ EPIX_EXPORT EPIX_API void extract_clusters(
     app::Extract<ecs::Query<
         ecs::Item<const ::epix::render::sync_world::RenderEntity&, const Clusters&, const ::epix::camera::Camera&>>>
         views,
-    app::Extract<ecs::Query<ecs::Item<const ::epix::render::sync_world::RenderEntity&>>> mapper);
+    app::Extract<ecs::Query<
+        ecs::Item<ecs::Opt<const render::sync_world::RenderEntity&>, ecs::Has<EnvironmentMapLight>,
+                  ecs::Has<IrradianceVolume>, ecs::Has<ClusteredDecal>>,
+        ecs::Or<ecs::With<PointLight>, ecs::With<SpotLight>, ecs::With<LightProbe>, ecs::With<ClusteredDecal>>>> mapper);
 
 }  // namespace epix::pbr

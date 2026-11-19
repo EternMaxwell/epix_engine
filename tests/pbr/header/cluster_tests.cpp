@@ -154,8 +154,8 @@ TEST(Cluster, LightSideTypesMatchBevyDefaults) {
     EXPECT_TRUE(clusters.clusterable_objects.empty());
 
     VisibleClusterableObjects visible{};
-    visible.entities.push_back(epix::ecs::Entity{});
-    EXPECT_EQ(visible.entities.size(), 1u);
+    visible.point_and_spot_lights.push_back(epix::ecs::Entity{});
+    EXPECT_EQ(visible.point_and_spot_lights.size(), 1u);
 }
 
 /** @brief The ambient light component and resource carry Bevy's defaults: white
@@ -1191,12 +1191,12 @@ TEST(Cluster, ExtractedClusterDataCarriesHeadersBeforeObjects) {
     extracted.data.push_back(ExtractedClusterableObjectElement{
         .kind = ExtractedClusterableObjectElement::Kind::ClusterHeader, .counts = counts});
     extracted.data.push_back(ExtractedClusterableObjectElement{
-        .kind = ExtractedClusterableObjectElement::Kind::ClusterableObjectEntity, .entity = epix::ecs::Entity{}});
+        .kind = ExtractedClusterableObjectElement::Kind::Light, .entity = epix::ecs::Entity{}});
 
     ASSERT_EQ(extracted.data.size(), 2u);
     EXPECT_EQ(extracted.data[0].kind, ExtractedClusterableObjectElement::Kind::ClusterHeader);
     EXPECT_EQ(extracted.data[0].counts.point_lights, 2u) << "the header states what follows";
-    EXPECT_EQ(extracted.data[1].kind, ExtractedClusterableObjectElement::Kind::ClusterableObjectEntity);
+    EXPECT_EQ(extracted.data[1].kind, ExtractedClusterableObjectElement::Kind::Light);
 }
 
 /** @brief The cluster fill walk takes each cluster's offset from the current
@@ -1218,7 +1218,7 @@ TEST(Cluster, PrepareClusterBindingsFollowsTheRecordWalk) {
     };
     const auto object = [](epix::ecs::Entity entity) {
         return ExtractedClusterableObjectElement{
-            .kind = ExtractedClusterableObjectElement::Kind::ClusterableObjectEntity, .entity = entity};
+            .kind = ExtractedClusterableObjectElement::Kind::Light, .entity = entity};
     };
 
     // Distinct entities: a default-constructed Entity is the same value each
@@ -1247,11 +1247,14 @@ TEST(Cluster, PrepareClusterBindingsFollowsTheRecordWalk) {
         std::get<epix::pbr::ViewClusterBuffersStorage>(bindings.buffers.buffers).clusterable_object_index_lists.get().data;
     EXPECT_EQ(indices, (std::vector<std::uint32_t>{4u, 9u, 4u})) << "the objects' global indices, in order";
 
-    // An object with no entry in the global map contributes nothing.
+    // Bevy #22621 retains unresolved slots, so later counts stay aligned.
     entity_to_index.erase(second);
     const auto skipped =
         prepare_view_cluster_bindings(records, entity_to_index, wgpu::BufferBindingType::eStorage, true);
-    EXPECT_EQ(skipped.indices_count(), 2u) << "the unmapped object is skipped, not an error";
+    EXPECT_EQ(skipped.indices_count(), 3u);
+    EXPECT_EQ(std::get<epix::pbr::ViewClusterBuffersStorage>(skipped.buffers.buffers)
+                  .clusterable_object_index_lists.get().data,
+              (std::vector<std::uint32_t>{4u, ~0u, 4u}));
 
     // The uniform form stops at MAX_INDICES; the storage form does not.
     std::vector<ExtractedClusterableObjectElement> many{header(1)};
@@ -1269,57 +1272,47 @@ TEST(Cluster, PrepareClusterBindingsFollowsTheRecordWalk) {
  *  per cluster, then that cluster's synced objects - and carries the geometry
  *  across; an unsynced object is skipped (Bevy `extract_clusters`,
  *  `bevy_pbr/src/cluster.rs:259-285`). */
-TEST(Cluster, ExtractViewClustersBuildsHeadersThenSyncedObjects) {
-    using epix::pbr::extract_view_clusters;
-    using epix::pbr::ExtractedClusterableObjectElement;
-    using epix::pbr::VisibleClusterableObjects;
-    using epix::pbr::Clusters;
+TEST(Cluster, ExtractViewClustersRetainsMainWorldProbeIdentities) {
+    namespace pbr = epix::pbr;
+    using Element = pbr::ExtractedClusterableObjectElement;
+    using epix::render::sync_world::RenderEntity;
+    using epix::render::sync_world::MainEntity;
+    epix::ecs::World main(3), render(3);
+    render.insert_resource(epix::app::ExtractedWorld{main});
+    const auto target=render.spawn().id();
+    const auto render_a=render.spawn().id(), render_b=render.spawn().id();
+    const auto main_a=main.spawn(RenderEntity{render_a},pbr::PointLight{}).id();
+    const auto main_b=main.spawn(RenderEntity{render_b},pbr::SpotLight{}).id();
+    const auto reflection=main.spawn(pbr::LightProbe{},pbr::EnvironmentMapLight{}).id();
+    const auto irradiance=main.spawn(pbr::LightProbe{},pbr::IrradianceVolume{}).id();
 
-    const epix::ecs::Entity main_a = epix::ecs::Entity::from_index(10);
-    const epix::ecs::Entity main_b = epix::ecs::Entity::from_index(11);
-    const epix::ecs::Entity unsynced = epix::ecs::Entity::from_index(12);
-    const epix::ecs::Entity render_a = epix::ecs::Entity::from_index(20);
-    const epix::ecs::Entity render_b = epix::ecs::Entity::from_index(21);
-
-    Clusters clusters;
-    clusters.near_plane  = 0.1f;
-    clusters.far_plane   = 100.0f;
-    clusters.dimensions  = glm::uvec3(4, 4, 8);
-    VisibleClusterableObjects first_cluster;
-    first_cluster.counts.point_lights = 2;
-    first_cluster.entities            = {main_a, unsynced};
-    VisibleClusterableObjects second_cluster;
-    second_cluster.counts.spot_lights = 1;
-    second_cluster.entities           = {main_b};
-    clusters.clusterable_objects      = {first_cluster, second_cluster};
-
-    // The mapper reports only the entities that were synced to the render world.
-    const auto mapper = [&](epix::ecs::Entity main, epix::ecs::Entity& out) {
-        if (main == main_a) {
-            out = render_a;
-            return true;
-        }
-        if (main == main_b) {
-            out = render_b;
-            return true;
-        }
-        return false;  // `unsynced` has no render entity
-    };
-
-    const auto extracted = extract_view_clusters(clusters, mapper);
-    ASSERT_EQ(extracted.objects.data.size(), 4u) << "two headers and two synced objects; the unsynced one is skipped";
-    EXPECT_EQ(extracted.objects.data[0].kind, ExtractedClusterableObjectElement::Kind::ClusterHeader);
-    EXPECT_EQ(extracted.objects.data[0].counts.point_lights, 2u);
-    ASSERT_EQ(extracted.objects.data[1].kind, ExtractedClusterableObjectElement::Kind::ClusterableObjectEntity);
-    EXPECT_EQ(extracted.objects.data[1].entity, render_a) << "the render entity, not the main one";
-    EXPECT_EQ(extracted.objects.data[2].kind, ExtractedClusterableObjectElement::Kind::ClusterHeader)
-        << "the unsynced object contributed nothing";
-    EXPECT_EQ(extracted.objects.data[2].counts.spot_lights, 1u);
-    EXPECT_EQ(extracted.objects.data[3].entity, render_b);
-
-    EXPECT_FLOAT_EQ(extracted.config.near_plane, 0.1f);
-    EXPECT_FLOAT_EQ(extracted.config.far_plane, 100.0f);
-    EXPECT_EQ(extracted.config.dimensions, glm::uvec3(4, 4, 8));
+    pbr::Clusters clusters;
+    clusters.near_plane=0.1f;clusters.far_plane=100.0f;clusters.dimensions={4,4,8};
+    pbr::ObjectsInCluster first,second;
+    first.add_point_light(main_a);first.add_reflection_probe(reflection);
+    second.add_spot_light(main_b);second.add_irradiance_volume(irradiance);
+    clusters.clusterable_objects={first,second};
+    main.spawn(RenderEntity{target},clusters,epix::camera::Camera{});
+    auto system=epix::ecs::make_system_unique(pbr::extract_clusters);
+    system->initialize(render);
+    ASSERT_TRUE(system->run({},render));
+    system->apply_deferred(render);
+    const auto& objects=render.entity(target).get<pbr::ExtractedClusterableObjects>()->get().data;
+    ASSERT_EQ(objects.size(),6u);
+    EXPECT_EQ(objects[0].kind,Element::Kind::ClusterHeader);
+    EXPECT_EQ(objects[0].counts.point_lights,1u);
+    EXPECT_EQ(objects[0].counts.reflection_probes,1u);
+    EXPECT_EQ(objects[1].kind,Element::Kind::Light);EXPECT_EQ(objects[1].entity,render_a);
+    EXPECT_EQ(objects[2].kind,Element::Kind::ReflectionProbe);
+    EXPECT_EQ(objects[2].main_entity,MainEntity{reflection});
+    EXPECT_EQ(objects[3].kind,Element::Kind::ClusterHeader);
+    EXPECT_EQ(objects[3].counts.spot_lights,1u);
+    EXPECT_EQ(objects[4].kind,Element::Kind::Light);EXPECT_EQ(objects[4].entity,render_b);
+    EXPECT_EQ(objects[5].kind,Element::Kind::IrradianceVolume);
+    EXPECT_EQ(objects[5].main_entity,MainEntity{irradiance});
+    const auto& config=render.entity(target).get<pbr::ExtractedClusterConfig>()->get();
+    EXPECT_FLOAT_EQ(config.near_plane,0.1f);EXPECT_FLOAT_EQ(config.far_plane,100.0f);
+    EXPECT_EQ(config.dimensions,glm::uvec3(4,4,8));
 }
 
 /** @brief The cluster factors and z-slice boundaries follow Bevy's formulas for
@@ -1766,7 +1759,7 @@ TEST(Cluster, ClustersUpdateDerivesTilesThenDimensions) {
     // Clear zeroes the layout, including the dimensions.
     clusters.near_plane = 0.5f;
     clusters.far_plane  = 90.0f;
-    clusters.clusterable_objects.push_back(VisibleClusterableObjects{});
+    clusters.clusterable_objects.push_back(epix::pbr::ObjectsInCluster{});
     clusters.clear();
     EXPECT_EQ(clusters.tile_size, glm::uvec2(1, 1));
     EXPECT_EQ(clusters.dimensions, glm::uvec3(0u)) << "zero, not one, after a clear";
@@ -2131,7 +2124,7 @@ TEST(Cluster, ClusterInsertionCountsByKind) {
 
     // Each kind bumps exactly one counter and leaves the rest alone, which
     // matters because these counts become the shader's offsets and counts.
-    VisibleClusterableObjects cluster;
+    epix::pbr::ObjectsInCluster cluster;
     insert_object_into_cluster(cluster, epix::ecs::Entity::from_index(1), kind(ClusterableObjectType::Kind::PointLight));
     insert_object_into_cluster(cluster, epix::ecs::Entity::from_index(2), kind(ClusterableObjectType::Kind::PointLight));
     insert_object_into_cluster(cluster, epix::ecs::Entity::from_index(3), kind(ClusterableObjectType::Kind::SpotLight));
@@ -2146,23 +2139,23 @@ TEST(Cluster, ClusterInsertionCountsByKind) {
     EXPECT_EQ(cluster.counts.reflection_probes, 1u);
     EXPECT_EQ(cluster.counts.irradiance_volumes, 1u);
     EXPECT_EQ(cluster.counts.decals, 1u);
-    EXPECT_EQ(cluster.entities.size(), 6u) << "every object is also listed";
+    EXPECT_EQ(cluster.iter().size(), 6u) << "every object is also listed";
 
     // A row insertion covers x from min to max at one (y, z) and nothing else.
     const glm::uvec3 dims{4, 4, 8};
-    std::vector<VisibleClusterableObjects> clusters(dims.x * dims.y * dims.z);
+    std::vector<epix::pbr::ObjectsInCluster> clusters(dims.x * dims.y * dims.z);
     insert_object_into_cluster_row(clusters, dims, 1, 2, 1, 2, epix::ecs::Entity::from_index(7),
                                    kind(ClusterableObjectType::Kind::PointLight));
 
-    EXPECT_EQ(clusters[cluster_index(dims, 0, 1, 2)].entities.size(), 0u) << "before the row";
-    EXPECT_EQ(clusters[cluster_index(dims, 3, 1, 2)].entities.size(), 0u) << "after it";
+    EXPECT_EQ(clusters[cluster_index(dims, 0, 1, 2)].iter().size(), 0u) << "before the row";
+    EXPECT_EQ(clusters[cluster_index(dims, 3, 1, 2)].iter().size(), 0u) << "after it";
     for (std::uint32_t x = 1; x <= 2; ++x) {
         const auto& cell = clusters[cluster_index(dims, x, 1, 2)];
-        EXPECT_EQ(cell.entities.size(), 1u) << "x = " << x;
+        EXPECT_EQ(cell.iter().size(), 1u) << "x = " << x;
         EXPECT_EQ(cell.counts.point_lights, 1u);
     }
     // A different y at the same x must be untouched.
-    EXPECT_EQ(clusters[cluster_index(dims, 1, 2, 2)].entities.size(), 0u) << "the row is at y 1 only";
+    EXPECT_EQ(clusters[cluster_index(dims, 1, 2, 2)].iter().size(), 0u) << "the row is at y 1 only";
 }
 
 /** @brief The uniform-buffer cap keeps only the objects in view, reports when
@@ -3629,7 +3622,7 @@ TEST(Cluster, ClusterDiagnosticsMatchBevy) {
     records.push_back(ExtractedClusterableObjectElement{.kind = ExtractedClusterableObjectElement::Kind::ClusterHeader});
     for (std::size_t index = 0; index <= VIEW_CLUSTER_MAX_INDICES; ++index) {
         ExtractedClusterableObjectElement record;
-        record.kind   = ExtractedClusterableObjectElement::Kind::ClusterableObjectEntity;
+        record.kind   = ExtractedClusterableObjectElement::Kind::Light;
         record.entity = epix::ecs::Entity::from_index(static_cast<std::uint32_t>(index));
         records.push_back(record);
     }
@@ -4147,9 +4140,9 @@ TEST(Cluster, AssignObjectToViewClustersMatchesBevy) {
     view.z_planes                  = epix::pbr::cluster_z_planes(first_slice, far_z, dimensions.z, false);
     const auto frustum             = epix::camera::Frustum::from_clip_from_world(clip_from_view);
 
-    const auto count_assignments = [](const std::vector<VisibleClusterableObjects>& clusters) {
+    const auto count_assignments = [](const std::vector<epix::pbr::ObjectsInCluster>& clusters) {
         std::size_t total = 0;
-        for (const VisibleClusterableObjects& cluster : clusters) total += cluster.entities.size();
+        for (const auto& cluster : clusters) total += cluster.iter().size();
         return total;
     };
     const auto make_object = [](ClusterableObjectType::Kind kind, glm::vec3 position, float range, float outer_angle) {
@@ -4162,7 +4155,7 @@ TEST(Cluster, AssignObjectToViewClustersMatchesBevy) {
     };
 
     const auto assign = [&](const ClusterableObjectAssignmentData& object) {
-        std::vector<VisibleClusterableObjects> clusters(8u * 8u * 8u);
+        std::vector<epix::pbr::ObjectsInCluster> clusters(8u * 8u * 8u);
         std::vector<std::optional<epix::camera::Sphere>> cache(8u * 8u * 8u);
         const bool in_view = assign_object_to_view_clusters(clusters, view, frustum, cache, object);
         return std::pair{in_view, count_assignments(clusters)};
@@ -4385,13 +4378,13 @@ TEST(Cluster, AssignmentWritesGridDepthsAndPerClusterLists) {
     EXPECT_GT(clusters.far_plane, 0.0f) << "the far depth is recorded";
     EXPECT_GE(clusters.far_plane, clusters.near_plane);
     std::size_t assigned = 0;
-    for (const auto& cluster : clusters.clusterable_objects) assigned += cluster.entities.size();
+    for (const auto& cluster : clusters.clusterable_objects) assigned += cluster.iter().size();
     EXPECT_GT(assigned, 0u) << "the light in front of the view reaches clusters";
 
     // The same light on a layer the view does not render is not clustered.
     const auto excluded = run_view(epix::camera::RenderLayers::layer(3), epix::camera::RenderLayers::layer(0));
     std::size_t excluded_assigned = 0;
-    for (const auto& cluster : excluded.clusterable_objects) excluded_assigned += cluster.entities.size();
+    for (const auto& cluster : excluded.clusterable_objects) excluded_assigned += cluster.iter().size();
     EXPECT_EQ(excluded_assigned, 0u) << "an object on another layer never reaches the view's clusters";
 }
 
@@ -4938,16 +4931,16 @@ TEST(Cluster, ExtractClustersMatchesBevy) {
 
     // One clusterable object is synced to the render world; the other is not, so
     // the mapper query has no row for it.
-    const auto synced_object   = main_world.spawn(RenderEntity{synced_render}).id();
-    const auto unsynced_object = main_world.spawn().id();
+    const auto synced_object   = main_world.spawn(RenderEntity{synced_render}, epix::pbr::PointLight{}).id();
+    const auto unsynced_object = main_world.spawn(epix::pbr::PointLight{}).id();
 
     Clusters clusters;
     clusters.near_plane = 0.1f;
     clusters.far_plane  = 100.0f;
     clusters.dimensions = glm::uvec3(4u, 4u, 8u);
-    VisibleClusterableObjects cluster;
-    cluster.counts   = ClusterableObjectCounts{.point_lights = 2u};
-    cluster.entities = {synced_object, unsynced_object};
+    epix::pbr::ObjectsInCluster cluster;
+    cluster.add_point_light(synced_object);
+    cluster.add_point_light(unsynced_object);
     clusters.clusterable_objects.push_back(cluster);
 
     main_world.spawn(RenderEntity{active_render}, clusters, epix::camera::Camera{});
@@ -4967,7 +4960,7 @@ TEST(Cluster, ExtractClustersMatchesBevy) {
     ASSERT_EQ(objects.data.size(), 2u) << "the cluster header plus the one synced object";
     EXPECT_TRUE(objects.data[0].kind == ExtractedClusterableObjectElement::Kind::ClusterHeader);
     EXPECT_EQ(objects.data[0].counts.point_lights, 2u) << "the header carries the cluster's counts";
-    EXPECT_TRUE(objects.data[1].kind == ExtractedClusterableObjectElement::Kind::ClusterableObjectEntity);
+    EXPECT_TRUE(objects.data[1].kind == ExtractedClusterableObjectElement::Kind::Light);
     EXPECT_EQ(objects.data[1].entity, synced_render) << "the object's render entity is recorded";
     const auto& config = active.get<ExtractedClusterConfig>()->get();
     EXPECT_FLOAT_EQ(config.near_plane, 0.1f);
@@ -5212,7 +5205,7 @@ TEST(Cluster, PointLightFacesComeFromTheVisibilitySystem) {
                                   epix::camera::CubemapVisibleEntities{})
                            .id();
     VisibleClusterableObjects view_objects;
-    view_objects.entities.push_back(light);
+    view_objects.point_and_spot_lights.push_back(light);
     app.world_mut().spawn(view_objects);
 
     const auto mesh_at = [&app](glm::vec3 position) {
@@ -5296,7 +5289,7 @@ TEST(Cluster, SpotLightMeshesComeFromTheVisibilitySystem) {
                                   epix::camera::VisibleMeshEntities{})
                            .id();
     VisibleClusterableObjects view_objects;
-    view_objects.entities.push_back(light);
+    view_objects.point_and_spot_lights.push_back(light);
     app.world_mut().spawn(view_objects);
 
     const auto mesh_at = [&app](std::optional<glm::vec3> position) {
@@ -5355,7 +5348,7 @@ TEST(Cluster, CheckPointLightMeshVisibilityWiring) {
 
         // A view that has the light in its clustered-object set.
         VisibleClusterableObjects view_objects;
-        view_objects.entities.push_back(light);
+        view_objects.point_and_spot_lights.push_back(light);
         app.world_mut().spawn(view_objects);
 
         // Three candidate meshes: one ordinary, one opted out of casting, one not

@@ -373,8 +373,7 @@ void assign_objects_to_clusters(
         clusters.near_plane = first_slice;
         clusters.far_plane  = far_z;
         for (auto& cluster : clusters.clusterable_objects) {
-            cluster.entities.clear();
-            cluster.counts = ClusterableObjectCounts{};
+            cluster.clear();
         }
         clusters.clusterable_objects.resize(static_cast<std::size_t>(clusters.dimensions.x) * clusters.dimensions.y *
                                             clusters.dimensions.z);
@@ -397,13 +396,17 @@ void assign_objects_to_clusters(
                 static_cast<std::size_t>(assignment.dimensions.x) * assignment.dimensions.y * assignment.dimensions.z,
                 std::nullopt);
 
+        VisibleClusterableObjects new_visible;
+        auto& visible_objects = visible ? visible->get() : new_visible;
+        visible_objects.clear();
         for (const ClusterableObjectAssignmentData& object : objects) {
             if (assign_object_to_view_clusters(clusters.clusterable_objects, assignment, frustum, *cluster_spheres,
                                                object)) {
                 (*global_clusterable_objects).entities.insert(object.entity);
-                if (visible.has_value()) visible->get().entities.push_back(object.entity);
+                visible_objects.add(object.entity, object.object_type);
             }
         }
+        if (!visible) commands.entity(view_entity).insert(std::move(new_visible));
     }
 }
 
@@ -414,7 +417,8 @@ bool light_is_visible_to_any_view(const ecs::Query<ecs::Item<const VisibleCluste
                                   ecs::Entity light) {
     for (auto&& [visible] : visible_lights.iter()) {
         // The per-view list is a vector in Bevy and here.
-        if (std::find(visible.entities.begin(), visible.entities.end(), light) != visible.entities.end()) return true;
+        if (std::find(visible.point_and_spot_lights.begin(), visible.point_and_spot_lights.end(), light) !=
+            visible.point_and_spot_lights.end()) return true;
     }
     return false;
 }

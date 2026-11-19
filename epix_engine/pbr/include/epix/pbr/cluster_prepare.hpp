@@ -28,6 +28,8 @@ namespace epix::pbr {
 EPIX_EXPORT EPIX_API void prepare_clusters(
     ecs::Commands commands, ecs::Res<wgpu::Device> render_device, ecs::Res<wgpu::Queue> render_queue,
     ecs::Res<MeshPipeline> mesh_pipeline, ecs::Res<GlobalClusterableObjectMeta> global_clusterable_object_meta,
-    ecs::Query<ecs::Item<ecs::Entity, const ExtractedClusterableObjects&>> views);
+    ecs::Query<ecs::Item<ecs::Entity, const ExtractedClusterableObjects&,
+                         ecs::Opt<const RenderViewLightProbes<EnvironmentMapLight>&>,
+                         ecs::Opt<const RenderViewLightProbes<IrradianceVolume>&>>> views);
 
 }  // namespace epix::pbr

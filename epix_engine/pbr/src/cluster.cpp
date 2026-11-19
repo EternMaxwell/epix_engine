@@ -28,7 +28,10 @@ void extract_clusters(
     app::Extract<ecs::Query<
         ecs::Item<const ::epix::render::sync_world::RenderEntity&, const Clusters&, const ::epix::camera::Camera&>>>
         views,
-    app::Extract<ecs::Query<ecs::Item<const ::epix::render::sync_world::RenderEntity&>>> mapper) {
+    app::Extract<ecs::Query<
+        ecs::Item<ecs::Opt<const render::sync_world::RenderEntity&>, ecs::Has<EnvironmentMapLight>,
+                  ecs::Has<IrradianceVolume>, ecs::Has<ClusteredDecal>>,
+        ecs::Or<ecs::With<PointLight>, ecs::With<SpotLight>, ecs::With<LightProbe>, ecs::With<ClusteredDecal>>>> mapper) {
     for (auto&& [render_entity, clusters, camera] : views.iter()) {
         auto entity_commands = commands.entity(render_entity.id());
         if (!camera.is_active) {
@@ -36,14 +39,27 @@ void extract_clusters(
             continue;
         }
 
-        auto extracted = extract_view_clusters(clusters, [&mapper](ecs::Entity entity, ecs::Entity& render) {
-            const auto row = mapper.get(entity);
-            if (!row.has_value()) return false;  // not synced: Bevy skips it
-            render = std::get<0>(*row).id();
-            return true;
-        });
-
-        entity_commands.insert(std::move(extracted.objects), std::move(extracted.config));
+        ExtractedClusterableObjects extracted;
+        using Element = ExtractedClusterableObjectElement;
+        for (const auto& cluster : clusters.clusterable_objects) {
+            extracted.data.push_back(Element{.kind = Element::Kind::ClusterHeader, .counts = cluster.counts});
+            for (const auto main_entity : cluster.iter()) {
+                const auto row = mapper.get(main_entity);
+                if (!row) {
+                    spdlog::error("[pbr] Couldn't find clustered object {} in the main world", main_entity.index);
+                    continue;
+                }
+                const auto& [maybe_render, reflection, irradiance, decal] = *row;
+                if (maybe_render) extracted.data.push_back(Element{
+                    .kind = decal ? Element::Kind::Decal : Element::Kind::Light, .entity = maybe_render->get().id()});
+                if (reflection) extracted.data.push_back(Element{
+                    .kind = Element::Kind::ReflectionProbe, .main_entity = render::sync_world::MainEntity{main_entity}});
+                if (irradiance) extracted.data.push_back(Element{
+                    .kind = Element::Kind::IrradianceVolume, .main_entity = render::sync_world::MainEntity{main_entity}});
+            }
+        }
+        entity_commands.insert(std::move(extracted), ExtractedClusterConfig{
+            .near_plane = clusters.near_plane, .far_plane = clusters.far_plane, .dimensions = clusters.dimensions});
     }
 }
 
@@ -73,7 +89,9 @@ ViewClusterBindings prepare_view_cluster_bindings(
     const std::vector<ExtractedClusterableObjectElement>& data,
     const std::unordered_map<ecs::Entity, std::size_t>& entity_to_index,
     wgpu::BufferBindingType binding_type,
-    bool supports_storage_buffers) {
+    bool supports_storage_buffers,
+    const RenderViewLightProbes<EnvironmentMapLight>* environment_maps,
+    const RenderViewLightProbes<IrradianceVolume>* irradiance_volumes) {
     ViewClusterBindings bindings{binding_type};
     bindings.clear();
 
@@ -82,8 +100,27 @@ ViewClusterBindings prepare_view_cluster_bindings(
             bindings.push_offset_and_counts(bindings.indices_count(), record.counts);
             continue;
         }
+        using Kind = ExtractedClusterableObjectElement::Kind;
+        if (record.kind == Kind::ReflectionProbe || record.kind == Kind::IrradianceVolume) {
+            const auto* indices = record.kind == Kind::ReflectionProbe
+                                      ? (environment_maps ? &environment_maps->main_entity_to_render_light_probe_index : nullptr)
+                                      : (irradiance_volumes ? &irradiance_volumes->main_entity_to_render_light_probe_index : nullptr);
+            if (indices) {
+                if (const auto found = indices->find(record.main_entity); found != indices->end()) {
+                    bindings.push_index(found->second);
+                    continue;
+                }
+            }
+            spdlog::trace("[pbr] Clustered light probe {} had no assigned index", record.main_entity.id().index);
+            bindings.push_dummy_index();
+            continue;
+        }
         const auto found = entity_to_index.find(record.entity);
-        if (found == entity_to_index.end()) continue;
+        if (found == entity_to_index.end()) {
+            spdlog::error("[pbr] Clustered light or decal {} had no assigned index!", record.entity.index);
+            bindings.push_dummy_index();
+            continue;
+        }
         if (bindings.indices_count() >= VIEW_CLUSTER_MAX_INDICES && !supports_storage_buffers) {
             // Bevy warns here, once per view that overflows (cluster.rs:317-325).
             spdlog::warn(
@@ -99,7 +136,9 @@ ViewClusterBindings prepare_view_cluster_bindings(
 void prepare_clusters(ecs::Commands commands, ecs::Res<wgpu::Device> render_device,
                       ecs::Res<wgpu::Queue> render_queue, ecs::Res<MeshPipeline> mesh_pipeline,
                       ecs::Res<GlobalClusterableObjectMeta> global_clusterable_object_meta,
-                      ecs::Query<ecs::Item<ecs::Entity, const ExtractedClusterableObjects&>> views) {
+                      ecs::Query<ecs::Item<ecs::Entity, const ExtractedClusterableObjects&,
+                                           ecs::Opt<const RenderViewLightProbes<EnvironmentMapLight>&>,
+                                           ecs::Opt<const RenderViewLightProbes<IrradianceVolume>&>>> views) {
     // Whether the index lists may grow past `MAX_INDICES` is a property of the
     // pipeline's binding type, which is why Bevy reads it from `MeshPipeline`
     // rather than from the view.
@@ -107,10 +146,12 @@ void prepare_clusters(ecs::Commands commands, ecs::Res<wgpu::Device> render_devi
     const bool supports_storage_buffers = binding_type == wgpu::BufferBindingType::eStorage ||
                                           binding_type == wgpu::BufferBindingType::eReadOnlyStorage;
 
-    for (auto&& [entity, extracted_clusters] : views.iter()) {
+    for (auto&& [entity, extracted_clusters, environment_maps, irradiance_volumes] : views.iter()) {
         ViewClusterBindings view_clusters_bindings =
             prepare_view_cluster_bindings(extracted_clusters.data, global_clusterable_object_meta->entity_to_index,
-                                          binding_type, supports_storage_buffers);
+                                          binding_type, supports_storage_buffers,
+                                          environment_maps ? &environment_maps->get() : nullptr,
+                                          irradiance_volumes ? &irradiance_volumes->get() : nullptr);
         view_clusters_bindings.write_buffers(*render_device, *render_queue);
         commands.entity(entity).insert(std::move(view_clusters_bindings));
     }

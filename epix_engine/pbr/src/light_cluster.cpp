@@ -1,4 +1,5 @@
 #include <epix/pbr/light_cluster.hpp>
+#include <epix/pbr/probe.hpp>
 
 #include <array>
 #include <cmath>
@@ -12,7 +13,7 @@
 
 namespace epix::pbr {
 
-bool assign_object_to_view_clusters(std::vector<VisibleClusterableObjects>& clusters,
+bool assign_object_to_view_clusters(std::vector<ObjectsInCluster>& clusters,
                                     const ViewClusterAssignment& view,
                                     const camera::Frustum& view_frustum,
                                     std::vector<std::optional<camera::Sphere>>& cluster_spheres,
@@ -362,7 +363,7 @@ ClusterXRange refine_sphere_and_scan_x(glm::uvec3 min_cluster,
     return range;
 }
 
-void insert_object_into_cluster_row(std::vector<VisibleClusterableObjects>& clusters,
+void insert_object_into_cluster_row(std::vector<ObjectsInCluster>& clusters,
                                     glm::uvec3 dimensions,
                                     std::uint32_t y,
                                     std::uint32_t z,
@@ -414,25 +415,41 @@ ClusterAssignmentBounds cluster_assignment_bounds(const camera::Sphere& object_s
     return bounds;
 }
 
-void insert_object_into_cluster(VisibleClusterableObjects& cluster,
+void insert_object_into_cluster(ObjectsInCluster& cluster,
                                 ecs::Entity entity,
                                 const ClusterableObjectType& object_type) {
-    cluster.entities.push_back(entity);
     switch (object_type.kind) {
         case ClusterableObjectType::Kind::PointLight:
-            cluster.counts.point_lights += 1;
+            cluster.add_point_light(entity);
             break;
         case ClusterableObjectType::Kind::SpotLight:
-            cluster.counts.spot_lights += 1;
+            cluster.add_spot_light(entity);
             break;
         case ClusterableObjectType::Kind::ReflectionProbe:
-            cluster.counts.reflection_probes += 1;
+            cluster.add_reflection_probe(entity);
             break;
         case ClusterableObjectType::Kind::IrradianceVolume:
-            cluster.counts.irradiance_volumes += 1;
+            cluster.add_irradiance_volume(entity);
             break;
         case ClusterableObjectType::Kind::Decal:
-            cluster.counts.decals += 1;
+            cluster.add_decal(entity);
+            break;
+    }
+}
+
+void VisibleClusterableObjects::add(ecs::Entity entity, const ClusterableObjectType& object_type) {
+    switch (object_type.kind) {
+        case ClusterableObjectType::Kind::PointLight:
+        case ClusterableObjectType::Kind::SpotLight:
+            point_and_spot_lights.push_back(entity);
+            break;
+        case ClusterableObjectType::Kind::ReflectionProbe:
+            light_probes[meta::type_id<EnvironmentMapLight>()].push_back(entity);
+            break;
+        case ClusterableObjectType::Kind::IrradianceVolume:
+            light_probes[meta::type_id<IrradianceVolume>()].push_back(entity);
+            break;
+        case ClusterableObjectType::Kind::Decal:
             break;
     }
 }

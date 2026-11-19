@@ -79,7 +79,7 @@ TEST(ClusterPrepare, BuildsAndInsertsTheViewBindings) {
     world.insert_resource(std::move(mesh_pipeline));
 
     // One clusterable object is known to the global index map and one is not: the
-    // walk must count the first and skip the second.
+    // walk must keep a placeholder for the second (Bevy #22621).
     const epix::ecs::Entity known{41};
     const epix::ecs::Entity unknown{42};
     pbr::GlobalClusterableObjectMeta meta{wgpu::BufferBindingType::eStorage};
@@ -90,9 +90,9 @@ TEST(ClusterPrepare, BuildsAndInsertsTheViewBindings) {
     extracted.data.push_back(pbr::ExtractedClusterableObjectElement{
         .kind = pbr::ExtractedClusterableObjectElement::Kind::ClusterHeader, .counts = pbr::ClusterableObjectCounts{}});
     extracted.data.push_back(pbr::ExtractedClusterableObjectElement{
-        .kind = pbr::ExtractedClusterableObjectElement::Kind::ClusterableObjectEntity, .entity = known});
+        .kind = pbr::ExtractedClusterableObjectElement::Kind::Light, .entity = known});
     extracted.data.push_back(pbr::ExtractedClusterableObjectElement{
-        .kind = pbr::ExtractedClusterableObjectElement::Kind::ClusterableObjectEntity, .entity = unknown});
+        .kind = pbr::ExtractedClusterableObjectElement::Kind::Light, .entity = unknown});
 
     const epix::ecs::Entity view = world.spawn(std::move(extracted)).id();
 
@@ -100,8 +100,11 @@ TEST(ClusterPrepare, BuildsAndInsertsTheViewBindings) {
                                   epix::ecs::into(epix::pbr::prepare_clusters).set_name("prepare clusters"));
     render_app->get().run_schedule(render::RenderStartup);
 
-    // The bindings are inserted on the view; the walk skipped the unknown object.
+    // The bindings are inserted on the view, including the unresolved slot.
     const auto bindings = world.entity(view).get<pbr::ViewClusterBindings>();
     ASSERT_TRUE(bindings.has_value());
-    EXPECT_EQ(bindings.value().get().n_indices, 1u) << "the unknown clusterable object is skipped, not counted";
+    EXPECT_EQ(bindings.value().get().n_indices, 2u);
+    const auto& data = std::get<pbr::ViewClusterBuffersStorage>(bindings->get().buffers.buffers)
+                           .clusterable_object_index_lists.get().data;
+    EXPECT_EQ(data, (std::vector<std::uint32_t>{5u, ~0u}));
 }

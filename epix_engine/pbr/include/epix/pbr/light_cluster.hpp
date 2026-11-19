@@ -19,8 +19,10 @@
 #include <glm/glm.hpp>
 #include <limits>
 #include <optional>
+#include <span>
 #include <tuple>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -153,11 +155,39 @@ EPIX_EXPORT struct ClusterableObjectCounts {
     std::uint32_t decals             = 0;
 };
 
-/** @brief The clusterable objects visible to one view, with their counts (Bevy
- *  `VisibleClusterableObjects`, `cluster/mod.rs:119-123`). */
-EPIX_EXPORT struct VisibleClusterableObjects {
-    std::vector<ecs::Entity> entities;
+EPIX_EXPORT struct ClusterableObjectType;
+
+/** @brief Per-view visibility, separated by light/probe type (Bevy #22621).
+ * Probe gathering consumes this table instead of performing a second cull. */
+EPIX_EXPORT struct EPIX_API VisibleClusterableObjects {
+    std::vector<ecs::Entity> point_and_spot_lights;
+    std::unordered_map<meta::type_index, std::vector<ecs::Entity>> light_probes;
+
+    void clear() {
+        point_and_spot_lights.clear();
+        light_probes.clear();
+    }
+    void add(ecs::Entity entity, const ClusterableObjectType& object_type);
+};
+
+/** @brief Ordered objects and counts for one cluster (Bevy #22621).
+ * This is not a view's visibility component. */
+EPIX_EXPORT struct ObjectsInCluster {
+   private:
+    std::vector<ecs::Entity> clusterables;
+
+   public:
     ClusterableObjectCounts counts{};
+    void clear() {
+        clusterables.clear();
+        counts = {};
+    }
+    void add_point_light(ecs::Entity entity) { clusterables.push_back(entity); ++counts.point_lights; }
+    void add_spot_light(ecs::Entity entity) { clusterables.push_back(entity); ++counts.spot_lights; }
+    void add_reflection_probe(ecs::Entity entity) { clusterables.push_back(entity); ++counts.reflection_probes; }
+    void add_irradiance_volume(ecs::Entity entity) { clusterables.push_back(entity); ++counts.irradiance_volumes; }
+    void add_decal(ecs::Entity entity) { clusterables.push_back(entity); ++counts.decals; }
+    std::span<const ecs::Entity> iter() const { return clusterables; }
 };
 
 /** @brief A view's cluster layout and the objects it must assign (Bevy
@@ -174,7 +204,7 @@ EPIX_EXPORT struct EPIX_API Clusters {
     float near_plane = 0.0f;
     float far_plane  = 0.0f;
     /** @brief One entry per cluster: the objects that fall in it. */
-    std::vector<VisibleClusterableObjects> clusterable_objects;
+    std::vector<ObjectsInCluster> clusterable_objects;
 
     /** @brief Set the tile size and dimensions for a screen size (Bevy
      *  `Clusters::update`, `cluster/mod.rs:315-333`).
@@ -695,7 +725,7 @@ EPIX_EXPORT EPIX_API SpotLightClusterCull spot_light_cluster_cull(glm::vec3 ligh
  *  `spot_lights`, and the probes, volumes and decals their own. The counts are
  *  what `prepare_lights` writes into the offsets and counts buffer, so a missing
  *  or doubled increment here shifts every later cluster's indices. */
-EPIX_EXPORT EPIX_API void insert_object_into_cluster(VisibleClusterableObjects& cluster,
+EPIX_EXPORT EPIX_API void insert_object_into_cluster(ObjectsInCluster& cluster,
                                                     ecs::Entity entity,
                                                     const ClusterableObjectType& object_type);
 
@@ -708,7 +738,7 @@ EPIX_EXPORT EPIX_API void insert_object_into_cluster(VisibleClusterableObjects& 
  *  index by the z count each step, which walks along x in the layout
  *  `cluster_index` defines. The probes' and decals' loops carry a TODO about
  *  culling them more aggressively with their oriented boxes. */
-EPIX_EXPORT EPIX_API void insert_object_into_cluster_row(std::vector<VisibleClusterableObjects>& clusters,
+EPIX_EXPORT EPIX_API void insert_object_into_cluster_row(std::vector<ObjectsInCluster>& clusters,
                                                         glm::uvec3 dimensions,
                                                         std::uint32_t y,
                                                         std::uint32_t z,
@@ -963,7 +993,7 @@ EPIX_EXPORT struct ViewClusterAssignment {
  *  sphere reaches; and every reached cluster gets the object. Spot lights are the
  *  exception - each cluster they reach is tested against the light's cone first,
  *  using that cluster's bounding sphere, which is why the cache exists. */
-EPIX_EXPORT EPIX_API bool assign_object_to_view_clusters(std::vector<VisibleClusterableObjects>& clusters,
+EPIX_EXPORT EPIX_API bool assign_object_to_view_clusters(std::vector<ObjectsInCluster>& clusters,
                                                         const ViewClusterAssignment& view,
                                                         const camera::Frustum& view_frustum,
                                                         std::vector<std::optional<camera::Sphere>>& cluster_spheres,
