@@ -70,7 +70,7 @@ class ShaderModuleErrors : public testing::TestWithParam<std::tuple<bool, shader
         app.run_schedule(epix::app::Last);
     }
 
-    bool wait(render::CachedPipelineId id) {
+    bool wait(render::CachedComputePipelineId id) {
         const auto& server = app.resource<render::PipelineServer>();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
         tick();
@@ -78,7 +78,7 @@ class ShaderModuleErrors : public testing::TestWithParam<std::tuple<bool, shader
             // Asset replacement must be extracted before inspecting a state
             // that may still describe the shader's previous version.
             tick();
-            const auto state = server.get_pipeline_state(id);
+            const auto state = server.get_compute_pipeline_state(id);
             if (state && (std::holds_alternative<render::Pipeline>(state->get()) ||
                           std::holds_alternative<render::PipelineServerError>(state->get()))) {
                 return true;
@@ -88,7 +88,7 @@ class ShaderModuleErrors : public testing::TestWithParam<std::tuple<bool, shader
         return false;
     }
 
-    void expect_module_error(render::CachedPipelineId id) {
+    void expect_module_error(render::CachedComputePipelineId id) {
         const auto result = app.resource<render::PipelineServer>().get_compute_pipeline(id);
         ASSERT_FALSE(result.has_value()) << "a non-null invalid native handle must not become a ready pipeline";
         const auto* pipeline_error = std::get_if<render::PipelineServerError>(&result.error());
@@ -117,7 +117,7 @@ class ShaderModuleErrors : public testing::TestWithParam<std::tuple<bool, shader
         EXPECT_EQ(type, wgpu::ErrorType::eNoError) << message;
     }
 
-    void dispatch_valid_pipeline(render::CachedPipelineId id) {
+    void dispatch_valid_pipeline(render::CachedComputePipelineId id) {
         const auto pipeline = app.resource<render::PipelineServer>().get_compute_pipeline(id);
         ASSERT_TRUE(pipeline.has_value());
         const auto& device = app.resource<wgpu::Device>();
