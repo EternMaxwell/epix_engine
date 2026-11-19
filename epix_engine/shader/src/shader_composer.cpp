@@ -14,6 +14,7 @@
 #include <system_error>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -184,6 +185,445 @@ static std::string substitute_defs(std::string_view line,
     return out;
 }
 
+struct ImportItem {
+    std::string imported_name;
+    std::string used_name;
+};
+
+struct ImportSpec {
+    std::string module_name;
+    std::string display_name;
+    std::vector<ImportItem> items;
+    bool whole_module = false;
+};
+
+static bool is_identifier_start(char c) {
+    return std::isalpha(static_cast<unsigned char>(c)) || c == '_';
+}
+
+static bool is_identifier_continue(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '_';
+}
+
+static std::string decoration_for_module(std::string_view module_name) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string result = "__epix_import_";
+    result.reserve(result.size() + module_name.size() * 2 + 1);
+    for (const unsigned char c : module_name) {
+        result.push_back(digits[c >> 4]);
+        result.push_back(digits[c & 0x0f]);
+    }
+    result.push_back('_');
+    return result;
+}
+
+static std::string display_module_name(std::string_view module_name) {
+    std::string result(module_name);
+    for (char& c : result) {
+        if (c == '/') c = ':';
+    }
+    std::string expanded;
+    expanded.reserve(result.size() + result.size() / 2);
+    for (std::size_t i = 0; i < result.size(); ++i) {
+        if (result[i] == ':' && (i == 0 || result[i - 1] != ':')) expanded.push_back(':');
+        expanded.push_back(result[i]);
+    }
+    return expanded;
+}
+
+static std::string_view trim_import_item(std::string_view value) {
+    return trim_sv(value);
+}
+
+static std::vector<std::string_view> split_import_list(std::string_view value, bool& valid) {
+    std::vector<std::string_view> result;
+    std::size_t start = 0;
+    int depth = 0;
+    bool quoted = false;
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        const char c = value[i];
+        if (c == '"') quoted = !quoted;
+        if (quoted) continue;
+        if (c == '{') ++depth;
+        if (c == '}') {
+            --depth;
+            if (depth < 0) {
+                valid = false;
+                return {};
+            }
+        }
+        if (c == ',' && depth == 0) {
+            const auto item = trim_import_item(value.substr(start, i - start));
+            if (!item.empty()) result.push_back(item);
+            start = i + 1;
+        }
+    }
+    if (quoted || depth != 0) {
+        valid = false;
+        return {};
+    }
+    const auto item = trim_import_item(value.substr(start));
+    if (!item.empty()) result.push_back(item);
+    return result;
+}
+
+static std::optional<std::pair<std::string_view, std::string_view>> split_import_alias(std::string_view value) {
+    int depth = 0;
+    bool quoted = false;
+    for (std::size_t i = 0; i + 1 < value.size(); ++i) {
+        const char c = value[i];
+        if (c == '"') quoted = !quoted;
+        if (quoted) continue;
+        if (c == '{') ++depth;
+        if (c == '}') --depth;
+        if (depth == 0 && std::isspace(static_cast<unsigned char>(c))) {
+            auto rest = trim_sv(value.substr(i));
+            if (rest.starts_with("as ")) {
+                const auto alias = trim_sv(rest.substr(3));
+                if (alias.empty() || alias.find_first_of(" \t\r\n") != std::string_view::npos) return std::nullopt;
+                return std::pair{trim_sv(value.substr(0, i)), alias};
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+static std::string import_provider_name(std::string_view context_name,
+                                        std::string_view provider) {
+    provider = trim_sv(provider);
+    if (provider.starts_with('"')) return canonicalize_import_name(context_name, provider);
+    return canonicalize_custom_module_name(provider);
+}
+
+static std::optional<std::pair<std::string_view, std::string_view>> split_group_import(std::string_view value) {
+    bool quoted = false;
+    int depth = 0;
+    for (std::size_t i = 0; i + 1 < value.size(); ++i) {
+        const char c = value[i];
+        if (c == '"') quoted = !quoted;
+        if (quoted) continue;
+        if (c == ':' && value[i + 1] == ':' && i + 2 < value.size() && value[i + 2] == '{') {
+            std::size_t end = i + 3;
+            depth = 1;
+            bool group_quoted = false;
+            for (; end < value.size(); ++end) {
+                if (value[end] == '"') group_quoted = !group_quoted;
+                if (group_quoted) continue;
+                if (value[end] == '{') ++depth;
+                if (value[end] == '}' && --depth == 0) break;
+            }
+            if (depth != 0) return std::nullopt;
+            if (!trim_sv(value.substr(end + 1)).empty()) return std::nullopt;
+            return std::pair{trim_sv(value.substr(0, i)), value.substr(i + 3, end - i - 3)};
+        }
+    }
+    return std::nullopt;
+}
+
+static std::expected<std::vector<ImportSpec>, std::string> parse_import_specs(std::string_view context_name,
+                                                                                std::string_view value) {
+    bool valid = true;
+    const auto parts = split_import_list(value, valid);
+    if (!valid || parts.empty()) return std::unexpected("invalid import list");
+
+    std::vector<ImportSpec> result;
+    for (const auto part : parts) {
+        const auto group = split_group_import(part);
+        if (group) {
+            ImportSpec spec{.module_name = import_provider_name(context_name, group->first),
+                            .display_name = std::string(group->first),
+                            .whole_module = false};
+            bool group_valid = true;
+            for (const auto item_part : split_import_list(group->second, group_valid)) {
+                const auto alias = split_import_alias(item_part);
+                const auto imported = alias ? alias->first : trim_import_item(item_part);
+                const auto used = alias ? alias->second :
+                    (imported.rfind("::") == std::string_view::npos ? imported : imported.substr(imported.rfind("::") + 2));
+                if (imported.empty() || used.empty()) return std::unexpected("invalid grouped import item");
+                spec.items.push_back({std::string(imported), std::string(used)});
+            }
+            if (!group_valid || spec.items.empty()) return std::unexpected("invalid grouped import");
+            result.push_back(std::move(spec));
+            continue;
+        }
+
+        const auto alias = split_import_alias(part);
+        const auto provider = alias ? alias->first : part;
+        ImportSpec spec{.module_name = import_provider_name(context_name, provider),
+                        .display_name = std::string(alias ? alias->second : provider),
+                        .whole_module = true};
+        if (alias) spec.items.push_back({"", std::string(alias->second)});
+        result.push_back(std::move(spec));
+    }
+    return result;
+}
+
+static std::unordered_set<std::string> top_level_declarations(std::string_view source) {
+    std::unordered_set<std::string> result;
+    std::size_t depth = 0;
+    std::size_t i = 0;
+    while (i < source.size()) {
+        if (source[i] == '/' && i + 1 < source.size() && source[i + 1] == '/') {
+            i = source.find('\n', i + 2);
+            if (i == std::string_view::npos) break;
+            continue;
+        }
+        if (source[i] == '/' && i + 1 < source.size() && source[i + 1] == '*') {
+            const auto end = source.find("*/", i + 2);
+            i = end == std::string_view::npos ? source.size() : end + 2;
+            continue;
+        }
+        if (source[i] == '"') {
+            ++i;
+            while (i < source.size()) {
+                if (source[i] == '\\') i += 2;
+                else if (source[i++] == '"') break;
+            }
+            continue;
+        }
+        if (source[i] == '{') { ++depth; ++i; continue; }
+        if (source[i] == '}') { if (depth) --depth; ++i; continue; }
+        if (depth != 0 || !is_identifier_start(source[i])) { ++i; continue; }
+        const auto keyword_start = i;
+        while (i < source.size() && is_identifier_continue(source[i])) ++i;
+        const std::string_view keyword = source.substr(keyword_start, i - keyword_start);
+        if (keyword != "fn" && keyword != "struct" && keyword != "const" && keyword != "var" &&
+            keyword != "override" && keyword != "alias" && keyword != "type" && keyword != "let") continue;
+        while (i < source.size() && std::isspace(static_cast<unsigned char>(source[i]))) ++i;
+        if (keyword == "var" && i < source.size() && source[i] == '<') {
+            std::size_t generic_depth = 1;
+            ++i;
+            while (i < source.size() && generic_depth) {
+                if (source[i] == '<') ++generic_depth;
+                if (source[i] == '>') --generic_depth;
+                ++i;
+            }
+            while (i < source.size() && std::isspace(static_cast<unsigned char>(source[i]))) ++i;
+        }
+        if (i < source.size() && is_identifier_start(source[i])) {
+            const auto name_start = i++;
+            while (i < source.size() && is_identifier_continue(source[i])) ++i;
+            result.emplace(source.substr(name_start, i - name_start));
+        }
+    }
+    return result;
+}
+
+struct TopLevelDeclaration {
+    std::string name;
+    std::size_t start = 0;
+    std::size_t end = 0;
+};
+
+static std::vector<TopLevelDeclaration> find_top_level_declarations(std::string_view source) {
+    std::vector<TopLevelDeclaration> result;
+    std::size_t depth = 0;
+    std::size_t i = 0;
+    while (i < source.size()) {
+        if (source[i] == '/' && i + 1 < source.size() && source[i + 1] == '/') {
+            i = source.find('\n', i + 2);
+            if (i == std::string_view::npos) break;
+            continue;
+        }
+        if (source[i] == '/' && i + 1 < source.size() && source[i + 1] == '*') {
+            const auto end = source.find("*/", i + 2);
+            i = end == std::string_view::npos ? source.size() : end + 2;
+            continue;
+        }
+        if (source[i] == '"') {
+            ++i;
+            while (i < source.size()) {
+                if (source[i] == '\\') i += 2;
+                else if (source[i++] == '"') break;
+            }
+            continue;
+        }
+        if (source[i] == '{') { ++depth; ++i; continue; }
+        if (source[i] == '}') { if (depth) --depth; ++i; continue; }
+        if (depth != 0 || !is_identifier_start(source[i])) { ++i; continue; }
+
+        const auto keyword_start = i;
+        while (i < source.size() && is_identifier_continue(source[i])) ++i;
+        const auto keyword = source.substr(keyword_start, i - keyword_start);
+        if (keyword != "fn" && keyword != "struct" && keyword != "const" && keyword != "var" &&
+            keyword != "override" && keyword != "alias" && keyword != "type" && keyword != "let") continue;
+
+        while (i < source.size() && std::isspace(static_cast<unsigned char>(source[i]))) ++i;
+        if (keyword == "var" && i < source.size() && source[i] == '<') {
+            std::size_t generic_depth = 1;
+            ++i;
+            while (i < source.size() && generic_depth) {
+                if (source[i] == '<') ++generic_depth;
+                if (source[i] == '>') --generic_depth;
+                ++i;
+            }
+            while (i < source.size() && std::isspace(static_cast<unsigned char>(source[i]))) ++i;
+        }
+        if (i >= source.size() || !is_identifier_start(source[i])) continue;
+        const auto name_start = i++;
+        while (i < source.size() && is_identifier_continue(source[i])) ++i;
+
+        std::size_t end = i;
+        std::size_t brace_depth = 0;
+        bool quoted = false;
+        for (; end < source.size(); ++end) {
+            if (source[end] == '"') quoted = !quoted;
+            if (quoted) continue;
+            if (source[end] == '{') ++brace_depth;
+            else if (source[end] == '}') {
+                if (brace_depth == 0) break;
+                if (--brace_depth == 0) { ++end; break; }
+            } else if (source[end] == ';' && brace_depth == 0) {
+                ++end;
+                break;
+            }
+        }
+        std::size_t start = source.rfind('\n', keyword_start);
+        start = start == std::string_view::npos ? 0 : start + 1;
+        result.push_back({std::string(source.substr(name_start, i - name_start)), start, end});
+        i = end;
+    }
+    return result;
+}
+
+static std::unordered_set<std::string> all_identifiers(std::string_view source) {
+    std::unordered_set<std::string> result;
+    std::size_t i = 0;
+    while (i < source.size()) {
+        if (source[i] == '/' && i + 1 < source.size() && source[i + 1] == '/') {
+            i = source.find('\n', i + 2);
+            if (i == std::string_view::npos) break;
+            continue;
+        }
+        if (source[i] == '/' && i + 1 < source.size() && source[i + 1] == '*') {
+            const auto end = source.find("*/", i + 2);
+            i = end == std::string_view::npos ? source.size() : end + 2;
+            continue;
+        }
+        if (source[i] == '"') {
+            ++i;
+            while (i < source.size()) {
+                if (source[i] == '\\') i += 2;
+                else if (source[i++] == '"') break;
+            }
+            continue;
+        }
+        if (!is_identifier_start(source[i])) { ++i; continue; }
+        const auto start = i++;
+        while (i < source.size() && is_identifier_continue(source[i])) ++i;
+        result.emplace(source.substr(start, i - start));
+    }
+    return result;
+}
+
+static std::expected<std::string, std::string> select_module_declarations(
+    std::string_view source, const std::vector<std::string>& roots) {
+    const auto declarations = find_top_level_declarations(source);
+    std::unordered_map<std::string, std::size_t> by_name;
+    for (std::size_t index = 0; index < declarations.size(); ++index)
+        by_name.emplace(declarations[index].name, index);
+
+    std::vector<bool> selected(declarations.size(), false);
+    std::vector<std::size_t> pending;
+    for (const auto& root : roots) {
+        const auto found = by_name.find(root);
+        if (found == by_name.end()) return std::unexpected("imported item '" + root + "' was not found");
+        pending.push_back(found->second);
+    }
+    while (!pending.empty()) {
+        const auto index = pending.back();
+        pending.pop_back();
+        if (selected[index]) continue;
+        selected[index] = true;
+        const auto& declaration = declarations[index];
+        for (const auto& identifier : all_identifiers(source.substr(declaration.start, declaration.end - declaration.start))) {
+            if (const auto found = by_name.find(identifier); found != by_name.end() && !selected[found->second])
+                pending.push_back(found->second);
+        }
+    }
+
+    std::string result;
+    for (std::size_t index = 0; index < declarations.size(); ++index) {
+        if (!selected[index]) continue;
+        result.append(source.substr(declarations[index].start, declarations[index].end - declarations[index].start));
+        result.push_back('\n');
+    }
+    return result;
+}
+
+static std::string rewrite_import_identifiers(std::string_view source,
+                                              const std::unordered_map<std::string, std::string>& replacements) {
+    std::string output;
+    output.reserve(source.size());
+    std::size_t i = 0;
+    char previous_significant = 0;
+    while (i < source.size()) {
+        if (source[i] == '/' && i + 1 < source.size() && source[i + 1] == '/') {
+            const auto end = source.find('\n', i + 2);
+            output.append(source.substr(i, end == std::string_view::npos ? source.size() - i : end - i));
+            i = end == std::string_view::npos ? source.size() : end;
+            continue;
+        }
+        if (source[i] == '/' && i + 1 < source.size() && source[i + 1] == '*') {
+            const auto end = source.find("*/", i + 2);
+            const auto count = end == std::string_view::npos ? source.size() - i : end + 2 - i;
+            output.append(source.substr(i, count));
+            i += count;
+            continue;
+        }
+        if (source[i] == '"') {
+            const auto start = i++;
+            while (i < source.size()) {
+                if (source[i] == '\\') i += 2;
+                else if (source[i++] == '"') break;
+            }
+            output.append(source.substr(start, i - start));
+            previous_significant = '"';
+            continue;
+        }
+        if (!is_identifier_start(source[i])) {
+            if (!std::isspace(static_cast<unsigned char>(source[i]))) previous_significant = source[i];
+            output.push_back(source[i++]);
+            continue;
+        }
+        const auto start = i++;
+        while (i < source.size() && is_identifier_continue(source[i])) ++i;
+        const auto identifier = source.substr(start, i - start);
+        std::size_t path_end = i;
+        while (path_end + 2 < source.size() && source[path_end] == ':' && source[path_end + 1] == ':' &&
+               is_identifier_start(source[path_end + 2])) {
+            path_end += 2;
+            ++path_end;
+            while (path_end < source.size() && is_identifier_continue(source[path_end])) ++path_end;
+        }
+        const auto path = source.substr(start, path_end - start);
+        const bool substitution_position = previous_significant != '.' && previous_significant != '@';
+        if (substitution_position) {
+            if (const auto found = replacements.find(std::string(path)); found != replacements.end()) {
+                output += found->second;
+                i = path_end;
+                previous_significant = '_';
+                continue;
+            }
+            if (const auto found = replacements.find(std::string(identifier)); found != replacements.end()) {
+                output += found->second;
+                previous_significant = '_';
+                continue;
+            }
+        }
+        output.append(source.substr(start, i - start));
+        previous_significant = '_';
+    }
+    return output;
+}
+
+static std::string decorate_module_source(std::string_view source, std::string_view module_name) {
+    const auto decoration = decoration_for_module(module_name);
+    std::unordered_map<std::string, std::string> replacements;
+    for (const auto& name : top_level_declarations(source)) replacements.emplace(name, name + decoration);
+    return rewrite_import_identifiers(source, replacements);
+}
+
 // ─── ShaderComposer member implementations ────────────────────────────────
 
 std::expected<void, ComposeError> ShaderComposer::add_module(const std::string& module_name,
@@ -289,6 +729,7 @@ std::expected<std::string, ComposeError> ShaderComposer::compose_internal(
     enum class ScopeLevel { Active, PreviouslyActive, NotActive };
     std::vector<ScopeLevel> cond_stack{ScopeLevel::Active};
     DirectiveComments comments;
+    std::unordered_map<std::string, std::string> imported_identifiers;
     const auto is_active = [&] { return cond_stack.back() == ScopeLevel::Active; };
     const auto parse_error = [&](std::string message, std::size_t offset) {
         return ComposeError{ComposeError::ParseError{
@@ -353,45 +794,128 @@ std::expected<std::string, ComposeError> ShaderComposer::compose_internal(
                 continue;
             }
             if (directive == "import") {
-                if (!is_active()) continue;
-                // Determine module name from rest
-                std::string import_name;
-                std::string_view r = trim_sv(rest);
-                if (r.starts_with('"')) {
-                    import_name = canonicalize_import_name(context_name, r);
-                } else {
-                    // custom name (possibly "name as alias" - take first token)
-                    auto sp2    = r.find_first_of(" \t");
-                    import_name = canonicalize_custom_module_name(sp2 == std::string_view::npos ? r : r.substr(0, sp2));
+                std::string import_text(trim_sv(rest));
+                int brace_depth = 0;
+                for (const char c : import_text) {
+                    if (c == '{') ++brace_depth;
+                    else if (c == '}') --brace_depth;
                 }
-
-                // Cycle detection
-                for (const auto& v : visiting) {
-                    if (v == import_name) {
-                        std::vector<std::string> cycle(visiting.begin(), visiting.end());
-                        cycle.push_back(import_name);
-                        return std::unexpected(ComposeError{ComposeError::CircularImport{std::move(cycle)}});
+                while (brace_depth > 0 && pos <= source.size()) {
+                    const auto continuation_start = pos;
+                    const auto continuation_nl = source.find('\n', pos);
+                    const auto continuation = continuation_nl == std::string_view::npos
+                                                  ? source.substr(pos)
+                                                  : source.substr(pos, continuation_nl - pos + 1);
+                    pos = continuation_nl == std::string_view::npos ? source.size() + 1 : continuation_nl + 1;
+                    const auto continuation_masked = comments.mask(continuation);
+                    import_text.push_back(' ');
+                    import_text.append(trim_sv(continuation_masked));
+                    for (const char c : trim_sv(continuation_masked)) {
+                        if (c == '{') ++brace_depth;
+                        else if (c == '}') --brace_depth;
                     }
                 }
+                if (brace_depth != 0) return std::unexpected(parse_error("unclosed import group", line_offset));
+                if (!is_active()) continue;
 
-                // Look up registered module
-                auto it = modules_.find(import_name);
-                if (it == modules_.end()) {
-                    spdlog::warn("[shader.composer] Import '{}' not found (from '{}').", import_name, context_name);
-                    return std::unexpected(ComposeError{ComposeError::ImportNotFound{import_name}});
+                const auto specs = parse_import_specs(context_name, import_text);
+                if (!specs) return std::unexpected(parse_error(specs.error(), line_offset));
+                for (auto spec : *specs) {
+                    // Naga-oil accepts both `#import module::item` and
+                    // `#import module` where a module name itself contains
+                    // `::`. Resolve the latter first, then fall back to the
+                    // deprecated item form only when no complete module is
+                    // registered.
+                    if (spec.whole_module && spec.items.empty() &&
+                        !modules_.contains(spec.module_name) && !spec.display_name.starts_with('"')) {
+                        const auto separator = spec.display_name.rfind("::");
+                        if (separator != std::string::npos) {
+                            const auto provider = spec.display_name.substr(0, separator);
+                            const auto item = spec.display_name.substr(separator + 2);
+                            spec.module_name = import_provider_name(context_name, provider);
+                            spec.display_name = provider;
+                            spec.whole_module = false;
+                            spec.items.push_back({item, item});
+                        }
+                    }
+                    const auto& import_name = spec.module_name;
+                    for (const auto& v : visiting) {
+                        if (v == import_name) {
+                            std::vector<std::string> cycle(visiting.begin(), visiting.end());
+                            cycle.push_back(import_name);
+                            return std::unexpected(ComposeError{ComposeError::CircularImport{std::move(cycle)}});
+                        }
+                    }
+
+                    const auto it = modules_.find(import_name);
+                    if (it == modules_.end()) {
+                        spdlog::warn("[shader.composer] Import '{}' not found (from '{}').", import_name, context_name);
+                        return std::unexpected(ComposeError{ComposeError::ImportNotFound{import_name}});
+                    }
+
+                    auto merged = defs;
+                    for (const auto& d : it->second.base_defs) merged.emplace(d.name, &d);
+
+                    visiting.push_back(import_name);
+                    auto inlined = compose_internal(it->second.source, import_name, merged, visiting);
+                    visiting.pop_back();
+                    if (!inlined) return std::unexpected(inlined.error());
+
+                    std::string provider_source = *inlined;
+                    if (!spec.whole_module) {
+                        std::vector<std::string> roots;
+                        roots.reserve(spec.items.size());
+                        for (const auto& item : spec.items) {
+                            const auto separator = item.imported_name.rfind("::");
+                            roots.push_back(separator == std::string::npos
+                                                ? item.imported_name
+                                                : item.imported_name.substr(separator + 2));
+                        }
+                        const auto selected = select_module_declarations(provider_source, roots);
+                        if (!selected) return std::unexpected(parse_error(selected.error(), line_offset));
+                        provider_source = *selected;
+                    }
+                    const auto declaration_names = top_level_declarations(provider_source);
+                    const bool decorate_provider = !spec.display_name.starts_with('"');
+                    const auto decoration = decorate_provider ? decoration_for_module(import_name) : std::string{};
+                    const auto decorated = decorate_provider ? decorate_module_source(provider_source, import_name)
+                                                              : provider_source;
+                    output += decorated;
+                    output += '\n';
+
+                    const auto add_replacement = [&](std::string key, std::string value) -> std::expected<void, std::string> {
+                        if (const auto found = imported_identifiers.find(key); found != imported_identifiers.end() &&
+                            found->second != value)
+                            return std::unexpected("ambiguous imported identifier '" + key + "'");
+                        imported_identifiers.insert_or_assign(std::move(key), std::move(value));
+                        return {};
+                    };
+                    if (spec.whole_module && decorate_provider) {
+                        const auto prefix = spec.display_name.starts_with('"')
+                                                ? std::string{}
+                                                : (spec.items.empty() ? spec.display_name : spec.items.front().used_name);
+                        if (!prefix.empty()) {
+                            for (const auto& name : declaration_names) {
+                                if (auto added = add_replacement(prefix + "::" + name, name + decoration); !added)
+                                    return std::unexpected(parse_error(added.error(), line_offset));
+                            }
+                        }
+                    } else if (!spec.whole_module) {
+                        for (const auto& item : spec.items) {
+                            const auto separator = item.imported_name.rfind("::");
+                            const auto leaf = separator == std::string::npos
+                                                  ? item.imported_name
+                                                  : item.imported_name.substr(separator + 2);
+                            if (!declaration_names.contains(leaf)) {
+                                return std::unexpected(parse_error(
+                                    "imported item '" + item.imported_name + "' was not found in '" + import_name + "'",
+                                    line_offset));
+                            }
+                            if (auto added = add_replacement(item.used_name, leaf + decoration); !added)
+                                return std::unexpected(parse_error(added.error(), line_offset));
+                        }
+                    }
                 }
-
-                // Merge base defs of the imported module with current defs
-                auto merged = defs;
-                for (const auto& d : it->second.base_defs) merged.emplace(d.name, &d);
-
-                visiting.push_back(import_name);
-                auto inlined = compose_internal(it->second.source, import_name, merged, visiting);
-                visiting.pop_back();
-
-                if (!inlined) return std::unexpected(inlined.error());
-                output += inlined.value();
-                output += '\n';
                 continue;
             }
             // Any other # directive (e.g. #define) - pass through if active
@@ -403,7 +927,7 @@ std::expected<std::string, ComposeError> ShaderComposer::compose_internal(
 
         // ── regular code line ─────────────────────────────────────────────
         if (is_active()) {
-            output += substitute_defs(line_raw, defs);
+            output += rewrite_import_identifiers(substitute_defs(line_raw, defs), imported_identifiers);
         }
     }
 

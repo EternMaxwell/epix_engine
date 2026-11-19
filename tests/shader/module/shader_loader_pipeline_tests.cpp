@@ -115,7 +115,7 @@ void add_wgsl_success_fixture(EmbeddedAssetRegistry& registry) {
                       "#import \"common/relative.wgsl\"\n"
                       "@compute @workgroup_size(1)\n"
                       "fn main() {\n"
-                      "    let _ = custom_value() + explicit_value() + root_value() + relative_value();\n"
+                      "    let _ = ui::custom::custom_value() + explicit_value() + root_value() + relative_value();\n"
                       "}\n");
     insert_text_asset(registry, "providers/custom.wgsl",
                       "#define_import_path ui::custom\n"
@@ -240,7 +240,7 @@ TEST(ShaderLoaderPipelineWgsl, ValidatesAndCompilesAllFourImportFormsWithExactFi
     ASSERT_TRUE(result.has_value()) << result.error().message();
     EXPECT_EQ(*env.load_count, 1);
 
-    EXPECT_NE(env.last_wgsl_source->find("fn custom_value()"), std::string::npos);
+    EXPECT_NE(env.last_wgsl_source->find("fn custom_value"), std::string::npos);
     EXPECT_NE(env.last_wgsl_source->find("fn explicit_value()"), std::string::npos);
     EXPECT_NE(env.last_wgsl_source->find("fn root_value()"), std::string::npos);
     EXPECT_NE(env.last_wgsl_source->find("fn relative_value()"), std::string::npos);
