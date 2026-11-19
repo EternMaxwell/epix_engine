@@ -63,10 +63,16 @@ struct Material2d {
         render::RenderPipelineDescriptor&, const mesh::MeshVertexBufferLayoutRef&, Material2dKey<M>) { return {}; }
 };
 
+/** @brief The portion of Bevy's `Material2d` bound that C++ can check at the
+ * carrier declaration. `AsBindGroup` is intentionally checked by
+ * `Material2dImpl` at use sites: C++ explicit bind-group specializations are
+ * commonly declared after the CRTP material and its component declarations. */
+EPIX_EXPORT template <typename M>
+concept Material2dDeclaration = std::derived_from<M, Material2d<M>> && assets::Asset<M> && std::copy_constructible<M>;
+
 /** @brief Native Material2d's binding, clone and callable method contracts. */
 EPIX_EXPORT template <typename M>
-concept Material2dImpl = render::render_resource::AsBindGroupImpl<M> &&
-    std::derived_from<M, Material2d<M>> && assets::Asset<M> && std::copy_constructible<M> &&
+concept Material2dImpl = render::render_resource::AsBindGroupImpl<M> && Material2dDeclaration<M> &&
     requires(const M& material, render::RenderPipelineDescriptor& descriptor,
              const mesh::MeshVertexBufferLayoutRef& layout, Material2dKey<M> key) {
         { M::vertex_shader() } -> std::same_as<shader::ShaderRef>;
@@ -81,7 +87,7 @@ concept Material2dImpl = render::render_resource::AsBindGroupImpl<M> &&
  *  `material.rs:197-233`).  It replaces the legacy fixed colour/texture
  *  aggregates: `ColorMaterial` covers both, since its texture is optional. */
 EPIX_EXPORT template <typename M>
-    requires std::derived_from<M, Material2d<M>>
+    requires Material2dDeclaration<M>
 struct MeshMaterial2d {
     /** @brief Handle to the material asset. */
     assets::Handle<M> handle;
@@ -102,7 +108,7 @@ namespace epix::assets {
  *  lets `AssetChanged<MeshMaterial2d<M>>` observe material swaps (Bevy's
  *  `impl AsAssetId for MeshMaterial2d<M>`). */
 template <typename M>
-    requires std::derived_from<M, sprite_render::Material2d<M>>
+    requires sprite_render::Material2dDeclaration<M>
 struct AsAssetId<sprite_render::MeshMaterial2d<M>> {
     using Asset = M;
 
@@ -130,6 +136,7 @@ EPIX_EXPORT struct Material2dProperties {
 /** @brief A prepared 2D material: its bind group, the data it specialized on
  *  and its pipeline properties (Bevy `PreparedMaterial2d`, `material.rs`). */
 EPIX_EXPORT template <typename M>
+    requires Material2dDeclaration<M>
 struct PreparedMaterial2d {
     /** @brief The material's prepared bind group. */
     render::render_resource::PreparedBindGroup bindings;
@@ -144,6 +151,7 @@ struct PreparedMaterial2d {
 /** @brief The material asset each main-world mesh renders with (Bevy
  *  `RenderMaterial2dInstances<M>`, `material.rs:321-328`). */
 EPIX_EXPORT template <typename M>
+    requires Material2dDeclaration<M>
 struct RenderMaterial2dInstances {
     render::sync_world::MainEntityHashMap<assets::AssetId<M>> instances;
 };
@@ -177,6 +185,7 @@ struct SpecializedMaterial2dPipelineCache {
 };
 
 EPIX_EXPORT template <typename M, std::size_t I>
+    requires Material2dDeclaration<M>
 struct SetMaterial2dBindGroup {
     template <render::phase::PhaseItem P>
     struct Command {
@@ -263,6 +272,7 @@ namespace epix::sprite_render {
  *  argument here. The name is what both the registration and the draw-function
  *  lookup in `prepare_asset` use, so the command list is written once. */
 template <typename M, typename P>
+    requires Material2dDeclaration<M>
 using DrawMaterial2d = render::phase::RenderCommandSequence<P,
                                                             render::phase::SetItemPipeline,
                                                             SetMesh2dViewBindGroup<0>,

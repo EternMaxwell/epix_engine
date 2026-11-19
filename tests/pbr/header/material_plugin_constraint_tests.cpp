@@ -111,6 +111,13 @@ concept General2dAssetDeclaration = requires {
 };
 
 template <typename M>
+concept Prepared2dRenderAsset = requires {
+    typename sr::PreparedMaterial2d<M>;
+    typename epix::render::RenderAsset<sr::PreparedMaterial2d<M>>;
+    requires epix::render::RenderAssetImpl<sr::PreparedMaterial2d<M>>;
+};
+
+template <typename M>
 concept Specialize2dSystemDeclaration = requires { &sr::specialize_material2d_meshes<M>; };
 template <typename M>
 concept Queue2dSystemDeclaration = requires { &sr::queue_material2d_meshes<M>; };
@@ -189,8 +196,8 @@ TEST(MaterialPluginConstraints, ErasedAssetImplementationHasTheNativeKeyBounds) 
 TEST(MaterialPluginConstraints, General2dAssetRequiresTheNativeMaterialTrait) {
     EXPECT_FALSE(General2dAssetDeclaration<NoClone2d>);
     EXPECT_FALSE(General2dAssetDeclaration<WrongShader2d>);
-    EXPECT_FALSE(epix::render::RenderAssetImpl<sr::PreparedMaterial2d<NoClone2d>>);
-    EXPECT_FALSE(epix::render::RenderAssetImpl<sr::PreparedMaterial2d<WrongShader2d>>);
+    EXPECT_FALSE(Prepared2dRenderAsset<NoClone2d>);
+    EXPECT_FALSE(Prepared2dRenderAsset<WrongShader2d>);
 }
 TEST(MaterialPluginConstraints, General2dAssetDeclarationRejectsInvalidSystemParameters) {
     EXPECT_FALSE(General2dAssetDeclaration<BadParam2d>);
@@ -205,10 +212,10 @@ TEST(MaterialPluginConstraints, General2dAssetRetainsDataWithoutPluginKeyBounds)
     EXPECT_TRUE(General2dAssetDeclaration<Material2d<NoEqualityKey>>);
     EXPECT_TRUE(General2dAssetDeclaration<Material2d<std::unique_ptr<int>>>);
     EXPECT_TRUE(General2dAssetDeclaration<Material2d<NonDefaultKey>>);
-    EXPECT_TRUE(epix::render::RenderAssetImpl<sr::PreparedMaterial2d<Material2d<NoHashKey>>>);
-    EXPECT_TRUE(epix::render::RenderAssetImpl<sr::PreparedMaterial2d<Material2d<NoEqualityKey>>>);
-    EXPECT_TRUE(epix::render::RenderAssetImpl<sr::PreparedMaterial2d<Material2d<std::unique_ptr<int>>>>);
-    EXPECT_TRUE(epix::render::RenderAssetImpl<sr::PreparedMaterial2d<Material2d<NonDefaultKey>>>);
+    EXPECT_TRUE(Prepared2dRenderAsset<Material2d<NoHashKey>>);
+    EXPECT_TRUE(Prepared2dRenderAsset<Material2d<NoEqualityKey>>);
+    EXPECT_TRUE(Prepared2dRenderAsset<Material2d<std::unique_ptr<int>>>);
+    EXPECT_TRUE(Prepared2dRenderAsset<Material2d<NonDefaultKey>>);
 }
 TEST(MaterialPluginConstraints, MaterialKeyHashRequiresOnlyHashableData) {
     EXPECT_FALSE(Material2dKeyHash<Material2d<NoHashKey>>);
