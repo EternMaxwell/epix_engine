@@ -62,6 +62,33 @@ void func2(Query<Item<Entity, Opt<const C1&>, Opt<const C2&>, Opt<const C3&>>> q
 }
 }  // namespace
 
+TEST(ecs, WorldIdSystemParamReadsTheCurrentWorldIdentityWithoutAccess) {
+    World original{};
+    World independent{};
+    const auto original_id = original.id();
+    ASSERT_NE(original_id, independent.id());
+
+    auto system = make_system_unique([](WorldId id) { return id; });
+    const auto access = system->initialize(original);
+    EXPECT_FALSE(access.combined_access().has_any_read());
+    EXPECT_FALSE(access.combined_access().has_any_write());
+    EXPECT_FALSE(system->is_exclusive());
+    EXPECT_FALSE(system->is_deferred());
+
+    const auto before_move = system->run({}, original);
+    ASSERT_TRUE(before_move.has_value());
+    EXPECT_EQ(*before_move, original_id);
+
+    World moved(std::move(original));
+    const auto after_move = system->run({}, moved);
+    ASSERT_TRUE(after_move.has_value());
+    EXPECT_EQ(*after_move, original_id);
+
+    const auto other = system->run({}, independent);
+    ASSERT_TRUE(other.has_value());
+    EXPECT_EQ(*other, independent.id());
+}
+
 TEST(ecs, system) {
     World world{};
 

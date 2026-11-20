@@ -39,6 +39,29 @@ struct TestRunner : public AppRunner {
 struct AppTracked {};
 }  // namespace
 
+TEST(core, extract_schedule_uses_target_and_source_world_ids) {
+    App source;
+    App target;
+    struct ExtractScheduleTag {};
+    const auto extract_schedule = ScheduleLabel::from_type<ExtractScheduleTag>();
+    ASSERT_NE(target.world().id(), source.world().id());
+
+    std::optional<WorldId> target_id;
+    std::optional<WorldId> source_id;
+    target.add_schedule(Schedule(extract_schedule));
+    target.add_systems(extract_schedule, into([&](WorldId local, Extract<WorldId> extracted) {
+                           target_id = local;
+                           source_id = extracted;
+                       }));
+    target.set_extract_fn([&](App& app, World&) { EXPECT_TRUE(app.run_schedule(extract_schedule)); });
+
+    target.extract(source);
+    ASSERT_TRUE(target_id.has_value());
+    ASSERT_TRUE(source_id.has_value());
+    EXPECT_EQ(*target_id, target.world().id());
+    EXPECT_EQ(*source_id, source.world().id());
+}
+
 TEST(core, app_main) {
     auto level = spdlog::get_level();
     spdlog::set_level(spdlog::level::off);

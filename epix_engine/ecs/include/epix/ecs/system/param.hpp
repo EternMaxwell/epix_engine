@@ -160,6 +160,20 @@ struct SystemParam<SystemChangeTick> : ParamBase {
 };
 static_assert(readonly_system_param<SystemChangeTick>);
 
+/** @brief Read-only world identity; declares no component or resource access. */
+template <>
+struct SystemParam<WorldId> : ParamBase {
+    using State                    = std::tuple<>;
+    using Item                     = WorldId;
+    static constexpr bool readonly = true;
+
+    static State init_state(World&) noexcept { return {}; }
+    static Item get_param(State&, const SystemMeta&, const World& world, Tick) noexcept {
+        return internal::world_id(world);
+    }
+};
+static_assert(readonly_system_param<WorldId>);
+
 template <>
 struct SystemParam<const World&> : ParamBase {
     using State                    = std::tuple<>;
