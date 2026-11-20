@@ -4,6 +4,7 @@
 #include <variant>
 
 #include <epix/ecs/schedule.hpp>
+#include "apply_deferred.hpp"
 
 using namespace epix;
 using namespace epix::ecs;
@@ -88,12 +89,9 @@ void SingleThreadExecutor::execute(ScheduleSystems& _data, World& world, const E
 
         auto& system = *cached_node.node->system;
         spdlog::trace("[schedule] Running system '{}' on main thread.", system.name());
-        auto res = system.run_no_apply({}, world);
+        auto res = ::epix::ecs::internal::run_scheduled_system(*cache, index, world);
         if (!res) handle_error(index, res.error());
 
-        if (config.deferred == DeferredApply::ApplyDirect && cached_node.node->system->is_deferred()) {
-            cached_node.node->system->apply_deferred(world);
-        }
         spdlog::trace("[schedule] Finished system '{}' on main thread.", system.name());
 
         exec_state.finished_queue.push(index);
@@ -200,37 +198,7 @@ void SingleThreadExecutor::execute(ScheduleSystems& _data, World& world, const E
         }
     } while (true);
 
-    switch (config.deferred) {
-        case DeferredApply::ApplyEnd:
-            for (auto index : exec_state.finished_nodes.iter_ones()) {
-                auto& node = cache->nodes[index];
-                if (node.node->system && node.node->system->is_deferred()) {
-                    node.node->system->apply_deferred(world);
-                }
-            }
-            break;
-        case DeferredApply::QueueDeferred:
-            for (auto index : exec_state.finished_nodes.iter_ones()) {
-                auto& node = cache->nodes[index];
-                if (node.node->system && node.node->system->is_deferred()) {
-                    node.node->system->queue_deferred(world);
-                }
-            }
-            break;
-        case DeferredApply::ApplyDirect:
-            break;
-        case DeferredApply::Ignore: {
-            std::vector<std::shared_ptr<Node>> to_apply;
-            to_apply.reserve(exec_state.finished_nodes.size());
-            std::ranges::for_each(
-                std::views::filter(
-                    std::views::transform(exec_state.finished_nodes.iter_ones(),
-                                          [&](size_t index) { return cache->nodes[index].node; }),
-                    [&](auto&& node) { return ((bool)node->system) && node->system.get()->is_deferred(); }),
-                [&](auto&& node) { to_apply.push_back(node); });
-            _data.pending_applies = std::move(to_apply);
-        } break;
-    }
+    if (config.apply_final_deferred) ::epix::ecs::internal::apply_completed_deferred(*cache, world);
 
     if (exec_state.remaining_count > 0) {
         ScheduleCache& task_cache = *cache;

@@ -73,7 +73,6 @@ sched.execute(world);
 
 ```cpp
 ScheduleConfig cfg;
-cfg.executor_config.deferred = DeferredApply::ApplyEnd; // default
 cfg.run_once = false;
 cfg.conditions.push_back([](World& world) { return world.resource<Enabled>().value; });
 // Optional loop condition (repeats the system body while true):
@@ -88,8 +87,7 @@ still run only once around that loop. `run_once` removes system-bearing nodes af
 iteration.
 
 Use `add_pre_systems()` and `add_post_systems()` for sequential, exclusive systems that must wrap
-the scheduled graph. `apply_deferred(world)` manually flushes deferred work retained by a suitable
-executor configuration.
+the scheduled graph.
 
 ### Executors
 
@@ -114,16 +112,40 @@ sched.with_executor(std::make_unique<executors::TaskflowExecutor>());
 | `.in_set(label)`     | This set is a child of the set identified by `label` |
 | `.run_if(condition)` | Add a run condition                                  |
 | `.chain()`           | Sub-items run in order                               |
+| `.after_ignore_deferred(label)` | Order after `label` without requiring a sync on that edge |
+| `.before_ignore_deferred(label)` | Order before `label` without requiring a sync on that edge |
+| `.chain_ignore_deferred()` | Chain sub-items without requiring a sync on each edge |
 | `.set_name("name")`  | Display name for debugging                           |
 
-## `DeferredApply` values
+## Deferred buffers
 
-| Value           | Behavior                                   |
-| --------------- | ------------------------------------------ |
-| `ApplyDirect`   | Apply after each system                    |
-| `QueueDeferred` | Queue for later batch apply                |
-| `ApplyEnd`      | Apply all at end of schedule (**default**) |
-| `Ignore`        | Do not apply deferred commands             |
+By default, `after`, `before`, and `chain` insert a sync point where needed so that an ordered
+consumer (including its conditions) can see a predecessor's `Commands` and other deferred writes.
+An edge out of a set waits for its own system and its descendants. Compatible producers can still
+run in parallel. No ordering means no visibility guarantee.
+
+Use the `*_ignore_deferred` variants to keep ordering without requiring a sync at that edge.
+Ignored edges can carry pending work to a later normal dependency. A different dependency or an
+exclusive consumer can still cause a sync, so these variants do not guarantee invisibility.
+
+```cpp
+// Turn off only automatic sync insertion. The tail still applies by default.
+sched.set_build_settings({.auto_insert_apply_deferred = false});
+
+// Insert a sync point explicitly (use different IDs for multiple markers).
+sched.add_systems(into(producer, ApplyDeferred{}, consumer).chain());
+
+// Turn off only final application for runs using the default config.
+sched.set_apply_final_deferred(false);
+// Execute the schedule, then apply its system-owned buffers later from exclusive code.
+sched.execute(world);
+sched.apply_deferred(world);
+```
+
+Turning off the tail does not disable explicit or automatic sync points. Without a sync, unapplied
+work stays in the producing system across schedule runs, even when that system is skipped next time.
+Removing the system, including via `run_once`, discards its remaining buffers. A later failure does
+not undo work already applied by an earlier sync point.
 
 ## Constraints / Gotchas
 
@@ -131,6 +153,6 @@ sched.with_executor(std::make_unique<executors::TaskflowExecutor>());
 - A `SetConfig` wrapping a single lambda creates a `SystemSetLabel` from the lambda's type. Two different lambdas that look identical are still distinct types — keep the lambda alive if you need to reference it via a label.
 - `execute()` prepares the graph cache and initializes systems lazily. Call `prepare()` explicitly
   when you want to validate and inspect `SchedulePrepareError` before execution. Adding or removing
-  sets invalidates the cache; `App::add_systems()` does not eagerly prepare it.
+  sets or changing build settings invalidates the cache; `App::add_systems()` does not eagerly prepare it.
 - Systems in the same parallel tier that have conflicting resource/component accesses will be automatically serialized by the executor.
 - `SchedulePrepareError::ParentsWithDeps` is returned when a set has two parents that are also ordered relative to each other — this is a structural error that must be resolved.

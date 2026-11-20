@@ -5,6 +5,7 @@
 #include <variant>
 
 #include <epix/ecs/schedule.hpp>
+#include "apply_deferred.hpp"
 
 using namespace epix;
 using namespace epix::ecs;
@@ -117,7 +118,7 @@ void MultithreadClassicExecutor::execute(ScheduleSystems& _data, World& world, c
     // Pending dispatch queue (systems waiting for access compatibility)
     struct PendingEntry {
         size_t index;
-        bool exclusive;  // needs exclusive world access (deferred + ApplyDirect)
+        bool exclusive;  // needs exclusive world access
     };
     std::deque<PendingEntry> pending_dispatch;
 
@@ -136,8 +137,15 @@ void MultithreadClassicExecutor::execute(ScheduleSystems& _data, World& world, c
                 auto& system = *cache->nodes[idx].node->system;
                 pending_dispatch.pop_front();
                 spdlog::trace("[schedule] Running exclusive system '{}' on main thread.", system.name());
-                auto res = system.run({}, world);
-                if (!res) handle_error(idx, res.error());
+                try {
+                    auto res = ::epix::ecs::internal::run_scheduled_system(*cache, idx, world);
+                    if (!res) handle_error(idx, res.error());
+                } catch (...) {
+                    if (!has_pending_error) {
+                        has_pending_error = true;
+                        pending_error = std::current_exception();
+                    }
+                }
                 spdlog::trace("[schedule] Finished exclusive system '{}' on main thread.", system.name());
                 exec_state.finished_queue.push(idx);
                 continue;
@@ -153,7 +161,7 @@ void MultithreadClassicExecutor::execute(ScheduleSystems& _data, World& world, c
                 spdlog::trace("[schedule] Running system '{}' on worker thread.", system.name());
                 std::exception_ptr error;
                 try {
-                    auto res = system.run_no_apply({}, world);
+                    auto res = ::epix::ecs::internal::run_scheduled_system(*cache, idx, world);
                     if (!res) handle_error(idx, res.error());
                 } catch (...) {
                     error = std::current_exception();
@@ -175,7 +183,8 @@ void MultithreadClassicExecutor::execute(ScheduleSystems& _data, World& world, c
 
     auto dispatch_system = [&](size_t index) {
         CachedNode& cached_node = cache->nodes[index];
-        bool exclusive = (config.deferred == DeferredApply::ApplyDirect && cached_node.node->system->is_deferred());
+        const auto& system = *cached_node.node->system;
+        const bool exclusive = system.is_exclusive();
         pending_dispatch.push_back({index, exclusive});
         exec_state.running_count++;
     };
@@ -302,43 +311,13 @@ void MultithreadClassicExecutor::execute(ScheduleSystems& _data, World& world, c
     } while (true);
 
     // Bevy's panic aborts the schedule that ran the system; surface the captured
-    // error here, before any deferred work is applied.
+    // error here, before applying remaining deferred work. Earlier barriers are not rolled back.
     if (has_pending_error) {
         std::rethrow_exception(pending_error);
     }
 
     // End-of-iteration deferred handling
-    switch (config.deferred) {
-        case DeferredApply::ApplyEnd:
-            for (auto index : exec_state.finished_nodes.iter_ones()) {
-                auto& node = cache->nodes[index];
-                if (node.node->system && node.node->system->is_deferred()) {
-                    node.node->system->apply_deferred(world);
-                }
-            }
-            break;
-        case DeferredApply::QueueDeferred:
-            for (auto index : exec_state.finished_nodes.iter_ones()) {
-                auto& node = cache->nodes[index];
-                if (node.node->system && node.node->system->is_deferred()) {
-                    node.node->system->queue_deferred(world);
-                }
-            }
-            break;
-        case DeferredApply::ApplyDirect:
-            break;
-        case DeferredApply::Ignore: {
-            std::vector<std::shared_ptr<Node>> to_apply;
-            to_apply.reserve(exec_state.finished_nodes.size());
-            std::ranges::for_each(
-                std::views::filter(
-                    std::views::transform(exec_state.finished_nodes.iter_ones(),
-                                          [&](size_t index) { return cache->nodes[index].node; }),
-                    [&](auto&& node) { return ((bool)node->system) && node->system.get()->is_deferred(); }),
-                [&](auto&& node) { to_apply.push_back(node); });
-            _data.pending_applies = std::move(to_apply);
-        } break;
-    }
+    if (config.apply_final_deferred) ::epix::ecs::internal::apply_completed_deferred(*cache, world);
 
     if (exec_state.remaining_count > 0) {
         ScheduleCache& task_cache = *cache;

@@ -9,12 +9,9 @@ using namespace ecs;
 void MainSchedulePlugin::attach(App& app) {
     spdlog::debug("[app] Attaching MainSchedulePlugin: registering {} standard schedules.", 12);
     auto schedules = std::array{
-        Schedule(PreStartup)
-            .with_schedule_config({.executor_config = {.deferred = DeferredApply::ApplyDirect}, .run_once = true}),
-        Schedule(Startup).with_schedule_config(
-            {.executor_config = {.deferred = DeferredApply::ApplyDirect}, .run_once = true}),
-        Schedule(PostStartup)
-            .with_schedule_config({.executor_config = {.deferred = DeferredApply::ApplyDirect}, .run_once = true}),
+        Schedule(PreStartup).with_schedule_config({.run_once = true}),
+        Schedule(Startup).with_schedule_config({.run_once = true}),
+        Schedule(PostStartup).with_schedule_config({.run_once = true}),
         Schedule(First),
         Schedule(PreUpdate),
         Schedule(Update),

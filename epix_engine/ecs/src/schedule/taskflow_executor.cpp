@@ -7,6 +7,7 @@
 
 #include <epix/ecs/core/labels.hpp>
 #include <epix/ecs/schedule.hpp>
+#include "apply_deferred.hpp"
 #include <taskflow/taskflow.hpp>
 
 namespace epix::ecs {
@@ -127,9 +128,7 @@ struct TaskflowExecutor::Impl {
         std::vector<TaskNode> task_nodes(cache->nodes.size());
         for (std::size_t i = 0; i < cache->nodes.size(); i++) {
             auto& cn       = cache->nodes[i];
-            bool exclusive = cn.node->system &&
-                             (cn.node->system->is_exclusive() ||
-                              (exec_config.deferred == DeferredApply::ApplyDirect && cn.node->system->is_deferred()));
+            bool exclusive = cn.node->system && cn.node->system->is_exclusive();
             task_nodes[i].exclusive = exclusive;
 
             bool is_system  = (bool)cn.node->system;
@@ -143,7 +142,7 @@ struct TaskflowExecutor::Impl {
                 if (is_system) {
                     task_nodes[i].task =
                         taskflow
-                            .emplace([this, i, node = cn.node, exclusive, has_gate, has_parent,
+                            .emplace([this, i, node = cn.node, has_gate, has_parent,
                                       parents = cn.parents]() {
                                 // Parent check
                                 if (has_parent) {
@@ -165,20 +164,11 @@ struct TaskflowExecutor::Impl {
                                 }
                                 // Run system
                                 spdlog::trace("[taskflow] Running system '{}' (node={}).", node->system->name(), i);
-                                if (!exclusive) {
-                                    try {
-                                        auto res = node->system->run_no_apply({}, *exec_world);
-                                        if (!res) this->handle_error(i, res.error());
-                                    } catch (...) {
-                                        this->capture_error();
-                                    }
-                                } else {
-                                    try {
-                                        auto res = node->system->run({}, *exec_world);
-                                        if (!res) this->handle_error(i, res.error());
-                                    } catch (...) {
-                                        this->capture_error();
-                                    }
+                                try {
+                                    auto res = ::epix::ecs::internal::run_scheduled_system(*source, i, *exec_world);
+                                    if (!res) this->handle_error(i, res.error());
+                                } catch (...) {
+                                    this->capture_error();
                                 }
                                 spdlog::trace("[taskflow] Finished system '{}' (node={}).", node->system->name(), i);
                             })
@@ -255,23 +245,14 @@ struct TaskflowExecutor::Impl {
                 if (is_system) {
                     task_nodes[i].task =
                         taskflow
-                            .emplace([this, i, node = cn.node, exclusive]() {
+                            .emplace([this, i, node = cn.node]() {
                                 if (!this->cond_met[i]) return;
                                 spdlog::trace("[taskflow] Running system '{}' (node={}).", node->system->name(), i);
-                                if (!exclusive) {
-                                    try {
-                                        auto res = node->system->run_no_apply({}, *exec_world);
-                                        if (!res) this->handle_error(i, res.error());
-                                    } catch (...) {
-                                        this->capture_error();
-                                    }
-                                } else {
-                                    try {
-                                        auto res = node->system->run({}, *exec_world);
-                                        if (!res) this->handle_error(i, res.error());
-                                    } catch (...) {
-                                        this->capture_error();
-                                    }
+                                try {
+                                    auto res = ::epix::ecs::internal::run_scheduled_system(*source, i, *exec_world);
+                                    if (!res) this->handle_error(i, res.error());
+                                } catch (...) {
+                                    this->capture_error();
                                 }
                                 spdlog::trace("[taskflow] Finished system '{}' (node={}).", node->system->name(), i);
                             })
@@ -347,15 +328,15 @@ struct TaskflowExecutor::Impl {
                     task_accesses.emplace_back(tn.gate, tn.gate, &tn.gate_access, false);
                     task_to_node[tn.gate] = task_accesses.size() - 1;
                     if (cn.node->system) {
-                        task_accesses.emplace_back(tn.task, tn.done, &cn.node->system_access, tn.exclusive);
+                        task_accesses.emplace_back(tn.task, tn.task, &cn.node->system_access, tn.exclusive);
                         task_to_node[tn.task] = task_accesses.size() - 1;
                     }
                 } else if (has_gate) {
                     // gate IS the task (set with conditions, no system)
-                    task_accesses.emplace_back(tn.gate, tn.done, &tn.gate_access, false);
+                    task_accesses.emplace_back(tn.gate, tn.gate, &tn.gate_access, false);
                     task_to_node[tn.gate] = task_accesses.size() - 1;
                 } else if (cn.node->system) {
-                    task_accesses.emplace_back(tn.task, tn.done, &cn.node->system_access, tn.exclusive);
+                    task_accesses.emplace_back(tn.task, tn.task, &cn.node->system_access, tn.exclusive);
                     task_to_node[tn.task] = task_accesses.size() - 1;
                 }
             }
@@ -442,17 +423,17 @@ TaskflowExecutor::TaskflowExecutor(TaskflowExecutor&&) noexcept            = def
 TaskflowExecutor& TaskflowExecutor::operator=(TaskflowExecutor&&) noexcept = default;
 
 void TaskflowExecutor::execute(ScheduleSystems& _data, World& world, const ExecutorConfig& config) {
-    auto* cache_ptr = _data.cache.get();
+    auto cache = _data.cache;
+    auto* cache_ptr = cache.get();
 
-    bool rebuild = m_impl->source.get() != cache_ptr || !m_impl->taskflow.has_value() ||
-                   config.deferred != m_impl->exec_config.deferred;
+    bool rebuild = m_impl->source.get() != cache_ptr || !m_impl->taskflow.has_value();
 
     m_impl->exec_world  = &world;
     m_impl->exec_config = config;
 
     if (rebuild) {
-        m_impl->build_taskflow(_data.cache);
-        m_impl->source = _data.cache;
+        m_impl->build_taskflow(cache);
+        m_impl->source = cache;
     }
 
     if (!m_impl->cached_has_system) return;
@@ -465,40 +446,12 @@ void TaskflowExecutor::execute(ScheduleSystems& _data, World& world, const Execu
     m_impl->executor->run(m_impl->taskflow.value()).wait();
 
     // Bevy's panic aborts the schedule that ran the system; surface the captured
-    // error here, before any deferred work is applied.
+    // error here, before applying remaining deferred work. Earlier barriers are not rolled back.
     if (m_impl->pending_error) {
         std::rethrow_exception(m_impl->pending_error);
     }
 
-    // End-of-iteration deferred handling.
-    auto& nodes = _data.cache->nodes;
-    switch (config.deferred) {
-        case DeferredApply::ApplyEnd:
-            for (size_t i = 0; i < nodes.size(); i++) {
-                if (nodes[i].node->system && nodes[i].node->system->is_deferred()) {
-                    nodes[i].node->system->apply_deferred(world);
-                }
-            }
-            break;
-        case DeferredApply::QueueDeferred:
-            for (size_t i = 0; i < nodes.size(); i++) {
-                if (nodes[i].node->system && nodes[i].node->system->is_deferred()) {
-                    nodes[i].node->system->queue_deferred(world);
-                }
-            }
-            break;
-        case DeferredApply::ApplyDirect:
-            break;
-        case DeferredApply::Ignore: {
-            std::vector<std::shared_ptr<Node>> to_apply;
-            for (size_t i = 0; i < nodes.size(); i++) {
-                if (nodes[i].node->system && nodes[i].node->system->is_deferred()) {
-                    to_apply.push_back(nodes[i].node);
-                }
-            }
-            _data.pending_applies = std::move(to_apply);
-        } break;
-    }
+    if (config.apply_final_deferred) ::epix::ecs::internal::apply_completed_deferred(*cache, world);
 }
 
 }  // namespace epix::ecs

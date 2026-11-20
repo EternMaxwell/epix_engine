@@ -145,7 +145,7 @@ TEST(ecs, schedule) {
     exec_sched.initialize_systems(world);
     std::println(std::cout, "First execution:");
     exec_sched.execute(world);
-    std::println(std::cout, "Since commands are deferred, spawned entities are not visible yet.");
+    std::println(std::cout, "The default schedule has applied the spawned entities by the end of the first execution.");
     std::println(std::cout, "Second execution:");
     exec_sched.execute(world);
 }

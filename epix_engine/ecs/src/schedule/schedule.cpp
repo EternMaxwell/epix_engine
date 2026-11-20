@@ -2,6 +2,9 @@
 
 #include <epix/ecs/core/labels.hpp>
 #include <epix/ecs/schedule.hpp>
+#include <map>
+
+#include "apply_deferred.hpp"
 
 namespace epix::ecs {
 using namespace utils;
@@ -37,39 +40,43 @@ void Schedule::add_config(SetConfig config, bool accept_system) {
 
 std::expected<void, SchedulePrepareError> Schedule::prepare(bool check_error) {
     spdlog::trace("[schedule] Preparing schedule '{}', check_error={}.", label().to_string(), check_error);
-    // clear validated edges first
-    for (auto& [label, pnode] : _data.nodes) {
-        pnode->validated_edges.children.clear();
-        pnode->validated_edges.parents.clear();
-        pnode->validated_edges.depends.clear();
-        pnode->validated_edges.successors.clear();
-    }
+    // Reset validated edges. As in Bevy, an ignore-deferred declaration marks
+    // the edge even if the same ordering is declared elsewhere.
+    for (auto& [label, pnode] : _data.nodes) pnode->validated_edges = {};
+    auto add_dependency = [&](Node& source, Node& target, bool ignore_deferred) {
+        target.validated_edges.depends.insert(source.label);
+        source.validated_edges.successors.insert(target.label);
+        if (ignore_deferred) target.validated_edges.depends_ignore_deferred.insert(source.label);
+    };
     // complete edges.
     for (auto& [label, pnode] : _data.nodes) {
         auto& node = *pnode;
-        // validate edges
-        for (const auto& dep_label : node.edges.depends) {
-            if (auto it = _data.nodes.find(dep_label); it != _data.nodes.end()) {
-                node.validated_edges.depends.insert(dep_label);
-                it->second->validated_edges.successors.insert(label);
-            } else {
-                spdlog::warn(
-                    "[app] Schedule [{}]: system set [{}] depends on [{}] which is not in the schedule, ignore this "
-                    "dependency.",
-                    this->label().to_string(), label.to_string(), dep_label.to_string());
+        auto validate_depends = [&](const auto& labels, bool ignore_deferred) {
+            for (const auto& dependency : labels) {
+                if (auto it = _data.nodes.find(dependency); it != _data.nodes.end()) {
+                    add_dependency(*it->second, node, ignore_deferred);
+                } else {
+                    spdlog::warn("[app] Schedule [{}]: system set [{}] depends on [{}] which is not in the schedule, "
+                                 "ignore this dependency.", this->label().to_string(), label.to_string(),
+                                 dependency.to_string());
+                }
             }
-        }
-        for (const auto& succ_label : node.edges.successors) {
-            if (auto it = _data.nodes.find(succ_label); it != _data.nodes.end()) {
-                node.validated_edges.successors.insert(succ_label);
-                it->second->validated_edges.depends.insert(label);
-            } else {
-                spdlog::warn(
-                    "[app] Schedule [{}]: system set [{}] is a dependency of [{}] which is not in the schedule, ignore "
-                    "this dependency.",
-                    this->label().to_string(), label.to_string(), succ_label.to_string());
+        };
+        auto validate_successors = [&](const auto& labels, bool ignore_deferred) {
+            for (const auto& successor : labels) {
+                if (auto it = _data.nodes.find(successor); it != _data.nodes.end()) {
+                    add_dependency(node, *it->second, ignore_deferred);
+                } else {
+                    spdlog::warn("[app] Schedule [{}]: system set [{}] is a dependency of [{}] which is not in the "
+                                 "schedule, ignore this dependency.", this->label().to_string(), label.to_string(),
+                                 successor.to_string());
+                }
             }
-        }
+        };
+        validate_depends(node.edges.depends, false);
+        validate_depends(node.edges.depends_ignore_deferred, true);
+        validate_successors(node.edges.successors, false);
+        validate_successors(node.edges.successors_ignore_deferred, true);
         for (const auto& parent_label : node.edges.parents) {
             if (auto it = _data.nodes.find(parent_label); it != _data.nodes.end()) {
                 node.validated_edges.parents.insert(parent_label);
@@ -94,8 +101,9 @@ std::expected<void, SchedulePrepareError> Schedule::prepare(bool check_error) {
         }
     }
     // rebuild cache
-    _data.cache                   = std::make_shared<ScheduleCache>();
-    ScheduleCache& schedule_cache = *_data.cache;
+    _data.cache.reset();
+    auto next_cache = std::make_shared<ScheduleCache>();
+    auto& schedule_cache = *next_cache;
     schedule_cache.nodes.reserve(_data.nodes.size());
     for (auto& [label, node] : _data.nodes) {
         schedule_cache.node_map.emplace(label, schedule_cache.nodes.size());
@@ -117,6 +125,7 @@ std::expected<void, SchedulePrepareError> Schedule::prepare(bool check_error) {
                                   [&](const SystemSetLabel& label) { return schedule_cache.node_map.at(label); }));
     }
     if (!check_error) {
+        _data.cache = std::move(next_cache);
         return {};
     }
     // check if cycles in dependencies
@@ -248,13 +257,176 @@ std::expected<void, SchedulePrepareError> Schedule::prepare(bool check_error) {
             }
         }
     }
+    _data.cache = std::move(next_cache);
     return {};
 }
 
+namespace {
+// The executors already distinguish set entry and exit (a set exits only when its own body and all
+// children have finished). Expand that lifecycle temporarily for the build pass, without changing
+// hierarchy edges or the executor's condition semantics. Only real ordering edges can get a barrier.
+struct DependencyGraph {
+    struct Edge {
+        std::size_t target;
+        bool ordering;
+        bool ignore_deferred;
+    };
+
+    std::size_t node_count;
+    std::vector<std::vector<Edge>> edges;
+    std::vector<std::size_t> order;
+    std::size_t body(std::size_t index) const { return node_count + index; }
+    std::size_t exit(std::size_t index) const { return 2 * node_count + index; }
+
+    explicit DependencyGraph(const ScheduleCache& cache) : node_count(cache.nodes.size()), edges(3 * node_count) {
+        std::vector<std::size_t> indegree(edges.size());
+        auto add = [&](std::size_t from, std::size_t to, bool ordering = false, bool ignore_deferred = false) {
+            edges[from].push_back(Edge{to, ordering, ignore_deferred});
+            ++indegree[to];
+        };
+        for (std::size_t i = 0; i < node_count; ++i) {
+            const auto& node = cache.nodes[i];
+            add(i, body(i));
+            add(body(i), exit(i));
+            for (auto child : node.children) {
+                add(i, child);
+                add(exit(child), exit(i));
+            }
+            for (auto successor : node.successors) {
+                const auto& target = *cache.nodes[successor].node;
+                add(exit(i), successor, true, target.validated_edges.depends_ignore_deferred.contains(node.node->label));
+            }
+        }
+        for (std::size_t i = 0; i < edges.size(); ++i) if (!indegree[i]) order.push_back(i);
+        for (std::size_t next = 0; next < order.size(); ++next) {
+            for (const auto edge : edges[order[next]]) {
+                if (--indegree[edge.target] == 0) order.push_back(edge.target);
+            }
+        }
+        if (order.size() != edges.size()) throw std::logic_error("Cyclic schedule execution graph");
+    }
+};
+
+std::vector<std::size_t> producer_order(const ScheduleCache& cache, const DependencyGraph& graph,
+                                        const std::vector<std::size_t>& distances = {}) {
+    std::vector<std::size_t> result;
+    for (auto vertex : graph.order) {
+        if (vertex < graph.node_count || vertex >= 2 * graph.node_count) continue;
+        auto index = vertex - graph.node_count;
+        const auto& node = *cache.nodes[index].node;
+        if (node.system && node.system->is_deferred()) result.push_back(index);
+    }
+    // New precedence constraints from a shared barrier always go from a lower distance
+    // to a greater one. Keep the original topological order within each distance.
+    if (!distances.empty()) {
+        std::ranges::stable_sort(result, {}, [&](auto i) { return distances[graph.body(i)]; });
+    }
+    return result;
+}
+
+void auto_insert_apply_deferred(ScheduleCache& cache, const DependencyGraph& graph) {
+    const auto n = graph.node_count;
+    std::vector<unsigned char> gated(n), has_exclusive_in_subtree(n);
+    auto explicit_sync = [&](std::size_t i) { return internal::is_apply_deferred(*cache.nodes[i].node); };
+    // Compute inherited conditions at entry and descendant exclusivity at exit.
+    for (auto vertex : graph.order) {
+        if (vertex < n) {
+            const auto& node = cache.nodes[vertex];
+            gated[vertex] = !node.node->conditions.empty() ||
+                std::ranges::any_of(node.parents, [&](auto parent) { return gated[parent]; });
+        } else if (vertex >= 2 * n) {
+            auto i = vertex - 2 * n;
+            const auto& node = cache.nodes[i];
+            has_exclusive_in_subtree[i] = (node.node->system && node.node->system->is_exclusive()) ||
+                std::ranges::any_of(node.children, [&](auto child) { return has_exclusive_in_subtree[child]; });
+        }
+    }
+    auto explicit_leaf = [&](std::size_t i) { return cache.nodes[i].children.empty() && explicit_sync(i); };
+
+    // As in Bevy, propagate pending buffers through ignored edges and share automatic sync
+    // points at the same distance from the graph's entry. A conditional explicit marker
+    // cannot prove publication for downstream ordinary dependencies.
+    std::vector<std::size_t> distance(graph.edges.size());
+    std::vector<unsigned char> pending(graph.edges.size());
+    for (auto vertex : graph.order) {
+        bool needs_sync = pending[vertex];
+        if (vertex >= n && vertex < 2 * n) {
+            const auto i = vertex - n;
+            const auto& system = cache.nodes[i].node->system;
+            if (explicit_sync(i) && !gated[i]) needs_sync = false;
+            else needs_sync |= system && system->is_deferred();
+        }
+        for (const auto edge : graph.edges[vertex]) {
+            const auto target = edge.target;
+            if (!edge.ordering) {
+                pending[target] |= needs_sync;
+                distance[target] = std::max(distance[target], distance[vertex]);
+                continue;
+            }
+            const bool marker = explicit_leaf(target);
+            const bool insert = needs_sync && !marker && (!edge.ignore_deferred || has_exclusive_in_subtree[target]);
+            const bool advances = insert || (marker && !gated[target]);
+            distance[target] = std::max(distance[target], distance[vertex] + advances);
+            pending[target] |= needs_sync && !advances;
+        }
+    }
+    cache.deferred_order = producer_order(cache, graph, distance);
+
+    // Reuse unconditional standalone explicit points at the same distance, as in Bevy.
+    // Epix markers that belong to a hierarchy can have same-distance entry/exit
+    // constraints (e.g. the target is their own parent), so don't reuse those across branches.
+    std::map<std::size_t, std::size_t> barriers;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (explicit_leaf(i) && !gated[i] && cache.nodes[i].parents.empty()) barriers.try_emplace(distance[i], i);
+    }
+    struct AutomaticApplyDeferred {};
+    for (std::size_t source = 0; source < n; ++source) {
+        for (const auto edge : graph.edges[graph.exit(source)]) {
+            const auto target = edge.target;
+            if (!edge.ordering || explicit_leaf(target) || distance[graph.exit(source)] == distance[target]) continue;
+            const auto [it, added] = barriers.try_emplace(distance[target], cache.nodes.size());
+            const auto barrier = it->second;
+            if (added) {
+                const SystemSetLabel label(Label::from_raw(meta::type_id<AutomaticApplyDeferred>(), barrier));
+                auto node = std::make_shared<Node>(label);
+                node->system = make_system_unique(ApplyDeferred{});
+                node->system->set_name("ApplyDeferred (automatic)");
+                cache.nodes.push_back(CachedNode{.node = std::move(node)});
+            }
+            std::erase(cache.nodes[source].successors, target);
+            std::erase(cache.nodes[target].depends, source);
+            auto link = [&](std::size_t from, std::size_t to) {
+                auto& successors = cache.nodes[from].successors;
+                if (std::ranges::find(successors, to) == successors.end()) {
+                    successors.push_back(to);
+                    cache.nodes[to].depends.push_back(from);
+                }
+            };
+            link(source, barrier);
+            link(barrier, target);
+        }
+    }
+}
+}  // namespace
+
+void Schedule::finalize_cache() {
+    if (_data.cache->finalized) return;
+    auto& cache = *_data.cache;
+    const DependencyGraph graph(cache);
+    if (_build_settings.auto_insert_apply_deferred) {
+        auto_insert_apply_deferred(cache, graph);
+    } else {
+        cache.deferred_order = producer_order(cache, graph);
+    }
+    cache.finalized = true;
+}
+
 void Schedule::initialize_systems(World& world, bool force) {
+    if (force) _data.cache.reset();
     spdlog::trace("[schedule] Initializing systems for schedule '{}', force={}.", label().to_string(), force);
     for (auto& [label, node] : _data.nodes) {
         if (node->system && (!node->system->initialized() || force)) {
+            node->has_unapplied_deferred = false;
             node->system_access = node->system->initialize(world);
         }
         node->condition_access.resize(node->conditions.size());
@@ -299,15 +471,16 @@ void Schedule::execute(World& world, const ScheduleConfig& config) {
     if (!executor) {
         set_executor(default_executor());
     }
-    if (!_data.cache) {
-        auto prepare_result = prepare(
+    auto ensure_prepared = [&] {
+        if (_data.cache) return;
 #ifdef NDEBUG
-            false
+        auto result = prepare(false);
 #else
-            true
+        auto result = prepare(true);
 #endif
-        );
-    }
+        if (!result) throw std::logic_error(std::format("Invalid schedule '{}'.", label().to_string()));
+    };
+    ensure_prepared();
 
     try {
         initialize_systems(world);
@@ -334,6 +507,12 @@ void Schedule::execute(World& world, const ScheduleConfig& config) {
         if (config.loop_condition) {
             if (!config.loop_condition(world)) break;
         }
+
+        if (!_data.cache) {
+            ensure_prepared();
+            initialize_systems(world);
+        }
+        finalize_cache();
 
         // Delegate system dispatch to executor
         executor->execute(_data, world, config.executor_config);
@@ -364,13 +543,16 @@ void Schedule::execute(World& world, const ScheduleConfig& config) {
 }
 
 void Schedule::apply_deferred(World& world) {
-    if (_data.pending_applies) {
-        for (auto&& node : *_data.pending_applies) {
-            if (node->system && node->system->is_deferred()) {
-                node->system->apply_deferred(world);
-            }
+    if (!_data.cache && !prepare()) throw std::logic_error("Cannot apply deferred buffers of an invalid schedule");
+    auto cache = _data.cache;
+    const auto uncached_order = cache->finalized ? std::vector<std::size_t>{} : producer_order(*cache, DependencyGraph(*cache));
+    const auto& order = cache->finalized ? cache->deferred_order : uncached_order;
+    for (auto index : order) {
+        auto& node = *cache->nodes[index].node;
+        if (node.system && node.system->initialized()) {
+            node.has_unapplied_deferred = false;
+            node.system->apply_deferred(world);
         }
-        _data.pending_applies.reset();
     }
 }
 
