@@ -27,6 +27,8 @@
 
 namespace epix::assets {
 
+EPIX_EXPORT struct EPIX_API AssetServer;
+
 /** @brief Version string for the meta format. */
 EPIX_EXPORT inline constexpr std::string_view META_FORMAT_VERSION = "2.0";
 
@@ -218,9 +220,8 @@ EPIX_EXPORT struct AssetMetaDyn {
     virtual Settings* process_settings() noexcept = 0;
     /** @brief Get the processor settings (const), if this meta specifies a Process action. */
     virtual const Settings* process_settings() const noexcept = 0;
-    /** @brief Serialize this meta to binary bytes for writing to disk.
-     *  Matches bevy_asset's AssetMetaDyn::serialize. */
-    virtual std::vector<std::byte> serialize_bytes() const = 0;
+    /** @brief Serialize this meta using the server that owns its asset references. */
+    virtual std::expected<std::vector<std::byte>, std::errc> serialize_bytes(const AssetServer& asset_server) const = 0;
 };
 
 /** @brief Type alias for a function that mutates an AssetMetaDyn in place.
@@ -276,13 +277,8 @@ struct AssetMeta : AssetMetaDyn {
         if (action == AssetActionType::Process) return &processor_settings_storage;
         return nullptr;
     }
-    std::vector<std::byte> serialize_bytes() const override {
-        auto result = serialize_asset_meta(*this);
-        if (!result) {
-            spdlog::error("Failed to serialize AssetMeta: {}", std::make_error_code(result.error()).message());
-            return {};
-        }
-        return std::move(*result);
+    std::expected<std::vector<std::byte>, std::errc> serialize_bytes(const AssetServer& asset_server) const override {
+        return serialize_asset_meta(*this, asset_server);
     }
 };
 
@@ -346,9 +342,11 @@ EPIX_EXPORT inline std::expected<AssetMetaMinimal, std::errc> deserialize_meta_m
  *  Fields are passed individually to avoid zpp_bits trying to reflect on
  *  AssetMeta (which has virtual methods - MSVC cannot handle that via pfr).
  *  Uses explicit vector+out construction to avoid the data_out() local-struct
- *  duplicate-COMDAT MSVC issue. */
+ *  duplicate-COMDAT MSVC issue.
+ *  Pass the AssetServer that owns any asset references in the settings. */
 EPIX_EXPORT template <typename LS, typename PS>
-std::expected<std::vector<std::byte>, std::errc> serialize_asset_meta(const AssetMeta<LS, PS>& meta) {
+std::expected<std::vector<std::byte>, std::errc> serialize_asset_meta(const AssetMeta<LS, PS>& meta,
+                                                                     const AssetServer& /*asset_server*/) {
     std::vector<std::byte> data;
     zpp::bits::out out{data};
     auto result = out(meta.meta_format_version, meta.processed, meta.action, meta.loader,

@@ -340,6 +340,7 @@ EPIX_EXPORT struct EPIX_API HandleProvider {
     meta::type_index type;
 
     friend struct AssetInfos;
+    friend struct AssetServer;
     template <Asset T>
     friend struct Assets;
 

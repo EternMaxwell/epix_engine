@@ -1,10 +1,12 @@
 #include <gtest/gtest.h>
+#include <zpp_bits.h>
 
 #include <stdexec/execution.hpp>
 #ifndef EPIX_IMPORT_STD
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -331,6 +333,18 @@ TEST(AssetServer, ConstructorOptions_AreVisibleFromQueries) {
     EXPECT_TRUE(server.watching_for_changes());
     EXPECT_TRUE(server.get_source(AssetSourceId{}).has_value());
     EXPECT_FALSE(server.get_source(AssetSourceId(std::string("missing"))).has_value());
+}
+
+TEST(AssetServer, RegisterAsset_ReplacesTheHandleProviderForTheSameType) {
+    auto server = make_memory_server();
+    Assets<std::string> original, replacement;
+    server.register_asset(original);
+    server.register_asset(replacement);
+
+    auto path_handle = server.get_or_create_path_handle<std::string>(AssetPath("hello.txt"), std::nullopt);
+    // Only the replacement allocator should have advanced when the server reserved the path.
+    EXPECT_EQ(path_handle.id(), original.reserve_handle().id());
+    EXPECT_NE(path_handle.id(), replacement.reserve_handle().id());
 }
 
 TEST(AssetServer, LoadErased_CreatesTrackableHandleAndPathMappings) {
@@ -742,6 +756,390 @@ TEST(AssetAppFunctions, RegisterAsset_IsIdempotent) {
     app_register_asset<std::string>(app);
 
     EXPECT_TRUE(app.get_resource<Assets<std::string>>().has_value());
+}
+
+namespace {
+struct MemoryTestLog final : ProcessorTransactionLog {
+    std::expected<void, std::string> begin_processing(const AssetPath&) override { return {}; }
+    std::expected<void, std::string> end_processing(const AssetPath&) override { return {}; }
+    std::expected<void, std::string> unrecoverable() override { return {}; }
+};
+
+struct MemoryTestLogFactory final : ProcessorTransactionLogFactory {
+    std::expected<std::vector<LogEntry>, std::string> read() const override { return std::vector<LogEntry>{}; }
+    std::expected<std::unique_ptr<ProcessorTransactionLog>, std::string> create_new_log() const override {
+        return std::make_unique<MemoryTestLog>();
+    }
+};
+
+// Refuse a particular value on write but accept it on read. This lets the
+// production processor exercise both the source-hash and output-write errors.
+struct RejectingMetadataSettings {
+    bool reject = false;
+
+    static zpp::bits::errc serialize(auto& archive, const RejectingMetadataSettings& value) {
+        if (value.reject) return std::errc::invalid_argument;
+        return archive(value.reject);
+    }
+    static zpp::bits::errc serialize(auto& archive, RejectingMetadataSettings& value) {
+        return archive(value.reject);
+    }
+};
+
+struct RejectingMetadataLoader {
+    using Asset = std::string;
+    using Settings = RejectingMetadataSettings;
+    using Error = std::exception_ptr;
+
+    static std::span<std::string_view> extensions() {
+        static std::array values{std::string_view{"metatest"}};
+        return values;
+    }
+    static STDEXEC::task<std::expected<Asset, Error>> load(Reader&, const Settings&, LoadContext&) {
+        co_return std::string{};
+    }
+};
+
+struct MetadataTestProcessor {
+    using Settings = EmptySettings;
+    using OutputLoader = RejectingMetadataLoader;
+
+    std::shared_ptr<std::atomic<unsigned>> invocations;
+
+    STDEXEC::task<std::expected<OutputLoader::Settings, std::exception_ptr>> process(
+        ProcessContext& context, const Settings&, Writer& writer) const {
+        ++*invocations;
+        const std::array<std::uint8_t, 1> payload{42};
+        auto write = co_await writer.write(payload);
+        if (!write) co_return std::unexpected(std::make_exception_ptr(std::runtime_error("test write failed")));
+        co_return OutputLoader::Settings{.reject = context.path().path == "output_error.metatest"};
+    }
+};
+
+struct MetadataTestReader : MemoryAssetReader {
+    using MemoryAssetReader::MemoryAssetReader;
+
+    STDEXEC::task<std::expected<std::unique_ptr<Reader>, AssetReaderError>> read_meta(
+        const std::filesystem::path& path) const override {
+        if (path == "read_error.metatest") {
+            co_return std::unexpected(AssetReaderError{reader_errors::IoError{std::make_error_code(std::errc::io_error)}});
+        }
+        co_return co_await MemoryAssetReader::read_meta(path);
+    }
+};
+
+struct ProcessedMetadataFixture {
+    App app = App::create();
+    memory::Directory source = memory::Directory::create({});
+    memory::Directory processed = memory::Directory::create({});
+    std::shared_ptr<std::atomic<unsigned>> invocations = std::make_shared<std::atomic<unsigned>>(0);
+
+    bool setup() {
+        AssetPlugin plugin;
+        plugin.mode = AssetServerMode::Processed;
+        plugin.watch_for_changes_override = false;
+        plugin.register_asset_source(AssetSourceId{}, AssetSourceBuilder::create(
+            [dir = source] { return std::make_unique<MetadataTestReader>(dir); })
+            .with_processed_reader([dir = processed] { return std::make_unique<MemoryAssetReader>(dir); })
+            .with_processed_writer([dir = processed] { return std::make_unique<MemoryAssetWriter>(dir); }));
+        app.add_plugins(plugin);
+        auto& p = processor();
+        if (!p.get_data()->set_log_factory(std::make_unique<MemoryTestLogFactory>())) return false;
+        p.register_processor(MetadataTestProcessor{invocations});
+        p.set_default_processor<MetadataTestProcessor>("metatest");
+        return true;
+    }
+
+    const AssetProcessor& processor() const { return app.resource<AssetProcessor>(); }
+
+    void run() {
+        app.run_schedule(Startup);
+        auto& pool = epix::task::IoTaskPool::get();
+        (void)pool.spawn(processor().get_data()->wait_until_initialized()).block();
+        (void)pool.spawn(processor().get_data()->wait_until_finished()).block();
+    }
+
+    auto status(std::string_view path) {
+        const AssetPath asset_path(path);
+        return epix::task::IoTaskPool::get().spawn(processor().get_data()->wait_until_processed(asset_path)).block();
+    }
+
+    bool insert_source_file(std::string_view path, std::string_view contents) {
+        return source.insert_file(std::string(path), memory::Value::from_shared(make_bytes(contents))).has_value();
+    }
+};
+
+const AssetPath shared_owner_path("shared-owner.txt");
+const AssetPath revived_owner_path("revived-owner.txt");
+const AssetPath first_marker_path("first-marker.txt");
+const AssetPath second_marker_path("second-marker.txt");
+
+struct ReservedIds {
+    AssetId<std::string> shared;
+    AssetId<std::string> revived;
+    AssetId<std::string> marker;
+    AssetId<std::string> before_revival;
+};
+
+struct ReservationJob {
+    epix::async_channel::Sender<bool> start;
+    epix::async_channel::Receiver<bool> start_gate;
+    epix::async_channel::Sender<bool> finish;
+    epix::async_channel::Receiver<bool> finish_gate;
+    epix::async_channel::Sender<ReservedIds> reserved;
+    epix::async_channel::Receiver<ReservedIds> observed;
+    bool fail = false;
+    std::atomic<bool> reached_expected_error{false};
+
+    ReservationJob() {
+        std::tie(start, start_gate) = epix::async_channel::unbounded<bool>();
+        std::tie(finish, finish_gate) = epix::async_channel::unbounded<bool>();
+        std::tie(reserved, observed) = epix::async_channel::unbounded<ReservedIds>();
+    }
+};
+
+struct HandleReservationProcessor {
+    using Settings = EmptySettings;
+    using OutputLoader = TestTextLoader;
+
+    std::shared_ptr<ReservationJob> first, second;
+
+    STDEXEC::task<std::expected<OutputLoader::Settings, std::exception_ptr>> process(
+        ProcessContext& context, const Settings&, Writer& writer) const {
+        const bool is_first = context.path().path == "first.reserve";
+        auto& job = is_first ? *first : *second;
+        (void)co_await job.start_gate.recv();
+        auto reserve = [&](const AssetPath& path) {
+            return context.asset_server().get_or_create_path_handle<std::string>(path, std::nullopt);
+        };
+        auto shared = reserve(shared_owner_path);
+        auto old_id = AssetId<std::string>::invalid();
+        if (is_first) {
+            auto old_handle = reserve(revived_owner_path);
+            old_id = old_handle.id();
+        } // Old strong handle drops before the same path is reserved again.
+        auto revived = reserve(revived_owner_path);
+        auto marker = reserve(is_first ? first_marker_path : second_marker_path);
+        (void)job.reserved.try_send(ReservedIds{shared.id(), revived.id(), marker.id(), old_id});
+        (void)co_await job.finish_gate.recv();
+        if (job.fail) {
+            job.reached_expected_error.store(true);
+            co_return std::unexpected(std::make_exception_ptr(std::runtime_error("expected test failure")));
+        }
+        const std::array<std::uint8_t, 1> payload{42};
+        auto written = co_await writer.write(payload);
+        if (!written) co_return std::unexpected(std::make_exception_ptr(std::runtime_error("test write failed")));
+        co_return OutputLoader::Settings{};
+    }
+};
+
+// Gates close on all exits, including a fatal assertion, so timing failures don't strand a worker.
+struct ReservationFixture {
+    App app = App::create();
+    memory::Directory source = memory::Directory::create({});
+    memory::Directory processed = memory::Directory::create({});
+    std::shared_ptr<ReservationJob> first = std::make_shared<ReservationJob>();
+    std::shared_ptr<ReservationJob> second = std::make_shared<ReservationJob>();
+
+    ~ReservationFixture() {
+        for (auto job : {first, second}) {
+            job->start.close();
+            job->finish.close();
+        }
+    }
+
+    void setup() {
+        AssetPlugin plugin;
+        plugin.mode = AssetServerMode::Processed;
+        plugin.watch_for_changes_override = false;
+        plugin.register_asset_source(AssetSourceId{}, make_memory_source_builder(source, false)
+            .with_processed_reader([dir = processed] { return std::make_unique<MemoryAssetReader>(dir); })
+            .with_processed_writer([dir = processed] { return std::make_unique<MemoryAssetWriter>(dir); }));
+        app.add_plugins(plugin);
+        app_register_asset<std::string>(app);
+        auto& p = app.resource<AssetProcessor>();
+        EXPECT_TRUE(p.get_data()->set_log_factory(std::make_unique<MemoryTestLogFactory>()).has_value());
+        p.register_processor(HandleReservationProcessor{first, second});
+        p.set_default_processor<HandleReservationProcessor>("reserve");
+    }
+
+    const AssetProcessor& processor() const { return app.resource<AssetProcessor>(); }
+};
+
+bool wait_for_reservations(auto&& condition) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        if (condition()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
+std::optional<ReservedIds> start_reservation_job(ReservationJob& job) {
+    job.start.close();
+    std::optional<ReservedIds> result;
+    (void)wait_for_reservations([&] {
+        if (auto ids = job.observed.try_recv()) result = *ids;
+        return result.has_value();
+    });
+    return result;
+}
+}  // namespace
+
+TEST(AssetProcessorHandles, IndependentProvider_ReusesLiveIdAndRecyclesOnlyAfterFinalDrop) {
+    ReservationFixture env;
+    ASSERT_TRUE(env.source.insert_file("first.reserve", memory::Value::from_shared(make_bytes("a"))).has_value());
+    ASSERT_TRUE(env.source.insert_file("second.reserve", memory::Value::from_shared(make_bytes("b"))).has_value());
+    env.setup();
+    const auto& main_server = env.app.resource<AssetServer>();
+    const auto& processor_server = env.processor().get_server();
+    auto main_shared = main_server.get_or_create_path_handle<std::string>(shared_owner_path, std::nullopt);
+    auto other_main = main_server.get_or_create_path_handle<std::string>(AssetPath("runtime-only.txt"), std::nullopt);
+    env.app.run_schedule(Startup);
+
+    const auto a = start_reservation_job(*env.first);
+    ASSERT_TRUE(a.has_value());
+    EXPECT_EQ(a->revived, a->before_revival);
+    // Both independent allocators started fresh; their first index can coincide.
+    EXPECT_EQ(std::get<AssetIndex>(a->shared).index(), std::get<AssetIndex>(main_shared.id()).index());
+    const auto b = start_reservation_job(*env.second);
+    ASSERT_TRUE(b.has_value());
+    EXPECT_EQ(a->shared, b->shared);
+    EXPECT_EQ(a->revived, b->revived);
+
+    env.first->finish.close();
+    ASSERT_TRUE(wait_for_reservations([&] { return !processor_server.get_path(a->marker); }));
+    // First job's drain ran. The second job still owns both shared refs, including the revived handle.
+    EXPECT_EQ(processor_server.get_path_id(shared_owner_path), UntypedAssetId(b->shared));
+    EXPECT_EQ(processor_server.get_path_id(revived_owner_path), UntypedAssetId(b->revived));
+    EXPECT_EQ(processor_server.get_path(b->marker), second_marker_path);
+
+    env.second->finish.close();
+    ASSERT_TRUE(wait_for_reservations([&] {
+        return !processor_server.get_path(b->marker) && !processor_server.get_path(b->shared) &&
+               !processor_server.get_path(b->revived);
+    }));
+    EXPECT_EQ(main_server.get_path(main_shared.id()), shared_owner_path);
+    EXPECT_EQ(main_server.get_path(other_main.id()), AssetPath("runtime-only.txt"));
+    EXPECT_FALSE(main_server.get_path_id(revived_owner_path));
+
+    const std::array released{std::get<AssetIndex>(a->shared), std::get<AssetIndex>(a->revived),
+                              std::get<AssetIndex>(a->marker), std::get<AssetIndex>(b->marker)};
+    std::array<Handle<std::string>, released.size() + 1> next;
+    std::vector<std::uint32_t> seen;
+    for (std::size_t i = 0; i < next.size(); ++i) {
+        next[i] = processor_server.get_or_create_path_handle<std::string>(
+            AssetPath("new-owner-" + std::to_string(i) + ".txt"), std::nullopt);
+        const auto index = std::get<AssetIndex>(next[i].id());
+        EXPECT_EQ(std::ranges::count(seen, index.index()), 0);
+        seen.push_back(index.index());
+        auto old = std::ranges::find(released, index.index(), &AssetIndex::index);
+        if (i < released.size()) {
+            ASSERT_NE(old, released.end());
+            EXPECT_EQ(index.generation(), old->generation() + 1);
+        } else {
+            EXPECT_EQ(old, released.end());
+            EXPECT_EQ(index.generation(), 0u);
+        }
+    }
+}
+
+TEST(AssetProcessorHandles, LastJobReleasesReservationsAfterShutdownOnSuccessOrExpectedError) {
+    for (bool fail : {false, true}) {
+        SCOPED_TRACE(fail);
+        ReservationFixture env;
+        env.first->fail = fail;
+        ASSERT_TRUE(env.source.insert_file("first.reserve", memory::Value::from_shared(make_bytes("a"))).has_value());
+        env.setup();
+        const AssetServer server = env.processor().get_server();
+        env.app.run_schedule(Startup);
+        const auto ids = start_reservation_job(*env.first);
+        ASSERT_TRUE(ids.has_value());
+        ASSERT_EQ(server.get_path(ids->marker), first_marker_path);
+
+        auto owner = env.app.world_mut().take_resource<AssetProcessor>();
+        ASSERT_TRUE(owner);
+        owner.reset();  // Close executor input before releasing the paused job.
+        env.first->finish.close();
+        ASSERT_TRUE(wait_for_reservations([&] {
+            return !server.get_path(ids->marker) && !server.get_path(ids->shared) && !server.get_path(ids->revived);
+        })); // Verify the processor server directly, not the dispatcher's Finished notification.
+        EXPECT_EQ(env.first->reached_expected_error.load(), fail);
+        EXPECT_EQ(env.processed.get_file("first.reserve.meta").has_value(), !fail);
+    }
+}
+
+TEST(AssetProcessorMetadata, TypedAndDynamicSerializationReturnEncodingError) {
+    AssetMeta<RejectingMetadataSettings, EmptySettings> meta;
+    meta.loader_settings_storage.value.reject = true;
+    const AssetServer server(std::make_shared<AssetSources>());
+
+    const auto typed = serialize_asset_meta(meta, server);
+    ASSERT_FALSE(typed.has_value());
+    EXPECT_EQ(typed.error(), std::errc::invalid_argument);
+    const AssetMetaDyn& dyn = meta;
+    const auto erased = dyn.serialize_bytes(server);
+    ASSERT_FALSE(erased.has_value());
+    EXPECT_EQ(erased.error(), typed.error());
+}
+
+TEST(AssetProcessorMetadata, ReportsSerializationErrorsBeforeHashAndSidecarWrite) {
+    ProcessedMetadataFixture env;
+    ASSERT_TRUE(env.setup());
+
+    // This wire representation can encode a value the real settings type refuses to write.
+    // Epix re-encodes decoded processor settings for hash input (Bevy hashes the raw sidecar).
+    struct InputWireSettings { bool reject = true; };
+    AssetMeta<InputWireSettings, EmptySettings> input_meta;
+    input_meta.action = AssetActionType::Process;
+    auto bytes = serialize_asset_meta(input_meta, env.processor().get_server());
+    ASSERT_TRUE(bytes.has_value());
+    ASSERT_TRUE(env.source.insert_file("source_error.metatest.meta", memory::Value::from_shared(
+        std::make_shared<std::vector<std::byte>>(std::move(*bytes)))).has_value());
+    for (auto path : {"source_error.metatest", "output_error.metatest", "ok.metatest"}) {
+        ASSERT_TRUE(env.insert_source_file(path, "test"));
+    }
+
+    env.run();
+    EXPECT_EQ(env.status("source_error.metatest"), ProcessStatus::Failed);
+    EXPECT_EQ(env.status("output_error.metatest"), ProcessStatus::Failed);
+    EXPECT_EQ(env.status("ok.metatest"), ProcessStatus::Processed);
+    EXPECT_EQ(env.invocations->load(), 2u);
+    EXPECT_FALSE(env.processed.get_file("source_error.metatest").has_value());
+    EXPECT_FALSE(env.processed.get_file("source_error.metatest.meta").has_value());
+    EXPECT_FALSE(env.processed.get_file("output_error.metatest.meta").has_value());
+
+    MemoryAssetReader reader(env.processed);
+    const std::filesystem::path ok_path("ok.metatest");
+    auto ok_bytes = epix::task::IoTaskPool::get().spawn(reader.read_meta_bytes(ok_path)).block();
+    ASSERT_TRUE(ok_bytes.has_value());
+    ASSERT_TRUE(ok_bytes->has_value());
+    auto ok_meta = deserialize_asset_meta<RejectingMetadataSettings, EmptySettings>(**ok_bytes);
+    ASSERT_TRUE(ok_meta.has_value());
+    EXPECT_EQ(ok_meta->action, AssetActionType::Load);
+    EXPECT_FALSE(ok_meta->loader_settings_storage.value.reject);
+    EXPECT_TRUE(ok_meta->processed.has_value());
+}
+
+TEST(AssetProcessorMetadata, OnlyMissingSourceMetadataFallsBackToDefaults) {
+    ProcessedMetadataFixture env;
+    ASSERT_TRUE(env.setup());
+    ASSERT_TRUE(env.insert_source_file("malformed.metatest.meta", "?"));
+    for (auto path : {"malformed.metatest", "read_error.metatest", "missing_meta.metatest"}) {
+        ASSERT_TRUE(env.insert_source_file(path, "test"));
+    }
+
+    env.run();
+    for (auto path : {"malformed.metatest", "read_error.metatest"}) {
+        SCOPED_TRACE(path);
+        EXPECT_EQ(env.status(path), ProcessStatus::Failed);
+        EXPECT_FALSE(env.processed.get_file(path).has_value());
+        EXPECT_FALSE(env.processed.get_file(std::string(path) + ".meta").has_value());
+    }
+    EXPECT_EQ(env.status("missing_meta.metatest"), ProcessStatus::Processed);
+    EXPECT_EQ(env.invocations->load(), 1u);
+    EXPECT_TRUE(env.processed.get_file("missing_meta.metatest").has_value());
+    EXPECT_TRUE(env.processed.get_file("missing_meta.metatest.meta").has_value());
 }
 
 TEST(AssetAppFunctions, ProcessorHelpers_ThrowWithoutProcessor) {
@@ -1307,6 +1705,85 @@ TEST(LoadFailure, MixedScenarios_CorrectStateForEach) {
 // Bevy lib.rs integrated tests ?asset lifecycle
 // Ported from bevy_asset::tests::keep_gotten_strong_handles
 // -------------------------------------------------------------------------------------
+
+TEST(AssetLifecycle, ServerAdd_CreatesIndependentPathlessAssets) {
+    auto [app, dir] = make_plugin_env(/*watching=*/false);
+    const auto& server = app.resource<AssetServer>();
+    const auto& assets = app.resource<Assets<std::string>>();
+
+    auto first = server.add(std::string("first"));
+    auto second = server.add(std::string("second"));
+    const auto first_id = first.id();
+    const auto second_id = second.id();
+    ASSERT_NE(first_id, second_id);
+    EXPECT_FALSE(server.get_path(first_id).has_value());
+    EXPECT_FALSE(server.get_path(second_id).has_value());
+
+    app.run_schedule(PreUpdate);
+    {
+        const auto first_value = assets.get(first_id);
+        const auto second_value = assets.get(second_id);
+        ASSERT_TRUE(first_value && second_value);
+        EXPECT_EQ(first_value->get(), "first");
+        EXPECT_EQ(second_value->get(), "second");
+    }
+    EXPECT_TRUE(server.is_managed(first_id));
+    EXPECT_TRUE(server.is_managed(second_id));
+
+    first = first_id;  // Release the first strong handle without keeping a second copy.
+    app.run_schedule(PreUpdate);
+    EXPECT_FALSE(assets.get(first_id).has_value());
+    EXPECT_FALSE(server.is_managed(first_id));
+    EXPECT_TRUE(server.is_managed(second_id));
+    {
+        const auto second_value = assets.get(second_id);
+        ASSERT_TRUE(second_value);
+        EXPECT_EQ(second_value->get(), "second");
+    }
+
+    second = second_id;
+    app.run_schedule(PreUpdate);
+    EXPECT_FALSE(assets.get(second_id).has_value());
+    EXPECT_FALSE(server.is_managed(second_id));
+}
+
+TEST(AssetLifecycle, ServerAndCollectionStrongHandleGroupsRetainUntilFinalDrop) {
+    for (bool primary_first : {false, true}) {
+        SCOPED_TRACE(primary_first);
+        auto [app, dir] = make_plugin_env(/*watching=*/false);
+        const auto& server = app.resource<AssetServer>();
+        auto& assets = app.resource_mut<Assets<std::string>>();
+        auto primary = server.add(std::string("value"));
+        const auto id = primary.id();
+        app.run_schedule(PreUpdate);
+
+        auto first_duplicate = assets.get_strong_handle(id);
+        auto second_duplicate = assets.get_strong_handle(id);
+        ASSERT_TRUE(first_duplicate && second_duplicate);
+        const auto replacement = assets.insert(id, std::string("replacement"));
+        ASSERT_TRUE(replacement && *replacement);
+        if (primary_first) {
+            primary = id;
+        } else {
+            *first_duplicate = id;
+        }
+        app.run_schedule(PreUpdate);
+        EXPECT_TRUE(assets.contains(id));
+
+        *second_duplicate = id;
+        app.run_schedule(PreUpdate);
+        EXPECT_TRUE(assets.contains(id));
+
+        if (primary_first) {
+            *first_duplicate = id;
+        } else {
+            primary = id;
+        }
+        app.run_schedule(PreUpdate);
+        EXPECT_FALSE(assets.contains(id));
+        EXPECT_FALSE(server.is_managed(id));
+    }
+}
 
 // Tests that get_strong_handle keeps the asset alive after the original handle is dropped.
 TEST(AssetLifecycle, GetStrongHandle_KeepsAssetAlive) {
@@ -1881,7 +2358,7 @@ TEST(MetaFileIntegration, MetaFile_SelectsLoaderByName) {
     meta.loader                        = std::string(meta::type_id<AltTextLoader>{}.name());
     meta.loader_settings_storage.value = AltTextLoader::Settings{};
 
-    auto meta_bytes_opt = serialize_asset_meta(meta);
+    auto meta_bytes_opt = serialize_asset_meta(meta, AssetServer(std::make_shared<AssetSources>()));
     ASSERT_TRUE(meta_bytes_opt.has_value());
     auto meta_data = std::make_shared<std::vector<std::byte>>(*meta_bytes_opt);
     ASSERT_TRUE(dir.insert_file("hello.txt.meta", memory::Value::from_shared(meta_data)).has_value());
@@ -1951,6 +2428,86 @@ TEST(MetaFileIntegration, MetaFile_RoundTrip_SerializeDeserializeMinimal) {
     EXPECT_EQ(result->asset.loader, original.asset.loader);
 }
 
+TEST(NestedLoader, ReserveOnly_ReusesPathIdAndDefersSettingsUntilExplicitLoad) {
+    auto dir = memory::Directory::create({});
+    ASSERT_TRUE(dir.insert_file("cold.qtxt", memory::Value::from_shared(make_bytes("cold"))).has_value());
+    ASSERT_TRUE(dir.insert_file("configured.qtxt", memory::Value::from_shared(make_bytes("configured"))).has_value());
+
+    App app = App::create();
+    AssetPlugin plugin;
+    plugin.mode = AssetServerMode::Unprocessed;
+    plugin.watch_for_changes_override = false;
+    plugin.register_asset_source(AssetSourceId{}, make_memory_source_builder(dir));
+    app.add_plugins(plugin);
+    app_register_asset<std::string>(app);
+    app_register_loader<SettingsCapturingLoader>(app);
+    SettingsCapturingLoader::reset_stats();
+
+    auto& server = app.resource<AssetServer>();
+    LoadContext context(server, AssetPath("parent.qtxt"));
+    context.set_should_load_dependencies(false);
+
+    const AssetPath cold_path("cold.qtxt");
+    auto cold = context.loader().load<std::string>(cold_path);
+    ASSERT_TRUE(cold.is_strong());
+    auto same_cold = context.loader().load<std::string>(cold_path);
+    EXPECT_EQ(same_cold.id(), cold.id());
+    auto cold_state = server.get_load_state(cold.id());
+    ASSERT_TRUE(cold_state && std::holds_alternative<LoadStateOK>(*cold_state));
+    EXPECT_EQ(std::get<LoadStateOK>(*cold_state), LoadStateOK::NotLoaded);
+
+    auto child = context.begin_labeled_asset();
+    EXPECT_FALSE(child.should_load_dependencies());
+    const AssetPath configured_path("configured.qtxt");
+    auto configured = child.loader()
+                          .with_settings<SettingsCapturingLoader::Settings>([](auto& s) { s.quality = 42; })
+                          .load<std::string>(configured_path);
+    ASSERT_TRUE(configured.is_strong());
+    EXPECT_NE(configured.untyped().meta_transform(), nullptr);
+    auto configured_state = server.get_load_state(configured.id());
+    ASSERT_TRUE(configured_state && std::holds_alternative<LoadStateOK>(*configured_state));
+    EXPECT_EQ(std::get<LoadStateOK>(*configured_state), LoadStateOK::NotLoaded);
+    EXPECT_EQ(SettingsCapturingLoader::last_quality.load(), -1);
+
+    // Publish each context's load result without loading its dependencies. The server exposes
+    // the tracked edges via dependency state transitions; LoadedAsset keeps its set private.
+    app_register_loader<TestTextLoader>(app);
+    const auto loader = server.get_path_asset_loader(AssetPath("publication.txt"));
+    ASSERT_TRUE(loader);
+    const auto settings = loader->default_settings();
+    auto load_result = [&](LoadContext& scope, std::string_view contents) {
+        VecReader reader(contents);
+        return epix::task::IoTaskPool::get().spawn(loader->load(reader, *settings, scope)).block();
+    };
+    auto parent_asset = load_result(context, "parent");
+    auto child_asset = load_result(child, "child");
+    ASSERT_TRUE(parent_asset && *parent_asset);
+    ASSERT_TRUE(child_asset && *child_asset);
+    auto parent_handle = server.load_asset_untyped(AssetPath("parent.txt"), std::move(**parent_asset));
+    auto child_handle = server.load_asset_untyped(AssetPath("child.txt"), std::move(**child_asset));
+    ASSERT_NE(parent_handle.id(), child_handle.id());
+    flush_load_tasks(app);
+    EXPECT_TRUE(server.is_loaded(parent_handle.id()));
+    EXPECT_TRUE(server.is_loaded(child_handle.id()));
+    EXPECT_EQ(server.dependency_load_state(parent_handle.id()), DependencyLoadState{LoadStateOK::Loading});
+    EXPECT_EQ(server.dependency_load_state(child_handle.id()), DependencyLoadState{LoadStateOK::Loading});
+    EXPECT_EQ(SettingsCapturingLoader::last_quality.load(), -1);
+
+    auto requested = server.load<std::string>(configured_path);
+    EXPECT_EQ(requested.id(), configured.id());
+    flush_load_tasks(app);
+    EXPECT_TRUE(server.is_loaded(requested.id()));
+    EXPECT_FALSE(server.is_loaded(cold.id()));
+    EXPECT_EQ(SettingsCapturingLoader::last_quality.load(), 42);
+    EXPECT_TRUE(server.is_loaded_with_direct_dependencies(child_handle.id()));
+    EXPECT_FALSE(server.is_loaded_with_direct_dependencies(parent_handle.id()));
+
+    auto requested_cold = server.load<std::string>(cold_path);
+    EXPECT_EQ(requested_cold.id(), cold.id());
+    flush_load_tasks(app);
+    EXPECT_TRUE(server.is_loaded_with_direct_dependencies(parent_handle.id()));
+}
+
 // -------------------------------------------------------------------------------------
 // DeserializeMeta integration - server restores loader settings from .meta bytes
 // -------------------------------------------------------------------------------------
@@ -1962,7 +2519,7 @@ static std::shared_ptr<std::vector<std::byte>> make_settings_meta_bytes(int qual
     meta.action                        = AssetActionType::Load;
     meta.loader                        = std::string(meta::type_id<SettingsCapturingLoader>{}.name());
     meta.loader_settings_storage.value = SettingsCapturingLoader::Settings{quality};
-    auto result                        = serialize_asset_meta(meta);
+    auto result                        = serialize_asset_meta(meta, AssetServer(std::make_shared<AssetSources>()));
     EXPECT_TRUE(result.has_value());
     return std::make_shared<std::vector<std::byte>>(*result);
 }

@@ -433,6 +433,10 @@ STDEXEC::task<std::expected<ProcessResult, ProcessError>> AssetProcessor::proces
     auto writer_err = [&](AssetWriterError err) -> ProcessError {
         return ProcessError{process_errors::AssetWriterError{asset_path, std::move(err)}};
     };
+    auto meta_encode_err = [&](std::errc err) -> ProcessError {
+        return ProcessError{process_errors::AssetSaveError{std::make_exception_ptr(
+            std::system_error(std::make_error_code(err), "Failed to serialize metadata for " + asset_path.string()))}};
+    };
 
     // Get full extension to determine processor
     auto ext = asset_path.get_full_extension();
@@ -514,21 +518,23 @@ STDEXEC::task<std::expected<ProcessResult, ProcessError>> AssetProcessor::proces
 
     // 1. Get source meta
     std::unique_ptr<AssetMetaDyn> source_meta;
-    std::vector<std::byte> meta_bytes_for_hash;
     {
-        auto mb_opt = co_await reader.read_meta_bytes(path);
-        if (mb_opt) {
-            auto dm = processor->deserialize_meta(*mb_opt);
-            if (dm) {
-                source_meta         = std::move(*dm);
-                meta_bytes_for_hash = source_meta->serialize_bytes();
+        auto source_meta_bytes = co_await reader.read_meta_bytes(path);
+        if (source_meta_bytes) {
+            auto decoded = processor->deserialize_meta(*source_meta_bytes);
+            if (!decoded) {
+                co_return std::unexpected(ProcessError{process_errors::DeserializeMetaError{std::move(decoded.error())}});
             }
-        }
-        if (!source_meta) {
-            source_meta         = processor->default_meta();
-            meta_bytes_for_hash = source_meta->serialize_bytes();
+            source_meta = std::move(*decoded);
+        } else if (std::holds_alternative<reader_errors::NotFound>(source_meta_bytes.error())) {
+            source_meta = processor->default_meta();
+        } else {
+            co_return std::unexpected(ProcessError{
+                process_errors::ReadAssetMetaError{asset_path, std::move(source_meta_bytes.error())}});
         }
     }
+    auto meta_bytes_for_hash = source_meta->serialize_bytes(get_server());
+    if (!meta_bytes_for_hash) co_return std::unexpected(meta_encode_err(meta_bytes_for_hash.error()));
 
     const Settings* settings_to_use = source_meta->process_settings();
     std::unique_ptr<Settings> fallback_settings;
@@ -564,7 +570,7 @@ STDEXEC::task<std::expected<ProcessResult, ProcessError>> AssetProcessor::proces
     {
         auto hash_reader = co_await reader.read(path);
         if (!hash_reader) co_return std::unexpected(reader_err(hash_reader.error()));
-        new_hash = co_await get_asset_hash(meta_bytes_for_hash, **hash_reader);
+        new_hash = co_await get_asset_hash(*meta_bytes_for_hash, **hash_reader);
     }
 
     // 3. Skip-unchanged check
@@ -629,11 +635,10 @@ STDEXEC::task<std::expected<ProcessResult, ProcessError>> AssetProcessor::proces
 
     // 8. Write processed meta
     processed_meta->processed_info_mut() = new_processed_info;
-    auto processed_meta_bytes            = processed_meta->serialize_bytes();
-    if (!processed_meta_bytes.empty()) {
-        auto meta_write = co_await processed_writer.write_meta_bytes(path, processed_meta_bytes);
-        if (!meta_write) co_return std::unexpected(writer_err(meta_write.error()));
-    }
+    auto processed_meta_bytes            = processed_meta->serialize_bytes(context.asset_server());
+    if (!processed_meta_bytes) co_return std::unexpected(meta_encode_err(processed_meta_bytes.error()));
+    auto meta_write = co_await processed_writer.write_meta_bytes(path, *processed_meta_bytes);
+    if (!meta_write) co_return std::unexpected(writer_err(meta_write.error()));
 
     log_end_processing(asset_path);
 
@@ -913,6 +918,8 @@ STDEXEC::task<void> AssetProcessor::execute_processing_tasks(
                 .spawn([](AssetProcessor p, async_channel::Sender<std::pair<AssetSourceId, std::filesystem::path>> s,
                           async_channel::Sender<std::monostate> es, Task t) -> STDEXEC::task<void> {
                     co_await p.process_asset(t.first, t.second, std::move(s));
+                    // Drop job-local reservations even if shutdown closed the executor's completion channel.
+                    p.server.data->infos.write()->consume_handle_drop_events();
                     (void)co_await es.send(std::monostate{});
                 }(std::move(p), std::move(s), es, std::move(t)))
                 .detach();
@@ -977,10 +984,14 @@ STDEXEC::task<void> AssetProcessor::write_default_meta_file_for_path(const Asset
     if (existing_meta) co_return;
 
     auto meta       = processor->default_meta();
-    auto meta_bytes = meta->serialize_bytes();
-    if (meta_bytes.empty()) co_return;
+    auto meta_bytes = meta->serialize_bytes(get_server());
+    if (!meta_bytes) {
+        spdlog::error("Failed to serialize default metadata for {}: {}", asset_path.string(),
+                      std::make_error_code(meta_bytes.error()).message());
+        co_return;
+    }
 
     auto writer_opt = source.writer();
     if (!writer_opt) co_return;
-    (void)co_await writer_opt->get().write_meta_bytes(asset_path.path, meta_bytes);
+    (void)co_await writer_opt->get().write_meta_bytes(asset_path.path, *meta_bytes);
 }

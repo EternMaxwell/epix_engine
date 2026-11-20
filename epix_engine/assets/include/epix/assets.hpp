@@ -8,6 +8,7 @@
 #include <epix/ecs.hpp>
 #include <filesystem>
 #include <format>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -92,6 +93,11 @@ epix::app::App& app_register_asset(epix::app::App& app) {
     if (app.world_mut().get_resource<Assets<T>>().has_value()) return app;
     app.world_mut().init_resource<Assets<T>>();
     app.resource_mut<AssetServer>().register_asset(app.resource<Assets<T>>());
+    if (auto processor = app.get_resource<AssetProcessor>()) {
+        // The processor owns a separate allocator from the runtime Assets<T> storage.
+        processor->get().get_server().register_handle_provider(
+            std::make_shared<HandleProvider>(meta::type_id<T>{}));
+    }
     app.add_events<AssetEvent<T>>();
     app.add_events<AssetLoadFailedEvent<T>>();
     // Bevy's split: the handle-destruction pass runs in PreUpdate, where bevy_asset runs

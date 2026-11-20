@@ -169,6 +169,8 @@ struct EPIX_API AssetInfos {
     bool should_reload(const AssetPath& path) const noexcept;
     /** @brief Returns `true` if the asset should be removed from collection. */
     bool process_handle_destruction(const UntypedAssetId& id);
+    // Only for a server whose providers have no Assets<T> storage/event system.
+    void consume_handle_drop_events();
     void process_asset_load(const UntypedAssetId& loaded_asset_id,
                             ErasedLoadedAsset loaded_asset,
                             epix::ecs::World& world,

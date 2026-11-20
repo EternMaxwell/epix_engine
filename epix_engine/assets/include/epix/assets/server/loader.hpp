@@ -502,7 +502,11 @@ EPIX_EXPORT struct LoadContext {
      *  whose path includes the given label. The caller is responsible for
      *  adding the resulting loaded asset via add_loaded_labeled_asset.
      *  Matches bevy_asset's LoadContext::begin_labeled_asset. */
-    LoadContext begin_labeled_asset() const { return LoadContext(m_server, m_path); }
+    LoadContext begin_labeled_asset() const {
+        auto child = LoadContext(m_server, m_path);
+        child.set_should_load_dependencies(should_load_dependencies());
+        return child;
+    }
 
     /** @brief Execute a callback with a scoped LoadContext for a labeled asset,
      *  and register the result under the given label.

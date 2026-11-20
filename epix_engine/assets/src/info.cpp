@@ -349,6 +349,22 @@ bool AssetInfos::process_handle_destruction(const UntypedAssetId& id) {
     }
     return true;
 }
+void AssetInfos::consume_handle_drop_events() {
+    for (const auto& [type, provider] : handle_providers) {
+        auto reservations = provider->index_allocator.reserved_receiver();
+        while (reservations.try_recv()) {
+            // No typed storage to grow for these reservations.
+        }
+        while (auto drop = provider->event_receiver.try_recv()) {
+            if (!drop->asset_server_managed) continue;
+            if (const auto* index = std::get_if<AssetIndex>(&drop->id);
+                index && process_handle_destruction(drop->id.untyped(type))) {
+                provider->index_allocator.release(*index);
+            }
+        }
+    }
+}
+
 std::optional<std::reference_wrapper<const AssetInfo>> AssetInfos::get_info(const UntypedAssetId& id) const noexcept {
     auto it = infos.find(id);
     if (it != infos.end()) {
@@ -484,13 +500,14 @@ auto AssetInfos::get_or_create_handle_internal(const AssetPath& path,
     }
 }
 UntypedHandle AssetInfos::create_loading_handle_untyped(epix::meta::type_index type_id) {
-    // Use an empty (pathless) AssetPath with Force mode so a fresh handle is always created.
-    // Matches bevy_asset's AssetInfos::create_loading_handle_untyped.
-    auto result = get_or_create_handle_internal(AssetPath{}, type_id, HandleLoadingMode::Force, std::nullopt);
+    // Allocate a fresh pathless handle; the path cache would reuse an empty-path entry.
+    auto result = create_handle_internal(infos, handle_providers, living_labeled_assets, watching_for_changes,
+                                         type_id, std::nullopt, std::nullopt, true);
     if (!result) {
         throw std::runtime_error(std::string("create_loading_handle_untyped: no provider for type ") +
                                  std::string(type_id.name()));
     }
-    return result->first;
+    ++infos_generation;
+    return std::move(*result);
 }
 }  // namespace epix::assets

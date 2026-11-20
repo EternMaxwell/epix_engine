@@ -253,7 +253,7 @@ static std::shared_ptr<std::vector<std::byte>> make_slang_ir_process_meta_bytes(
     meta_file.processor = std::string(meta::type_id<ShaderProcessor>{}.name());
     meta_file.processor_settings_storage.value.preprocess_slang_to_ir = true;
 
-    auto bytes = serialize_asset_meta(meta_file);
+    auto bytes = serialize_asset_meta(meta_file, AssetServer(std::make_shared<AssetSources>()));
     EXPECT_TRUE(bytes.has_value());
     return std::make_shared<std::vector<std::byte>>(*bytes);
 }
@@ -264,7 +264,7 @@ static std::shared_ptr<std::vector<std::byte>> make_slang_text_process_meta_byte
     meta_file.processor = std::string(meta::type_id<ShaderProcessor>{}.name());
     meta_file.processor_settings_storage.value.preprocess_slang_to_ir = false;
 
-    auto bytes = serialize_asset_meta(meta_file);
+    auto bytes = serialize_asset_meta(meta_file, AssetServer(std::make_shared<AssetSources>()));
     EXPECT_TRUE(bytes.has_value());
     return std::make_shared<std::vector<std::byte>>(*bytes);
 }

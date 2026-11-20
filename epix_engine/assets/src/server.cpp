@@ -59,6 +59,11 @@ bool ::epix::assets::asset_server_process_handle_destruction(const AssetServer& 
     return server.process_handle_destruction(id);
 }
 
+void AssetServer::register_handle_provider(std::shared_ptr<HandleProvider> provider) const {
+    const auto type = provider->type;
+    data->infos.write()->handle_providers.insert_or_assign(type, std::move(provider));
+}
+
 void AssetServer::set_processor_check(std::function<bool(std::string_view)> check) const {
     data->has_processor_for_ext = std::move(check);
 }

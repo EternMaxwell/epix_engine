@@ -256,6 +256,90 @@ TEST(Assets, IndexRecycling_AfterHandleDestruction_ReusesIndexAndBumpsGeneration
 // Assets<T> - reserve_handle
 // ===========================================================================
 
+TEST(Assets, DirectProviderReservationWithoutInsertRecyclesIndex) {
+    Assets<std::string> assets;
+    const auto provider = assets.get_handle_provider();
+    auto abandon_reservation = [&] {
+        const auto id = provider->reserve().id().typed<std::string>();
+        assets.handle_events_manual();
+        return id;
+    };
+    const auto first = abandon_reservation();
+    EXPECT_FALSE(assets.insert(first, std::string("stale")));
+    const auto second = abandon_reservation();
+    const auto first_index = std::get<AssetIndex>(first);
+    const auto second_index = std::get<AssetIndex>(second);
+    EXPECT_EQ(second_index.index(), first_index.index());
+    EXPECT_EQ(second_index.generation(), first_index.generation() + 1);
+    EXPECT_FALSE(assets.insert(first, std::string("stale")));
+    EXPECT_FALSE(assets.insert(second, std::string("stale")));
+    EXPECT_TRUE(assets.is_empty());
+
+    const auto live = provider->reserve();
+    const auto live_id = live.id().typed<std::string>();
+    const auto live_index = std::get<AssetIndex>(live_id);
+    EXPECT_EQ(live_index.index(), second_index.index());
+    EXPECT_EQ(live_index.generation(), second_index.generation() + 1);
+    ASSERT_TRUE(assets.insert(live_id, std::string("after reservations")));
+    EXPECT_FALSE(assets.insert(second, std::string("stale")));
+    ASSERT_TRUE(assets.get(live_id));
+    EXPECT_EQ(assets.get(live_id)->get(), "after reservations");
+}
+
+TEST(Assets, DropFromOldGenerationDoesNotConsumeCurrentStrongGroups) {
+    Assets<std::string> assets;
+    auto old = assets.emplace("old");
+    const auto old_id = old.id();
+    old = old_id;
+    assets.handle_events_manual();
+
+    auto current = assets.emplace("current");
+    const auto id = current.id();
+    ASSERT_EQ(std::get<AssetIndex>(id).index(), std::get<AssetIndex>(old_id).index());
+    ASSERT_NE(id, old_id);
+    auto duplicate = assets.get_strong_handle(id);
+    ASSERT_TRUE(duplicate);
+    // A stale event must not affect the reused slot, even with a duplicate alive.
+    {
+        const auto stale = assets.get_handle_provider()->get_handle(old_id, false, std::nullopt);
+    }
+    assets.handle_events_manual();
+    EXPECT_TRUE(assets.contains(id));
+
+    current = id;
+    assets.handle_events_manual();
+    EXPECT_TRUE(assets.contains(id));
+    *duplicate = id;
+    assets.handle_events_manual();
+    EXPECT_FALSE(assets.contains(id));
+
+    auto next = assets.emplace("next");
+    const auto next_index = std::get<AssetIndex>(next.id());
+    EXPECT_EQ(next_index.index(), std::get<AssetIndex>(id).index());
+    EXPECT_EQ(next_index.generation(), std::get<AssetIndex>(id).generation() + 1);
+    EXPECT_TRUE(assets.contains(next.id()));
+}
+
+TEST(Assets, DrainingRecycledLowerReservationDoesNotTruncateHigherSlot) {
+    Assets<std::string> assets;
+    auto low = assets.emplace("low");
+    auto high = assets.emplace("high");
+    const auto low_id = low.id();
+    const auto high_id = high.id();
+    low = low_id;
+    assets.handle_events_manual();
+
+    const auto recycled = assets.get_handle_provider()->reserve();
+    const auto recycled_index = std::get<AssetIndex>(recycled.id().typed<std::string>());
+    EXPECT_EQ(recycled_index.index(), std::get<AssetIndex>(low_id).index());
+    assets.handle_events_manual();
+
+    ASSERT_TRUE(assets.get(high_id));
+    EXPECT_EQ(assets.get(high_id)->get(), "high");
+    ASSERT_TRUE(assets.insert(recycled.id().typed<std::string>(), std::string("recycled")));
+    EXPECT_EQ(assets.len(), 2u);
+}
+
 TEST(Assets, ReserveHandle_ThenInsert) {
     Assets<std::string> assets;
     auto handle = assets.reserve_handle();

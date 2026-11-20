@@ -19,6 +19,13 @@ import epix.assets;
 
 using namespace epix::assets;
 
+namespace {
+const AssetServer& metadata_server() {
+    static const AssetServer server(std::make_shared<AssetSources>());
+    return server;
+}
+}  // namespace
+
 // ===========================================================================
 // AssetMetaCheck variant
 // ===========================================================================
@@ -458,7 +465,7 @@ TEST(SerializeAssetMeta, RoundTrip_EmptySettings) {
     meta.action              = AssetActionType::Load;
     meta.loader              = "TestLoader";
 
-    auto bytes = serialize_asset_meta(meta);
+    auto bytes = serialize_asset_meta(meta, metadata_server());
     ASSERT_TRUE(bytes.has_value());
 
     auto result = deserialize_asset_meta<EmptySettings, EmptySettings>(*bytes);
@@ -479,7 +486,7 @@ TEST(SerializeAssetMeta, RoundTrip_WithSettings) {
     meta.processor_settings_storage.value.compress = true;
     meta.processor_settings_storage.value.level    = 7;
 
-    auto bytes = serialize_asset_meta(meta);
+    auto bytes = serialize_asset_meta(meta, metadata_server());
     ASSERT_TRUE(bytes.has_value());
 
     auto result = deserialize_asset_meta<SerLoadSettings, SerProcSettings>(*bytes);
@@ -511,7 +518,7 @@ TEST(SerializeAssetMeta, RoundTrip_WithProcessedInfo) {
     meta.processed =
         ProcessedInfo{.hash = h1, .full_hash = h2, .source_mtime_ns = mtime_ns, .process_dependencies = {dep}};
 
-    auto bytes = serialize_asset_meta(meta);
+    auto bytes = serialize_asset_meta(meta, metadata_server());
     ASSERT_TRUE(bytes.has_value());
 
     auto result = deserialize_asset_meta<SerLoadSettings, SerProcSettings>(*bytes);
@@ -660,8 +667,9 @@ TEST(AssetMetaDyn, SerializeBytes_ProducesNonEmptyVector) {
     meta.loader = "SomeLoader";
 
     AssetMetaDyn* dyn = &meta;
-    auto bytes        = dyn->serialize_bytes();
-    EXPECT_FALSE(bytes.empty());
+    auto bytes        = dyn->serialize_bytes(metadata_server());
+    ASSERT_TRUE(bytes.has_value());
+    EXPECT_FALSE(bytes->empty());
 }
 
 TEST(AssetMetaDyn, SerializeBytes_MatchesSerializeAssetMeta) {
@@ -669,11 +677,12 @@ TEST(AssetMetaDyn, SerializeBytes_MatchesSerializeAssetMeta) {
     meta.action = AssetActionType::Load;
     meta.loader = "MatchLoader";
 
-    auto via_free = serialize_asset_meta(meta);
+    auto via_free = serialize_asset_meta(meta, metadata_server());
     ASSERT_TRUE(via_free.has_value());
 
-    auto via_dyn = meta.serialize_bytes();
-    EXPECT_EQ(*via_free, via_dyn);
+    auto via_dyn = meta.serialize_bytes(metadata_server());
+    ASSERT_TRUE(via_dyn.has_value());
+    EXPECT_EQ(*via_free, *via_dyn);
 }
 
 TEST(AssetMetaDyn, SerializeBytes_RoundTrip_ThroughDynamic) {
@@ -684,11 +693,12 @@ TEST(AssetMetaDyn, SerializeBytes_RoundTrip_ThroughDynamic) {
     original.loader_settings_storage.value.scale   = 0.5f;
 
     AssetMetaDyn* dyn = &original;
-    auto bytes        = dyn->serialize_bytes();
-    ASSERT_FALSE(bytes.empty());
+    auto bytes        = dyn->serialize_bytes(metadata_server());
+    ASSERT_TRUE(bytes.has_value());
+    ASSERT_FALSE(bytes->empty());
 
     auto result = deserialize_asset_meta<SerLoadSettings, SerProcSettings>(
-        std::span<const std::byte>(bytes.data(), bytes.size()));
+        std::span<const std::byte>(*bytes));
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(result->loader, "DynLoader");
     EXPECT_EQ(result->loader_settings_storage.value.quality, 33);
@@ -703,9 +713,10 @@ TEST(AssetMetaDyn, SerializeBytes_ProcessedInfoPreserved) {
     h[0]           = 99;
     meta.processed = ProcessedInfo{.hash = h, .full_hash = h};
 
-    auto bytes  = meta.serialize_bytes();
+    auto bytes = meta.serialize_bytes(metadata_server());
+    ASSERT_TRUE(bytes.has_value());
     auto result = deserialize_asset_meta<TestLoaderSettings, TestProcessSettings>(
-        std::span<const std::byte>(bytes.data(), bytes.size()));
+        std::span<const std::byte>(*bytes));
     ASSERT_TRUE(result.has_value());
     ASSERT_TRUE(result->processed.has_value());
     EXPECT_TRUE(result->processed->hash == h);
@@ -722,8 +733,9 @@ TEST(DeserializeProcessedInfo, NoPresentInfo_ReturnsNullopt) {
     meta.loader = "SomeLoader";
     ASSERT_FALSE(meta.processed.has_value());
 
-    auto bytes  = meta.serialize_bytes();
-    auto result = deserialize_processed_info(std::span<const std::byte>(bytes.data(), bytes.size()));
+    auto bytes = meta.serialize_bytes(metadata_server());
+    ASSERT_TRUE(bytes.has_value());
+    auto result = deserialize_processed_info(std::span<const std::byte>(*bytes));
     ASSERT_TRUE(result.has_value());    // function succeeded
     EXPECT_FALSE(result->has_value());  // no ProcessedInfo stored
 }
@@ -737,8 +749,9 @@ TEST(DeserializeProcessedInfo, PresentInfo_RoundTrip) {
     h[31]          = 200;
     meta.processed = ProcessedInfo{.hash = h, .full_hash = h, .source_mtime_ns = 77};
 
-    auto bytes  = meta.serialize_bytes();
-    auto result = deserialize_processed_info(std::span<const std::byte>(bytes.data(), bytes.size()));
+    auto bytes = meta.serialize_bytes(metadata_server());
+    ASSERT_TRUE(bytes.has_value());
+    auto result = deserialize_processed_info(std::span<const std::byte>(*bytes));
     ASSERT_TRUE(result.has_value());
     ASSERT_TRUE(result->has_value());
     EXPECT_TRUE((*result)->hash == h);
@@ -756,8 +769,9 @@ TEST(DeserializeProcessedInfo, WithDependencies_RoundTrip) {
     ProcessDependencyInfo dep{.full_hash = h, .path = "dep.txt"};
     meta.processed = ProcessedInfo{.hash = h, .full_hash = h, .process_dependencies = {dep}};
 
-    auto bytes  = meta.serialize_bytes();
-    auto result = deserialize_processed_info(std::span<const std::byte>(bytes.data(), bytes.size()));
+    auto bytes = meta.serialize_bytes(metadata_server());
+    ASSERT_TRUE(bytes.has_value());
+    auto result = deserialize_processed_info(std::span<const std::byte>(*bytes));
     ASSERT_TRUE(result.has_value());
     ASSERT_TRUE(result->has_value());
     ASSERT_EQ((*result)->process_dependencies.size(), 1u);
@@ -772,9 +786,10 @@ TEST(DeserializeProcessedInfo, VectorOverload_EquivalentToSpan) {
     h[0]           = 3;
     meta.processed = ProcessedInfo{.hash = h};
 
-    auto bytes    = meta.serialize_bytes();
-    auto via_span = deserialize_processed_info(std::span<const std::byte>(bytes.data(), bytes.size()));
-    auto via_vec  = deserialize_processed_info(bytes);
+    auto bytes = meta.serialize_bytes(metadata_server());
+    ASSERT_TRUE(bytes.has_value());
+    auto via_span = deserialize_processed_info(std::span<const std::byte>(*bytes));
+    auto via_vec  = deserialize_processed_info(*bytes);
     ASSERT_TRUE(via_span.has_value());
     ASSERT_TRUE(via_vec.has_value());
     ASSERT_TRUE(via_span->has_value());
