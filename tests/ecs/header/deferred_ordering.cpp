@@ -1,6 +1,7 @@
 #include <epix/ecs.hpp>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -48,11 +49,13 @@ std::unique_ptr<ScheduleExecutor> make_executor(Executor kind) {
 // graph. This distinguishes marker reuse from a separate, equally visible sync.
 class InspectingExecutor final : public ScheduleExecutor {
 public:
-    InspectingExecutor(Executor kind, std::function<void(const ScheduleCache&)> inspect)
+    using Inspect = std::function<void(std::shared_ptr<const ScheduleCache>)>;
+
+    InspectingExecutor(Executor kind, Inspect inspect)
         : inner_(make_executor(kind)), inspect_(std::move(inspect)) {}
 
     void execute(ScheduleSystems& systems, World& world, const ExecutorConfig& config) override {
-        inspect_(*systems.cache);
+        inspect_(systems.cache);
         inner_->label = label;
         inner_->execute(systems, world, config);
     }
@@ -60,7 +63,7 @@ public:
 
 private:
     std::unique_ptr<ScheduleExecutor> inner_;
-    std::function<void(const ScheduleCache&)> inspect_;
+    Inspect inspect_;
 };
 
 void first(Commands cmd) {
@@ -121,7 +124,7 @@ TEST_P(DeferredOrdering, disable_auto_insert_keeps_end_apply) {
     World world(0);
     world.insert_resource(Seen{});
     auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
-    schedule.set_build_settings({.auto_insert_apply_deferred = false});
+    schedule.set_default_schedule_config({.auto_insert_apply_deferred = false});
     schedule.add_systems(into(first));
     schedule.add_systems(into(second));
     schedule.add_systems(into(observe).after(first).after(second).run_if(has_first));
@@ -214,7 +217,7 @@ TEST_P(DeferredOrdering, manual_apply_uses_owned_buffers_after_handled_body_erro
     auto marks = world.query<Item<const Mark&>>();
     ASSERT_NO_THROW(schedule.execute(world));
     EXPECT_EQ(marks.iter(world).size(), 1);
-    schedule.set_apply_final_deferred(false);
+    schedule.default_schedule_config().apply_final_deferred = false;
     ASSERT_NO_THROW(schedule.execute(world));
     EXPECT_EQ(marks.iter(world).size(), 1);
     schedule.apply_deferred(world);
@@ -227,7 +230,7 @@ TEST_P(DeferredOrdering, ignored_edges_preserve_order_and_forward_pending_work_t
     World world(0);
     world.insert_resource(Seen{});
     auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
-    schedule.set_apply_final_deferred(false);
+    schedule.default_schedule_config().apply_final_deferred = false;
     bool produced = false;
     auto produce = [&](Commands cmd) { first(cmd); produced = true; };
     auto unseen = [&](std::optional<Res<First>> value, ResMut<Seen> seen) {
@@ -251,8 +254,7 @@ TEST_P(DeferredOrdering, chain_ignore_deferred_and_explicit_sync_work_without_ta
         World world(0);
         world.insert_resource(Seen{});
         auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
-        schedule.set_build_settings({.auto_insert_apply_deferred = auto_insert});
-        schedule.set_apply_final_deferred(false);
+        schedule.set_default_schedule_config({.auto_insert_apply_deferred = auto_insert, .apply_final_deferred = false});
         auto unseen = [](std::optional<Res<First>> value, ResMut<Seen> seen) {
             EXPECT_FALSE(value);
             ++seen->visits;
@@ -273,7 +275,7 @@ TEST_P(DeferredOrdering, ignored_dependency_into_exclusive_system_still_syncs) {
     World world(0);
     world.insert_resource(Published{});
     auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
-    schedule.set_apply_final_deferred(false);
+    schedule.default_schedule_config().apply_final_deferred = false;
     auto exclusive = [](World& world) { world.resource_mut<Published>().value = world.get_resource<First>().has_value(); };
     schedule.add_systems(into(first).before_ignore_deferred(exclusive));
     schedule.add_systems(into(exclusive));
@@ -285,7 +287,7 @@ TEST_P(DeferredOrdering, another_incoming_edge_can_sync_an_ignored_dependency) {
     World world(0);
     world.insert_resource(Seen{});
     auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
-    schedule.set_apply_final_deferred(false);
+    schedule.default_schedule_config().apply_final_deferred = false;
     schedule.add_systems(into(first).before_ignore_deferred(observe));
     schedule.add_systems(into(second).before(observe));
     schedule.add_systems(into(observe));
@@ -298,7 +300,7 @@ TEST_P(DeferredOrdering, a_conditional_apply_node_does_not_guarantee_publication
     world.insert_resource(Seen{});
     world.insert_resource(Gate{false});
     auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
-    schedule.set_apply_final_deferred(false);
+    schedule.default_schedule_config().apply_final_deferred = false;
     auto seen = [](Res<First>, ResMut<Seen> seen) { ++seen->visits; };
     schedule.configure_sets(sets(Stage::Skipped).run_if(run_first));
     schedule.add_systems(into(first, into(ApplyDeferred{}).in_set(Stage::Skipped), seen).chain());
@@ -312,7 +314,8 @@ TEST_P(DeferredOrdering, reuses_standalone_but_not_hierarchical_explicit_markers
         World world(0);
         world.insert_resource(Seen{});
         const ApplyDeferred marker{};
-        auto inspect = [=](const ScheduleCache& cache) {
+        auto inspect = [=](std::shared_ptr<const ScheduleCache> snapshot) {
+            const auto& cache = *snapshot;
             const auto a = cache.node_map.at(first);
             const auto b = cache.node_map.at(second);
             const auto m = cache.node_map.at(marker);
@@ -332,7 +335,7 @@ TEST_P(DeferredOrdering, reuses_standalone_but_not_hierarchical_explicit_markers
             }
         };
         auto schedule = Schedule(0).with_executor(std::make_unique<InspectingExecutor>(GetParam(), inspect));
-        schedule.set_apply_final_deferred(false);
+        schedule.default_schedule_config().apply_final_deferred = false;
         schedule.configure_sets(sets(Stage::Consumer).after(second));
         schedule.add_systems(into(first, second));
         auto marker_config = into(marker).after(first);
@@ -348,21 +351,109 @@ TEST_P(DeferredOrdering, reuses_standalone_but_not_hierarchical_explicit_markers
     }
 }
 
-TEST_P(DeferredOrdering, reapplies_build_settings_after_a_cached_run) {
+TEST_P(DeferredOrdering, rebuilds_for_a_mutated_default_config_after_a_cached_run) {
     World world(0);
     world.insert_resource(Seen{});
     auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
-    schedule.set_build_settings({.auto_insert_apply_deferred = false});
-    schedule.set_apply_final_deferred(false);
+    auto& defaults = schedule.default_schedule_config();
+    defaults.auto_insert_apply_deferred = false;
+    defaults.apply_final_deferred = false;
     schedule.add_systems(into(first, second));
     schedule.add_systems(into(observe).after(first).after(second).run_if(has_first));
     ASSERT_NO_THROW(schedule.execute(world));
     EXPECT_EQ(world.resource<Seen>().visits, 0);
     EXPECT_FALSE(world.get_resource<First>());
-    schedule.set_build_settings({.auto_insert_apply_deferred = true});
+    defaults.auto_insert_apply_deferred = true;
     ASSERT_NO_THROW(schedule.execute(world));
     EXPECT_EQ(world.resource<Seen>().visits, 1);
     EXPECT_EQ(world.resource<Seen>().count, 4);
+}
+
+TEST_P(DeferredOrdering, per_call_config_overrides_defaults_and_only_auto_insertion_rebuilds) {
+    World world(0);
+    world.insert_resource(Gate{});
+    world.insert_resource(Seen{});
+    std::shared_ptr<const ScheduleCache> dispatched_cache;
+    auto inspect = [&](std::shared_ptr<const ScheduleCache> cache) { dispatched_cache = std::move(cache); };
+    auto schedule = Schedule(0).with_executor(std::make_unique<InspectingExecutor>(GetParam(), inspect));
+    schedule.add_systems(into(first, second).run_if(run_first));
+    schedule.add_systems(into(observe).after(first).after(second).run_if(has_first));
+    schedule.add_systems(into(tail).after_ignore_deferred(observe).run_if(run_first));
+    auto& defaults = schedule.default_schedule_config();
+    defaults.auto_insert_apply_deferred = false;
+    defaults.apply_final_deferred = false;
+
+    ASSERT_NO_THROW(schedule.execute(world));
+    ASSERT_TRUE(dispatched_cache);
+    const auto original_cache = dispatched_cache;
+    EXPECT_EQ(world.resource<Seen>().visits, 0);
+    EXPECT_FALSE(world.get_resource<First>());
+    EXPECT_FALSE(world.get_resource<Second>());
+    EXPECT_FALSE(world.get_resource<Tail>());
+
+    // Publish the first iteration's retained commands, even though the producers are skipped now.
+    world.resource_mut<Gate>().run = false;
+    ASSERT_NO_THROW(schedule.execute(world, {.auto_insert_apply_deferred = false}));
+    EXPECT_EQ(dispatched_cache, original_cache);
+    EXPECT_EQ(world.resource<Seen>().visits, 0);
+    EXPECT_TRUE(world.get_resource<First>());
+    EXPECT_TRUE(world.get_resource<Second>());
+    EXPECT_TRUE(world.get_resource<Tail>());
+
+    world.remove_resource<First>();
+    world.remove_resource<Second>();
+    world.remove_resource<Tail>();
+    world.resource_mut<Gate>().run = true;
+    ASSERT_NO_THROW(schedule.execute(world, {.apply_final_deferred = false}));
+    EXPECT_NE(dispatched_cache, original_cache);
+    const auto automatic_cache = dispatched_cache;
+    EXPECT_EQ(world.resource<Seen>().visits, 1);
+    EXPECT_EQ(world.resource<Seen>().count, 4);
+    EXPECT_FALSE(world.get_resource<Tail>());
+
+    world.remove_resource<First>();
+    world.remove_resource<Second>();
+    ASSERT_NO_THROW(schedule.execute(world));
+    EXPECT_NE(dispatched_cache, automatic_cache);
+    EXPECT_EQ(world.resource<Seen>().visits, 1);
+    EXPECT_FALSE(world.get_resource<First>());
+    EXPECT_FALSE(world.get_resource<Second>());
+    EXPECT_FALSE(world.get_resource<Tail>());
+}
+
+TEST_P(DeferredOrdering, tail_publishes_before_the_next_iteration_and_before_cleanup_and_post_systems) {
+    for (bool run_once : {false, true}) {
+        SCOPED_TRACE(run_once);
+        World world(0);
+        world.insert_resource(AppliedBuffers{});
+        auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
+        auto produce = [](Deferred<CountedBuffer> buffer) { buffer->ran = true; };
+        schedule.add_systems(into(produce));
+        int post_effects = -1;
+        schedule.add_post_systems(into([&](Res<AppliedBuffers> counts) { post_effects = counts->invocations; }));
+        int checks = 0;
+        ScheduleConfig config{.run_once = run_once};
+        config.loop_condition = [&](World& world) {
+            EXPECT_EQ(world.resource<AppliedBuffers>().invocations, run_once ? std::min(checks, 1) : checks);
+            return checks++ < 2;
+        };
+
+        ASSERT_NO_THROW(schedule.execute(world, config));
+        EXPECT_EQ(checks, 3);
+        EXPECT_EQ(post_effects, run_once ? 1 : 2);
+        EXPECT_EQ(schedule.contains_system(produce), !run_once);
+    }
+}
+
+TEST_P(DeferredOrdering, unhandled_error_does_not_publish_retained_work_at_the_tail) {
+    World world(0);
+    auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
+    auto fail = []() -> std::expected<void, std::runtime_error> {
+        return std::unexpected(std::runtime_error("unhandled failure"));
+    };
+    schedule.add_systems(into(first, fail).chain_ignore_deferred());
+    EXPECT_THROW(schedule.execute(world), std::runtime_error);
+    EXPECT_FALSE(world.get_resource<First>());
 }
 
 TEST_P(DeferredOrdering, retained_buffers_survive_skipped_producers_on_the_next_execute) {
@@ -371,8 +462,7 @@ TEST_P(DeferredOrdering, retained_buffers_survive_skipped_producers_on_the_next_
         World world(0);
         world.insert_resource(Gate{});
         auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
-        schedule.set_build_settings({.auto_insert_apply_deferred = false});
-        schedule.set_apply_final_deferred(false);
+        schedule.set_default_schedule_config({.auto_insert_apply_deferred = false, .apply_final_deferred = false});
         schedule.add_systems(into(first).run_if(run_first));
         if (explicit_sync) {
             schedule.add_systems(into(ApplyDeferred{}).after_ignore_deferred(first).run_if(
@@ -382,7 +472,7 @@ TEST_P(DeferredOrdering, retained_buffers_survive_skipped_producers_on_the_next_
         EXPECT_FALSE(world.get_resource<First>());
 
         world.resource_mut<Gate>().run = false;
-        if (!explicit_sync) schedule.set_apply_final_deferred(true);
+        if (!explicit_sync) schedule.default_schedule_config().apply_final_deferred = true;
         ASSERT_NO_THROW(schedule.execute(world));
         EXPECT_TRUE(world.get_resource<First>());
         auto marks = world.query<Item<const Mark&>>();
@@ -395,8 +485,7 @@ TEST_P(DeferredOrdering, retained_buffers_survive_skipped_producers_on_the_next_
 TEST_P(DeferredOrdering, retained_buffers_can_be_applied_from_a_different_schedule) {
     World world(0);
     auto extract = Schedule(0).with_executor(make_executor(GetParam()));
-    extract.set_build_settings({.auto_insert_apply_deferred = false});
-    extract.set_apply_final_deferred(false);
+    extract.set_default_schedule_config({.auto_insert_apply_deferred = false, .apply_final_deferred = false});
     extract.add_systems(into(first));
     auto apply_extract = [&](World& world) { extract.apply_deferred(world); };
     auto verify = [](Res<First>, Query<Item<const Mark&>> marks) { EXPECT_EQ(marks.iter().size(), 1); };
@@ -414,17 +503,17 @@ TEST(DeferredOrderingLifecycle, retained_work_survives_auto_executor_replacement
     world.insert_resource(AppliedBuffers{});
     auto producer = [](Deferred<CountedBuffer> buffer) { buffer->ran = true; };
     auto schedule = Schedule(0).with_executor(make_executor(Executor::Auto));
-    schedule.set_apply_final_deferred(false);
+    schedule.default_schedule_config().apply_final_deferred = false;
     schedule.add_systems(into(producer).run_if(run_first));
     ASSERT_NO_THROW(schedule.execute(world));
     EXPECT_EQ(world.resource<AppliedBuffers>().invocations, 0);
     world.resource_mut<Gate>().run = false;
     schedule.set_executor(make_executor(Executor::Single));
-    schedule.set_apply_final_deferred(true);
+    schedule.default_schedule_config().apply_final_deferred = true;
     ASSERT_NO_THROW(schedule.execute(world));
     EXPECT_EQ(world.resource<AppliedBuffers>().invocations, 1);
 
-    schedule.set_apply_final_deferred(false);
+    schedule.default_schedule_config().apply_final_deferred = false;
     world.resource_mut<Gate>().run = true;
     ASSERT_NO_THROW(schedule.execute(world));
     EXPECT_EQ(world.resource<AppliedBuffers>().invocations, 1);
@@ -437,7 +526,7 @@ TEST(DeferredOrderingLifecycle, retained_work_survives_auto_executor_replacement
     EXPECT_EQ(world.resource<AppliedBuffers>().invocations, 2);
     EXPECT_EQ(world.resource<AppliedBuffers>().apply_calls, 3);
     world.resource_mut<Gate>().run = false;
-    schedule.set_apply_final_deferred(true);
+    schedule.default_schedule_config().apply_final_deferred = true;
     ASSERT_NO_THROW(schedule.execute(world));
     EXPECT_EQ(world.resource<AppliedBuffers>().invocations, 2);
     EXPECT_EQ(world.resource<AppliedBuffers>().apply_calls, 3);
@@ -452,7 +541,7 @@ TEST(DeferredOrderingLifecycle, discards_work_when_the_owning_system_is_removed_
         world.insert_resource(AppliedBuffers{});
         auto producer = [](Deferred<CountedBuffer> buffer) { buffer->ran = true; };
         auto schedule = Schedule(0).with_executor(make_executor(Executor::Single));
-        schedule.set_apply_final_deferred(false);
+        schedule.default_schedule_config().apply_final_deferred = false;
         schedule.default_schedule_config().run_once = (operation == Cleanup::RunOnce);
         schedule.add_systems(into(producer).run_if(run_first));
         ASSERT_NO_THROW(schedule.execute(world));
@@ -465,7 +554,7 @@ TEST(DeferredOrderingLifecycle, discards_work_when_the_owning_system_is_removed_
             case Cleanup::RunOnce: EXPECT_FALSE(schedule.contains_system(producer)); break;
         }
         schedule.add_systems(into([] {}));
-        schedule.set_apply_final_deferred(true);
+        schedule.default_schedule_config().apply_final_deferred = true;
         ASSERT_NO_THROW(schedule.execute(world));
         schedule.apply_deferred(world);
         EXPECT_EQ(world.resource<AppliedBuffers>().invocations, 0);

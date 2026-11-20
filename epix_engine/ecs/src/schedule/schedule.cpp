@@ -409,16 +409,16 @@ void auto_insert_apply_deferred(ScheduleCache& cache, const DependencyGraph& gra
 }
 }  // namespace
 
-void Schedule::finalize_cache() {
-    if (_data.cache->finalized) return;
+void Schedule::finalize_cache(bool auto_insert) {
+    if (_data.cache->built_with_auto_insert_apply_deferred.has_value()) return;
     auto& cache = *_data.cache;
     const DependencyGraph graph(cache);
-    if (_build_settings.auto_insert_apply_deferred) {
+    if (auto_insert) {
         auto_insert_apply_deferred(cache, graph);
     } else {
         cache.deferred_order = producer_order(cache, graph);
     }
-    cache.finalized = true;
+    cache.built_with_auto_insert_apply_deferred = auto_insert;
 }
 
 void Schedule::initialize_systems(World& world, bool force) {
@@ -508,14 +508,23 @@ void Schedule::execute(World& world, const ScheduleConfig& config) {
             if (!config.loop_condition(world)) break;
         }
 
+        // Use the current iteration's configuration, including a temporary override or a
+        // mutable default. A finalized graph with different automatic sync points is stale.
+        const bool auto_insert = config.auto_insert_apply_deferred;
         if (!_data.cache) {
             ensure_prepared();
             initialize_systems(world);
+        } else if (const auto built_with = _data.cache->built_with_auto_insert_apply_deferred;
+                   built_with && *built_with != auto_insert) {
+            _data.cache.reset();
+            ensure_prepared();
         }
-        finalize_cache();
+        finalize_cache(auto_insert);
 
-        // Delegate system dispatch to executor
+        // Dispatch and publish from the same graph even if the executor invalidates the cache.
+        const auto cache = _data.cache;
         executor->execute(_data, world, config.executor_config);
+        if (config.apply_final_deferred) internal::apply_completed_deferred(*cache, world);
 
         // run_once cleanup: remove executed systems
         if (config.run_once) {
@@ -545,8 +554,9 @@ void Schedule::execute(World& world, const ScheduleConfig& config) {
 void Schedule::apply_deferred(World& world) {
     if (!_data.cache && !prepare()) throw std::logic_error("Cannot apply deferred buffers of an invalid schedule");
     auto cache = _data.cache;
-    const auto uncached_order = cache->finalized ? std::vector<std::size_t>{} : producer_order(*cache, DependencyGraph(*cache));
-    const auto& order = cache->finalized ? cache->deferred_order : uncached_order;
+    const bool finalized = cache->built_with_auto_insert_apply_deferred.has_value();
+    const auto uncached_order = finalized ? std::vector<std::size_t>{} : producer_order(*cache, DependencyGraph(*cache));
+    const auto& order = finalized ? cache->deferred_order : uncached_order;
     for (auto index : order) {
         auto& node = *cache->nodes[index].node;
         if (node.system && node.system->initialized()) {

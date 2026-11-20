@@ -343,9 +343,6 @@ void MultithreadFlatExecutor::execute(ScheduleSystems& _data, World& world, cons
         std::rethrow_exception(pending_error);
     }
 
-    // Apply remaining system-owned buffers in dependency order.
-    if (config.apply_final_deferred) apply_completed_deferred(*cache, world);
-
     if (remaining_count > 0) {
         spdlog::error("[flat-graph-executor] {} flat nodes were not executed, check for graph issues.",
                       remaining_count);

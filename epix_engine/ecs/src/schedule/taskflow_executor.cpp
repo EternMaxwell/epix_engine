@@ -450,8 +450,6 @@ void TaskflowExecutor::execute(ScheduleSystems& _data, World& world, const Execu
     if (m_impl->pending_error) {
         std::rethrow_exception(m_impl->pending_error);
     }
-
-    if (config.apply_final_deferred) ::epix::ecs::internal::apply_completed_deferred(*cache, world);
 }
 
 }  // namespace epix::ecs

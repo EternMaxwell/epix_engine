@@ -84,7 +84,7 @@ EPIX_EXPORT struct ScheduleCache {
     std::vector<CachedNode> nodes;
     std::unordered_map<SystemSetLabel, std::size_t> node_map;
     std::vector<std::size_t> deferred_order;  // topological order of deferred producers
-    bool finalized = false;
+    std::optional<bool> built_with_auto_insert_apply_deferred;  // empty until the execution graph is finalized
 };
 EPIX_EXPORT struct SchedulePrepareError {
     // labels involved in the error, 0 will be the same child if type is ParentsWithDeps
@@ -270,18 +270,15 @@ SetConfig make_sets(Ts&&... ts)
         return config;
     }
 }
-/** @brief Settings for building the final schedule DAG. */
-EPIX_EXPORT struct ScheduleBuildSettings {
-    bool auto_insert_apply_deferred = true;
-};
 /** @brief Configuration passed to the executor. */
 EPIX_EXPORT struct ExecutorConfig {
-    bool apply_final_deferred = true;
     std::function<void(const RunSystemError&)> on_error;  // callback for handling system run errors
 };
 /** @brief Configuration controlling how the schedule executes its systems. */
 EPIX_EXPORT struct ScheduleConfig {
     ExecutorConfig executor_config;
+    bool auto_insert_apply_deferred = true;  // insert sync points on ordering edges where needed
+    bool apply_final_deferred = true;        // publish remaining work after each successful iteration
     bool run_once = false;  // systems in this schedule will only run once and be removed
 
     /** @brief Schedule-level run conditions. All must return true for the schedule to execute.
@@ -311,12 +308,11 @@ EPIX_EXPORT struct EPIX_API Schedule {
    private:
     ScheduleLabel _label;
     ScheduleConfig _default_schedule_config;
-    ScheduleBuildSettings _build_settings;
     ScheduleSystems _data;
     std::unique_ptr<ScheduleExecutor> executor;
 
     static std::unique_ptr<ScheduleExecutor> default_executor();
-    void finalize_cache();
+    void finalize_cache(bool auto_insert);
 
     /** @brief Add sets and systems from config. If accept_system is false, only edges/conditions are merged;
      *  if true, existing systems are replaced when the config carries a system. */
@@ -411,15 +407,6 @@ EPIX_EXPORT struct EPIX_API Schedule {
     const ScheduleConfig& default_schedule_config() const noexcept { return _default_schedule_config; }
     /** @brief Get the default schedule configuration (mutable). */
     ScheduleConfig& default_schedule_config() noexcept { return _default_schedule_config; }
-
-    void set_build_settings(ScheduleBuildSettings settings) {
-        if (_build_settings.auto_insert_apply_deferred != settings.auto_insert_apply_deferred) _data.cache.reset();
-        _build_settings = settings;
-    }
-    const ScheduleBuildSettings& get_build_settings() const noexcept { return _build_settings; }
-    /** @brief Apply remaining deferred buffers after each default execution (enabled by default).
-     *  Disabling this does not disable explicit or automatically inserted sync points. */
-    void set_apply_final_deferred(bool apply) noexcept { _default_schedule_config.executor_config.apply_final_deferred = apply; }
 
     void set_executor(std::unique_ptr<ScheduleExecutor> exec) {
         executor        = std::move(exec);

@@ -130,20 +130,24 @@ exclusive consumer can still cause a sync, so these variants do not guarantee in
 
 ```cpp
 // Turn off only automatic sync insertion. The tail still applies by default.
-sched.set_build_settings({.auto_insert_apply_deferred = false});
+sched.set_default_schedule_config({.auto_insert_apply_deferred = false});
 
 // Insert a sync point explicitly (use different IDs for multiple markers).
 sched.add_systems(into(producer, ApplyDeferred{}, consumer).chain());
 
-// Turn off only final application for runs using the default config.
-sched.set_apply_final_deferred(false);
-// Execute the schedule, then apply its system-owned buffers later from exclusive code.
-sched.execute(world);
+// Turn off automatic and final application (explicit markers still apply).
+// This example overrides the default for one call.
+sched.execute(world, {.auto_insert_apply_deferred = false, .apply_final_deferred = false});
+// Apply its system-owned buffers later from exclusive code.
 sched.apply_deferred(world);
 ```
 
-Turning off the tail does not disable explicit or automatic sync points. Without a sync, unapplied
-work stays in the producing system across schedule runs, even when that system is skipped next time.
+Both `ScheduleConfig` fields default to `true`. Set them in the default config for ordinary
+`execute(world)` calls, or pass a complete override to `execute(world, config)`. The graph is
+rebuilt if `auto_insert_apply_deferred` differs from its cached value. Changing only
+`apply_final_deferred` keeps the existing graph and does not disable explicit or automatic sync
+points. Without a sync, unapplied work stays in the producing system across schedule runs, even
+when that system is skipped next time.
 Removing the system, including via `run_once`, discards its remaining buffers. A later failure does
 not undo work already applied by an earlier sync point.
 
@@ -153,6 +157,7 @@ not undo work already applied by an earlier sync point.
 - A `SetConfig` wrapping a single lambda creates a `SystemSetLabel` from the lambda's type. Two different lambdas that look identical are still distinct types — keep the lambda alive if you need to reference it via a label.
 - `execute()` prepares the graph cache and initializes systems lazily. Call `prepare()` explicitly
   when you want to validate and inspect `SchedulePrepareError` before execution. Adding or removing
-  sets or changing build settings invalidates the cache; `App::add_systems()` does not eagerly prepare it.
+  sets invalidates the cache. Changing the automatic deferred-insertion flag rebuilds it on the next
+  execution. `App::add_systems()` does not eagerly prepare it.
 - Systems in the same parallel tier that have conflicting resource/component accesses will be automatically serialized by the executor.
 - `SchedulePrepareError::ParentsWithDeps` is returned when a set has two parents that are also ordered relative to each other — this is a structural error that must be resolved.

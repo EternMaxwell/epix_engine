@@ -198,8 +198,6 @@ void SingleThreadExecutor::execute(ScheduleSystems& _data, World& world, const E
         }
     } while (true);
 
-    if (config.apply_final_deferred) ::epix::ecs::internal::apply_completed_deferred(*cache, world);
-
     if (exec_state.remaining_count > 0) {
         ScheduleCache& task_cache = *cache;
         spdlog::error("Some systems are not executed, check for cycles in the graph. with Execution state:");

@@ -316,9 +316,6 @@ void MultithreadClassicExecutor::execute(ScheduleSystems& _data, World& world, c
         std::rethrow_exception(pending_error);
     }
 
-    // End-of-iteration deferred handling
-    if (config.apply_final_deferred) ::epix::ecs::internal::apply_completed_deferred(*cache, world);
-
     if (exec_state.remaining_count > 0) {
         ScheduleCache& task_cache = *cache;
         spdlog::error("Some systems are not executed, check for cycles in the graph. with Execution state:");
