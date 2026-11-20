@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #endif
@@ -102,4 +103,30 @@ TEST(core, app_updates_clear_removed_component_trackers_on_the_next_boundary) {
 
     app.update();
     EXPECT_TRUE(std::ranges::empty(app.world().removed<AppTracked>()));
+}
+
+TEST(core, app_extractor_exceptions_do_not_interrupt_sub_app_updates) {
+    auto source = App::create();
+    auto& target = source.sub_app_or_insert(1);
+    target.add_plugins(MainSchedulePlugin{});
+    target.world_mut().insert_resource(0);
+    target.add_systems(Update, into([](ResMut<int> updates) { ++*updates; }));
+
+    int attempts = 0;
+    target.set_extract_fn([&](App&, World& world) {
+        EXPECT_EQ(&world, &source.world_mut());
+        switch (attempts++) {
+            case 0: throw std::runtime_error("test extractor failure");
+            case 1: throw 1;  // Non-std::exception failure.
+        }
+    });
+
+    for (int frame = 1; frame <= 3; ++frame) {
+        SCOPED_TRACE(frame);
+        source.update();
+        ASSERT_NO_THROW(target.extract(source));
+        target.update();
+        EXPECT_EQ(target.resource<int>(), frame);
+    }
+    EXPECT_EQ(attempts, 3);
 }

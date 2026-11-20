@@ -198,7 +198,14 @@ bool App::run_schedule(const ScheduleLabel& label) {
     auto schedule = schedules_opt->get().remove_schedule(label);
     if (!schedule) return false;
     spdlog::trace("[app] Executing schedule '{}'.", label.to_string());
-    schedule->execute(_world);
+    std::exception_ptr failure;
+    try {
+        schedule->execute(_world);
+    } catch (...) {
+        // Restore the same schedule, including its initialized systems, before
+        // propagating the failure to the caller.
+        failure = std::current_exception();
+    }
     if (schedules_opt->get().get_schedule(label)) {
         spdlog::warn(
             "Schedule '{}' was re-added while existing one running, old one will be "
@@ -206,6 +213,7 @@ bool App::run_schedule(const ScheduleLabel& label) {
             label.to_string());
     }
     schedules_opt->get().add_schedule(std::move(*schedule));
+    if (failure) std::rethrow_exception(failure);
     return true;
 }
 
@@ -245,7 +253,15 @@ void App::extract(App& other) {
     if (extract_fn) {
         spdlog::trace("[app] Extracting from app '{}' to '{}'.", other._label.to_string(), _label.to_string());
         _world.insert_resource(ExtractedWorld{other._world});
-        extract_fn(*this, other._world);
+        try {
+            extract_fn(*this, other._world);
+        } catch (const std::exception& e) {
+            spdlog::error("[app] Failed to extract from app '{}' to '{}': {}", other._label.to_string(),
+                          _label.to_string(), e.what());
+        } catch (...) {
+            spdlog::error("[app] Failed to extract from app '{}' to '{}': unknown exception.",
+                          other._label.to_string(), _label.to_string());
+        }
         _world.remove_resource<ExtractedWorld>();
     }
 }

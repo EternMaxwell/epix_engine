@@ -1,10 +1,141 @@
 # Extract
 
-`Extract<T>` redirects an ECS system parameter to the source world's data while
-the system runs in a sub-app. Rendering uses this temporary bridge to transfer
-main-world state into render-owned storage.
+[中文](extract.zh.md)
 
-## Setting up a sub-app
+`Extract<T>` redirects an ECS system parameter to the source world's data while
+the system runs in a sub-app. Rendering uses this temporary source-world proxy
+to transfer main-world state into render-owned storage.
+
+## Component and resource plugins
+
+`epix.extract` (header `<epix/extract.hpp>`) depends only on App and ECS. Add the
+`ExtractPlugin` to the **target** app before adding the plugins for its outputs:
+
+```cpp
+// Position and SceneSettings are copyable values in the source world.
+// PositionSnapshot is a component owned by the target world.
+struct Position { float x; };
+struct PositionSnapshot { float x; };
+struct SceneSettings { int quality; };
+
+template <>
+struct epix::extract::ExtractComponent<PositionSnapshot> {
+    using Source = epix::ecs::Ref<Position>;
+
+    static PositionSnapshot extract(const epix::ecs::QueryItem<Source>& source) {
+        return {source->x};
+    }
+
+    static void sync(epix::ecs::Mut<PositionSnapshot> target,
+                     const epix::ecs::QueryItem<Source>& source) {
+        if (target.get().x != source->x) target.get_mut().x = source->x;
+    }
+};
+
+static_assert(epix::extract::extract_component<PositionSnapshot>);
+static_assert(epix::extract::extract_resource<SceneSettings>);
+
+void add_extraction(epix::app::App& target) {
+    target.add_plugins(epix::extract::ExtractPlugin{},
+                       epix::extract::ExtractComponentPlugin<PositionSnapshot>{},
+                       epix::extract::ExtractResourcePlugin<SceneSettings>{});
+}
+```
+
+The template argument is the **target** type. The unspecialized traits copy
+construct it from a source component or resource of the same type on first
+publication and copy assign into an existing target. Custom traits must supply
+both `extract` and `sync`; their contracts are checked by `extract_component`
+and `extract_resource`, respectively.
+
+- A component trait provides readonly query data `Source`, an optional stable
+  membership `Filter` (not a per-run `Added`/`Modified` selection), and an
+  optional readonly system `Param`. A resource trait provides a readonly
+  `Param`, which can combine resources and queries. Both hooks take the same
+  inputs by const lvalue reference to the underlying item. For a normal value
+  item that is `const QueryItem<Source>&` or `const Param&`; if `Param` is
+  `Context&`, for example, both hooks receive `const Context&`.
+- `extract` returns an owning `Out` by value and is called only when there is no
+  target output. `sync` returns `void` and updates existing outputs in place.
+  The plugin calls it with a mutable wrapper lvalue (`Mut<Out>` for components,
+  `ResMut<Out>` for resources). Read through `get()` and write with `get_mut()`
+  to avoid marking no-ops as changes. Accepting `Out&` also works, but its
+  implicit mutable conversion marks the target changed on entry.
+- `copy_if_changed` defaults to `false` for specialized traits. Setting it to
+  `true` opts into skipping `sync` when the source query item (component) or
+  `Param` (resource) is neither added nor modified. The checked input must
+  supply `is_added()` and `is_modified()`. The component fast path does not
+  infer changes in extra params; leave it off when those can affect the output.
+- The first component pair is established only when the source matches the
+  trait's query and its required parameters validate. Losing membership or a
+  required param later queues withdrawal of that output and keeps the pair.
+  Valid input returning recreates the output on the same target entity. An
+  empty optional param still validates and is passed to the hooks.
+- `target.extract(source)` establishes and repairs **entity identity** before
+  running `ExtractSchedule`. It syncs existing outputs **during** the schedule.
+  Output creation and withdrawal are structural commands: the default final
+  apply publishes them before `extract` returns. If you disable final apply,
+  apply that run's deferred buffers before starting another extraction on the
+  same target. F does this in Render's `Begin` stage. Use `target.extract(source)`
+  rather than running `ExtractSchedule` directly: the extraction callback
+  maintains pairs and enforces this boundary. Do not loop extraction systems
+  with unapplied buffers from the previous iteration. Hooks must not retain
+  source items or references after returning.
+- If `Schedule::needs_apply_deferred()` reports an unfinished apply boundary,
+  `target.extract(source)` logs an error and skips the new run before changing
+  pairs or reading source parameters. It does not apply old buffers for you.
+  An executed deferred producer can still need an apply boundary even if it
+  enqueued no commands, for example when the schedule aborts before final
+  apply. After a failed apply, retry `Schedule::apply_deferred` successfully
+  before extracting again. The O(1) status is for use between schedule
+  operations, including after an exception, not while a schedule operation is
+  running. It checks the schedule's producers, not either World's own queue.
+
+### Reading entity pairs
+
+`TargetEntities` lives on the source entity. `get(WorldId)` returns the entity
+in that target world, if paired; `entries()` is a borrowed span of all
+`(WorldId, Entity)` pairs. `SourceEntity` lives on the target entity; `world()`
+and `id()` return the source world and entity. Use these components as
+read-only links, not as commands to create or remove a pair. One source entity
+can feed several target worlds. Each target app's extraction schedule stays
+bound to its first source world; moving an app preserves its world ID.
+
+An Extract system can read both ends, even before deferred outputs are visible:
+
+```cpp
+using epix::app::Extract;
+using epix::ecs::Entity;
+using epix::ecs::Item;
+using epix::ecs::Query;
+using epix::ecs::WorldId;
+
+void read_pairs(
+    WorldId target_world,
+    Extract<Query<Item<Entity, const epix::extract::TargetEntities&>>> sources,
+    Query<const epix::extract::SourceEntity&> targets)
+{
+    for (auto&& [source, links] : sources.iter()) {
+        if (auto target = links.get(target_world)) {
+            auto peer = targets.get(*target);
+            // peer identifies the source even if the extracted output is pending.
+        }
+    }
+}
+```
+
+The unwrapped `WorldId` is the target world ID. Use `Extract<WorldId>` if you
+need the source world ID instead.
+
+Source despawn retires that source's target entity at each target's next
+extraction boundary. Target despawn invalidates only that target world's
+entry; if an extractor still matches and validates at the boundary, it can
+establish a fresh pair. A stale ID does not refer to a recycled entity. Merely
+removing an output component, or ceasing to extract it, does not erase the
+link. Pairs are maintained when the two worlds synchronize, not by a global
+world registry.
+
+## Setting up a custom sub-app
 
 ```cpp
 struct RenderAppTag {};
@@ -24,7 +155,9 @@ destination world, calls the configured extract function, and removes the
 temporary resource afterward. Runners that pipeline sub-apps call this method
 at the synchronization boundary.
 
-The built-in renderer creates this setup automatically under `render::Render`.
+If the callback throws, `App::extract` logs the exception and returns after
+removing the temporary resource. The built-in renderer installs `ExtractPlugin`
+on its `render::Render` target app.
 
 ## Using `Extract<T>`
 

@@ -9,6 +9,7 @@
 #include <optional>
 #include <ranges>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -123,4 +124,32 @@ TEST(core, world_ids_are_unique_across_apps_and_threads) {
     std::set<WorldId> distinct;
     for (const auto& row : ids) distinct.insert(row.begin(), row.end());
     EXPECT_EQ(distinct.size(), ids.size() * ids.front().size());
+}
+
+TEST(core, app_extractor_exceptions_do_not_interrupt_sub_app_updates) {
+    auto source = App::create();
+    auto& target = source.sub_app_or_insert(1);
+    target.add_plugins(MainSchedulePlugin{});
+    target.world_mut().insert_resource(0);
+    target.add_systems(Update, into([](ResMut<int> updates) { ++*updates; }));
+
+    int attempts = 0;
+    target.set_extract_fn([&](App& app, World& world) {
+        ASSERT_TRUE(app.get_resource<ExtractedWorld>());
+        EXPECT_EQ(&app.resource<ExtractedWorld>().world.get(), &world);
+        switch (attempts++) {
+            case 0: throw std::runtime_error("test extractor failure");
+            case 1: throw 1;  // Non-std::exception failure.
+        }
+    });
+
+    for (int frame = 1; frame <= 3; ++frame) {
+        SCOPED_TRACE(frame);
+        source.update();
+        ASSERT_NO_THROW(target.extract(source));
+        EXPECT_FALSE(target.get_resource<ExtractedWorld>());
+        target.update();
+        EXPECT_EQ(target.resource<int>(), frame);
+    }
+    EXPECT_EQ(attempts, 3);
 }

@@ -53,8 +53,8 @@ struct epix::ecs::SystemParam<epix::app::Extract<T>> : epix::ecs::SystemParam<T>
 
     static State init_state(World& world) {
         const TypeId extracted_world = internal::world_registrator(world).template register_resource<ExtractedWorld>();
-        auto& source_world           = world.resource_mut<ExtractedWorld>().world.get();
-        return State{
+        auto& source_world           = world.resource<ExtractedWorld>().world.get();
+        State state{
             .source          = Base::init_state(source_world),
             .extracted_world = extracted_world,
             .source_meta =
@@ -63,6 +63,14 @@ struct epix::ecs::SystemParam<epix::app::Extract<T>> : epix::ecs::SystemParam<T>
                     .last_run = source_world.change_tick().relative_to(Tick::max()),
                 },
         };
+        // A composite source param must initialize and validate its access in
+        // the source world's ID namespace. Only the proxy enters target access.
+        FilteredAccessSet source_access;
+        Base::init_access(state.source, state.source_meta, source_access, source_world);
+        if (state.source_meta.is_deferred()) {
+            throw std::logic_error("deferred system parameters are not supported inside app::Extract");
+        }
+        return state;
     }
     static void init_access(const State& state, SystemMeta& meta, FilteredAccessSet& access, const World& world) {
         // Source-world component ids never enter the render scheduler: the
@@ -77,10 +85,10 @@ struct epix::ecs::SystemParam<epix::app::Extract<T>> : epix::ecs::SystemParam<T>
     static void apply(State& state, const SystemMeta& meta, World& world) noexcept {}
     static void queue(State& state, const SystemMeta& meta, DeferredWorld deferred_world) noexcept {}
     static std::expected<void, ValidateParamError> validate_param(State& state, const SystemMeta& meta, World& world) {
-        return Base::validate_param(state.source, state.source_meta, world.resource_mut<ExtractedWorld>().world);
+        return Base::validate_param(state.source, state.source_meta, world.resource<ExtractedWorld>().world);
     }
     static Item get_param(State& state, const SystemMeta& meta, World& world, Tick tick) {
-        auto& extracted_world      = world.resource_mut<ExtractedWorld>().world.get();
+        auto& extracted_world      = world.resource<ExtractedWorld>().world.get();
         const Tick source_tick     = extracted_world.increment_change_tick();
         auto item                  = Base::get_param(state.source, state.source_meta, extracted_world, source_tick);
         state.source_meta.last_run = source_tick;

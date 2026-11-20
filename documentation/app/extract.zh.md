@@ -1,0 +1,170 @@
+# Extract 提取
+
+[English](extract.md)
+
+`Extract<T>` 让在子 app 中运行的系统从源 World 读取或获取 ECS 系统参数。
+渲染使用这个临时源 World 代理，将主 World 的状态转为渲染侧独立持有的数据。
+
+## 组件与资源提取插件
+
+`epix.extract`（头文件 `<epix/extract.hpp>`）只依赖 App 和 ECS。先在**目标 app**
+上添加 `ExtractPlugin`，再在同一个 app 上添加各输出的提取插件：
+
+```cpp
+// 源 World 中的 Position 和 SceneSettings 是可复制的值；
+// PositionSnapshot 属于目标 World。
+struct Position { float x; };
+struct PositionSnapshot { float x; };
+struct SceneSettings { int quality; };
+
+template <>
+struct epix::extract::ExtractComponent<PositionSnapshot> {
+    using Source = epix::ecs::Ref<Position>;
+
+    static PositionSnapshot extract(const epix::ecs::QueryItem<Source>& source) {
+        return {source->x};
+    }
+
+    static void sync(epix::ecs::Mut<PositionSnapshot> target,
+                     const epix::ecs::QueryItem<Source>& source) {
+        if (target.get().x != source->x) target.get_mut().x = source->x;
+    }
+};
+
+static_assert(epix::extract::extract_component<PositionSnapshot>);
+static_assert(epix::extract::extract_resource<SceneSettings>);
+
+void add_extraction(epix::app::App& target) {
+    target.add_plugins(epix::extract::ExtractPlugin{},
+                       epix::extract::ExtractComponentPlugin<PositionSnapshot>{},
+                       epix::extract::ExtractResourcePlugin<SceneSettings>{});
+}
+```
+
+模板参数是**目标类型**。默认 trait 在首次发布时从源 World 中的同类型组件或资源
+复制构造输出；对已有输出则执行复制赋值。自定义 trait 必须同时提供 `extract` 和
+`sync`，遵守 `extract_component` 或 `extract_resource` 所检查的约定。
+
+- 组件 trait 提供只读查询数据 `Source`，可以另设表示稳定成员资格的 `Filter`
+  （不是每轮运行的 `Added` / `Modified` 筛选）和只读系统参数 `Param`。资源
+  trait 提供一个只读 `Param`，可组合资源及查询。两个 hook 共用同样的输入，
+  都以底层参数项的 const 左值引用接收它们。普通值类型对应 `const QueryItem<Source>&`
+  或 `const Param&`；例如 `Param` 为 `Context&` 时，两个 hook 都接收 `const Context&`。
+- 只有目标输出不存在时，插件才调用 `extract`；它按值返回独立拥有数据的 `Out`。
+  `sync` 返回 `void`，原位更新已有输出。插件以可写包装器的左值调用 `sync`
+  （组件用 `Mut<Out>`，资源用 `ResMut<Out>`）。通过 `get()` 读取、用 `get_mut()`
+  写入，可以避免把无变化的操作标记成修改。hook 也可以接收 `Out&`，但隐式可写
+  转换会在进入时将输出标记为已修改。
+- 自定义 trait 的 `copy_if_changed` 默认为 `false`。设为 `true` 时，如果源查询项
+  （组件）或 `Param`（资源）既未新增也未修改，就跳过 `sync`。用于判断的输入
+  必须提供 `is_added()` 和 `is_modified()`。组件的快速路径不推断附加参数的
+  变化；如果这些参数会影响输出，应保留 `false`。
+- 首次建立组件配对，要求源实体匹配 trait 的查询且其必需参数有效。之后失去
+  成员资格或缺少必需参数，只会排队撤回相应输出，不会删除配对。输入恢复后，
+  输出会在原目标实体上重新创建。空的可选参数仍是有效输入，会传给 hook。
+- `target.extract(source)` 在运行 `ExtractSchedule` 前建立并修复**实体配对**，
+  在调度**运行时**同步已有输出。创建和撤回输出是结构命令；默认的末尾应用会
+  在 `extract` 返回前发布这些命令。若关闭末尾应用，必须在同一个目标 app 开始
+  下一轮提取前应用本轮的延后缓冲区。F 在 Render 的 `Begin` 阶段完成这一步。
+  应通过 `target.extract(source)` 提取，而不是直接运行 `ExtractSchedule`：
+  提取回调负责维护配对并检查这一边界。不要在上一轮缓冲区还未应用时循环运行提取系统。
+  hook 返回后不得保留源参数项或引用。
+- 如果 `Schedule::needs_apply_deferred()` 表示应用边界尚未完成，
+  `target.extract(source)` 会记录错误，并在修改配对或读取源参数之前跳过本轮；
+  不会代为应用旧缓冲区。运行过的延后系统即使没有排入命令，也可能仍需完成应用
+  边界，例如调度在末尾应用前异常中断。若应用失败，应先重试并成功执行
+  `Schedule::apply_deferred`，再进行下一轮提取。这个 O(1) 状态供调度操作完成
+  或抛出异常后查询，不用于实时观察执行中的操作；它只追踪调度中的生产者，
+  不检查任一 World 自己的队列。
+
+### 读取实体配对
+
+`TargetEntities` 位于源实体上。`get(WorldId)` 查找该目标 World 中的实体（若已
+配对），`entries()` 返回借用的 `(WorldId, Entity)` 对的 span。`SourceEntity`
+位于目标实体上，`world()` 和 `id()` 分别返回源 World ID 和源实体。请把两个组件
+作为只读关系使用，而不要用它们手动建立或移除配对。同一个源实体可以提取到多
+个目标 World；每个目标 app 的提取调度绑定到其第一次使用的源 World。移动 app
+不会改变其 World ID。
+
+Extract 系统可以读取配对的两端，即使延后发布的输出尚不可见：
+
+```cpp
+using epix::app::Extract;
+using epix::ecs::Entity;
+using epix::ecs::Item;
+using epix::ecs::Query;
+using epix::ecs::WorldId;
+
+void read_pairs(
+    WorldId target_world,
+    Extract<Query<Item<Entity, const epix::extract::TargetEntities&>>> sources,
+    Query<const epix::extract::SourceEntity&> targets)
+{
+    for (auto&& [source, links] : sources.iter()) {
+        if (auto target = links.get(target_world)) {
+            auto peer = targets.get(*target);
+            // 即使提取输出还未发布，peer 也能标识源实体。
+        }
+    }
+}
+```
+
+不带包装的 `WorldId` 是目标 World ID；如需源 World ID，使用 `Extract<WorldId>`。
+
+销毁源实体后，各目标实体会在其各自的下一次提取边界被回收。销毁目标实体只会使
+对应目标 World 的条目失效；如果边界上仍有提取器匹配且参数有效，就会建立新配对。
+旧 ID 不会指向复用同一索引的新一代实体。只移除某个输出组件或停止提取该输出，
+不会删除配对。配对在两个 World 同步时维护，不依赖全局 World 注册表。
+
+## 设置自定义子 app
+
+```cpp
+struct RenderAppTag {};
+AppLabel render_label{RenderAppTag{}};
+inline struct ExtractScheduleTag {} ExtractSchedule;
+
+App& render_app = app.sub_app_or_insert(render_label);
+render_app
+    .add_schedule(Schedule{ExtractSchedule})
+    .set_extract_fn([](App& sub_app, World&) {
+        sub_app.run_schedule(ExtractSchedule);
+    });
+```
+
+`App::extract(source_app)` 在目标 World 中临时插入 `ExtractedWorld`，调用已配置的
+提取函数，然后移除临时资源。以流水线运行子 app 的 runner 会在同步边界调用它。
+
+如果回调抛出异常，`App::extract` 会记录异常，移除临时资源后正常返回。内置渲染器
+会在 `render::Render` 目标 app 上安装 `ExtractPlugin`。
+
+## 使用 `Extract<T>`
+
+```cpp
+void extract_sprites(
+    Extract<Query<Item<Entity, const Position&, const Sprite&>>> sprites,
+    ResMut<ExtractedSprites> destination)
+{
+    for (auto&& [entity, position, sprite] : sprites.iter()) {
+        destination->update(entity, position, sprite);
+    }
+}
+
+render_app.add_systems(ExtractSchedule, into(extract_sprites));
+```
+
+`Extract<Query<...>>` 读取源 World；未包装的 `ResMut<ExtractedSprites>` 访问子 app
+的 World。资源、事件以及其他非延后型系统参数也可采用同样的方式。`Extract<T>`
+保留被包装参数的可写性：`Extract<ResMut<T>>` 是合法参数，会修改源 World 的资源。
+渲染代码通常读取或取走数据，并保存独立的渲染侧状态，而不是保留源数据的别名。
+
+## 限制
+
+- 系统必须在目标 app 的 `App::extract()` 调用期间运行，此时才存在临时的
+  `ExtractedWorld` 资源。
+- 不支持延后参数。`Extract<Commands>` 和 `Extract<Deferred<...>>` 会在系统
+  初始化时抛出异常。
+- 源 World 与子 app 本地使用不同的访问集合；即使 C++ 类型相同，也不代表两端
+  使用同一份存储。
+- 源 World 引用仅在 `App::extract()` 执行期间有效。提取系统返回后，不要保留
+  引用或系统参数项。
+- `Extract<T>` 公开继承从源 World 获取的 `T` 参数项，可以直接使用其常规操作。
