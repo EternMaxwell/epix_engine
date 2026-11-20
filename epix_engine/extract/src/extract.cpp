@@ -75,16 +75,16 @@ bool detail::PairAccess::matches(const ecs::World& target, ecs::Entity entity, e
     return marker && marker->get().world() == source_world && marker->get().id() == source;
 }
 
-void detail::PairAccess::synchronize(ecs::World& target, ecs::World& source) {
+bool detail::PairAccess::synchronize(ecs::World& target, ecs::World& source) {
     const auto source_world = source.id();
     const auto target_world = target.id();
-    {
-        auto& state = target.resource_mut<Pairing>();
-        if (state.source_world && *state.source_world != source_world) {
-            throw std::logic_error("an extraction target belongs to one source world");
-        }
-        state.source_world = source_world;
+    const auto bound_source = target.resource<Pairing>().source_world;
+    if (bound_source && *bound_source != source_world) {
+        spdlog::error("[extract] Skipping extraction: target World {} is bound to source World {}, not World {}.",
+                      target_world.get(), bound_source->get(), source_world.get());
+        return false;
     }
+    if (!bound_source) target.resource_mut<Pairing>().source_world = source_world;
     if (!target.resource<Pairing>().discovery.empty()) {
         // Installing the source-side queue or inserting a backlink can flush
         // the World's own queue. Do that before validating discovery inputs
@@ -150,6 +150,7 @@ void detail::PairAccess::synchronize(ecs::World& target, ecs::World& source) {
             target.entity_mut(created).despawn();
         }
     }
+    return true;
 }
 
 void ExtractPlugin::attach(app::App& target) const {
@@ -165,7 +166,7 @@ void ExtractPlugin::attach(app::App& target) const {
                 return;
             }
         }
-        detail::PairAccess::synchronize(target.world_mut(), source);
+        if (!detail::PairAccess::synchronize(target.world_mut(), source)) return;
         target.run_schedule(ExtractSchedule);
     });
 }

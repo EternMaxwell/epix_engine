@@ -499,19 +499,41 @@ TEST(extract, rejecting_another_world_releases_proxy_and_preserves_pair) {
     target.add_plugins(extract::ExtractPlugin{});
     target.add_plugins(extract::ExtractComponentPlugin<A>{});
     const auto id = source.world_mut().spawn(A{4}).id();
-    wrong.world_mut().spawn(A{90});
+    const auto wrong_id = wrong.world_mut().spawn(A{90}).id();
     target.extract(source);
     const auto dst = paired_target(source, target, id).value();
+    bool source_flushed = false;
+    bool wrong_flushed = false;
+    source.world_mut().command_queue().push([&, id](ecs::World& world) {
+        source_flushed = true;
+        world.entity_mut(id).insert(A{8});
+    });
+    wrong.world_mut().command_queue().push([&](ecs::World&) { wrong_flushed = true; });
+    const auto source_tick = source.world().change_tick();
+    const auto wrong_tick = wrong.world().change_tick();
+    const auto target_tick = target.world().change_tick();
+
     ASSERT_NO_THROW(target.extract(wrong));
     EXPECT_FALSE(target.world().get_resource<app::ExtractedWorld>());
+    EXPECT_FALSE(source_flushed);
+    EXPECT_FALSE(wrong_flushed);
+    EXPECT_EQ(source.world().change_tick(), source_tick);
+    EXPECT_EQ(wrong.world().change_tick(), wrong_tick);
+    EXPECT_EQ(target.world().change_tick(), target_tick);
+    EXPECT_FALSE(paired_target(wrong, target, wrong_id));
     EXPECT_EQ(paired_target(source, target, id), dst);
+    const auto reverse = target.world().entity(dst).get<extract::SourceEntity>();
+    ASSERT_TRUE(reverse);
+    EXPECT_EQ(reverse->get().id(), id);
+    EXPECT_EQ(reverse->get().world(), source.world().id());
     EXPECT_EQ(target.world().entity(dst).get<A>()->get().x, 4);
     // The source world identity and the initialized queries follow App move.
     const auto source_id = source.world().id();
     auto moved = std::move(source);
     ASSERT_EQ(moved.world().id(), source_id);
-    moved.world_mut().entity_mut(id).insert(A{8});
     ASSERT_NO_THROW(target.extract(moved));
+    EXPECT_TRUE(source_flushed);
+    EXPECT_FALSE(wrong_flushed);
     EXPECT_FALSE(target.world().get_resource<app::ExtractedWorld>());
     EXPECT_EQ(paired_target(moved, target, id), dst);
     EXPECT_EQ(target.world().entity(dst).get<A>()->get().x, 8);

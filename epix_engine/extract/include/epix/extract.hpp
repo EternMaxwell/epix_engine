@@ -107,7 +107,7 @@ struct EPIX_API PairAccess {
     static std::shared_ptr<void> discovery(const ecs::World&, meta::type_index);
     static bool matches(const ecs::World&, ecs::Entity target, ecs::WorldId source_world,
                         ecs::Entity source) noexcept;
-    static void synchronize(ecs::World& target, ecs::World& source);
+    static bool synchronize(ecs::World& target, ecs::World& source);
 };
 
 template <typename Trait, typename = void>
