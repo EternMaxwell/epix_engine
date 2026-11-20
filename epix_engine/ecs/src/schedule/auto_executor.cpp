@@ -3,6 +3,8 @@
 #include <epix/ecs/schedule/executors.hpp>
 #include <random>
 
+#include "apply_deferred.hpp"
+
 namespace epix::ecs::executors {
 struct AutoExecutor::Impl {
     std::vector<std::pair<std::unique_ptr<ScheduleExecutor>, double>> m_executors;
@@ -80,5 +82,8 @@ void AutoExecutor::execute(ScheduleSystems& schedule, World& world, const Execut
         m_impl = std::make_unique<Impl>();
     }
     m_impl->execute(label, schedule, world, config);
+    // Every candidate uses caller-side tracking. Report Auto itself as the
+    // outer executor, rather than leaking the selected executor's identity.
+    ::epix::ecs::internal::DeferredStatus::report_tracked(schedule, *this);
 }
 }  // namespace epix::ecs::executors

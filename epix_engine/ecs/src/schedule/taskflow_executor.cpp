@@ -36,6 +36,7 @@ struct TaskflowExecutor::Impl {
     std::shared_ptr<tf::Executor> executor;
     std::optional<tf::Taskflow> taskflow;
 
+    ScheduleSystems* exec_data = nullptr;
     World* exec_world = nullptr;
     ExecutorConfig exec_config;
 
@@ -165,7 +166,8 @@ struct TaskflowExecutor::Impl {
                                 // Run system
                                 spdlog::trace("[taskflow] Running system '{}' (node={}).", node->system->name(), i);
                                 try {
-                                    auto res = ::epix::ecs::internal::run_scheduled_system(*source, i, *exec_world);
+                                    auto res = ::epix::ecs::internal::run_scheduled_system(
+                                        *exec_data, *source, i, *exec_world, false);
                                     if (!res) this->handle_error(i, res.error());
                                 } catch (...) {
                                     this->capture_error();
@@ -249,7 +251,8 @@ struct TaskflowExecutor::Impl {
                                 if (!this->cond_met[i]) return;
                                 spdlog::trace("[taskflow] Running system '{}' (node={}).", node->system->name(), i);
                                 try {
-                                    auto res = ::epix::ecs::internal::run_scheduled_system(*source, i, *exec_world);
+                                    auto res = ::epix::ecs::internal::run_scheduled_system(
+                                        *exec_data, *source, i, *exec_world, false);
                                     if (!res) this->handle_error(i, res.error());
                                 } catch (...) {
                                     this->capture_error();
@@ -428,6 +431,7 @@ void TaskflowExecutor::execute(ScheduleSystems& _data, World& world, const Execu
 
     bool rebuild = m_impl->source.get() != cache_ptr || !m_impl->taskflow.has_value();
 
+    m_impl->exec_data   = &_data;
     m_impl->exec_world  = &world;
     m_impl->exec_config = config;
 
@@ -444,6 +448,8 @@ void TaskflowExecutor::execute(ScheduleSystems& _data, World& world, const Execu
         m_impl->pending_error = nullptr;
     }
     m_impl->executor->run(m_impl->taskflow.value()).wait();
+    // The exclusive ApplyDeferred tasks are serialized on Taskflow workers,
+    // not on this caller. Schedule reconciles their marks after this join.
 
     // Bevy's panic aborts the schedule that ran the system; surface the captured
     // error here, before applying remaining deferred work. Earlier barriers are not rolled back.

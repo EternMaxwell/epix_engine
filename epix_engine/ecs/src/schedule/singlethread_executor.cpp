@@ -33,6 +33,7 @@ void SingleThreadExecutor::execute(ScheduleSystems& _data, World& world, const E
     bool has_system = std::ranges::any_of(cache->nodes, [](const CachedNode& cn) { return (bool)cn.node->system; });
     if (!has_system) {
         spdlog::trace("[schedule] No systems to execute, skipping.");
+        ::epix::ecs::internal::DeferredStatus::report_tracked(_data, *this);
         return;
     }
     spdlog::trace("[schedule] Single-thread dispatching {} nodes.", cache->nodes.size());
@@ -89,7 +90,7 @@ void SingleThreadExecutor::execute(ScheduleSystems& _data, World& world, const E
 
         auto& system = *cached_node.node->system;
         spdlog::trace("[schedule] Running system '{}' on main thread.", system.name());
-        auto res = ::epix::ecs::internal::run_scheduled_system(*cache, index, world);
+        auto res = ::epix::ecs::internal::run_scheduled_system(_data, *cache, index, world);
         if (!res) handle_error(index, res.error());
 
         spdlog::trace("[schedule] Finished system '{}' on main thread.", system.name());
@@ -169,6 +170,7 @@ void SingleThreadExecutor::execute(ScheduleSystems& _data, World& world, const E
 
         for (auto&& finished_index : finishes) {
             CachedNode& cached_node = cache->nodes[finished_index];
+            ::epix::ecs::internal::DeferredStatus::complete(_data, *cache, *cached_node.node);
             if (exec_state.child_count[finished_index] != 0) {
                 exec_state.running_count--;
                 exec_state.child_count[finished_index]--;
@@ -220,4 +222,5 @@ void SingleThreadExecutor::execute(ScheduleSystems& _data, World& world, const E
         spdlog::error("\tRemaining: {}\tNot Exited: {}, with remaining depends:{}\n\tand remaining children:{}",
                       remaining_nodes, entered_nodes, remaining_depends, remaining_children);
     }
+    ::epix::ecs::internal::DeferredStatus::report_tracked(_data, *this);
 }

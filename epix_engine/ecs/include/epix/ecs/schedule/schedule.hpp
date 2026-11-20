@@ -29,6 +29,8 @@
 
 namespace epix::ecs {
 namespace internal {
+struct DeferredStatus;
+
 struct EPIX_API Edges {
     std::unordered_set<SystemSetLabel> depends;
     std::unordered_set<SystemSetLabel> successors;
@@ -64,14 +66,20 @@ EPIX_EXPORT struct Node {
     SystemSetLabel label;
     SystemUnique<> system;
     FilteredAccessSet system_access;
-    // Executor completion mark: remains set while this system owns unapplied work.
-    // A worker writes only its own mark; sync points clear marks with exclusive access.
+    // Executor completion mark: this producer still needs an apply boundary,
+    // even if its buffer is empty. A worker only writes its own node's mark.
     bool has_unapplied_deferred = false;
     std::vector<SystemUnique<std::tuple<>, bool>> conditions;
     std::vector<FilteredAccessSet> condition_access;
 
     internal::Edges edges;
     internal::Edges validated_edges;
+
+   private:
+    // The worker's mark may be ahead of the caller's accounting until the
+    // caller receives completion. Taskflow can also apply on a worker.
+    bool deferred_accounted_ = false;
+    friend struct internal::DeferredStatus;
 };
 EPIX_EXPORT struct CachedNode {
     std::shared_ptr<Node> node;  // stores shared_ptr so you can safely add, remove nodes while executing
@@ -292,9 +300,16 @@ EPIX_EXPORT struct ScheduleConfig {
      *  The condition is evaluated with exclusive world access before each iteration. */
     std::function<bool(World&)> loop_condition;
 };
+EPIX_EXPORT struct ScheduleExecutor;
 EPIX_EXPORT struct ScheduleSystems {
     std::unordered_map<SystemSetLabel, std::shared_ptr<Node>> nodes;
     std::shared_ptr<ScheduleCache> cache;
+
+   private:
+    std::size_t pending_deferred_count_ = 0;
+    const ScheduleExecutor* tracked_executor_ = nullptr;
+    friend struct Schedule;
+    friend struct internal::DeferredStatus;
 };
 EPIX_EXPORT struct ScheduleExecutor {
     ScheduleLabel label;
@@ -369,27 +384,9 @@ EPIX_EXPORT struct EPIX_API Schedule {
     void add_systems(SetConfig& config) { add_config(std::move(config), true); }
     void configure_sets(SetConfig& config) { add_config(std::move(config), false); }
     /** @brief Remove the system associated with the set label. The set remains. */
-    bool remove_system(const SystemSetLabel& label) {
-        auto it = _data.nodes.find(label);
-        if (it != _data.nodes.end()) {
-            // remove the system, remain set
-            it->second->system.reset();
-            it->second->has_unapplied_deferred = false;
-            _data.cache.reset();
-            return true;
-        }
-        return false;
-    }
+    bool remove_system(const SystemSetLabel& label);
     /** @brief Remove the set and its associated system entirely. */
-    bool remove_set(const SystemSetLabel& label) {
-        auto it = _data.nodes.find(label);
-        if (it != _data.nodes.end()) {
-            _data.nodes.erase(it);
-            _data.cache.reset();
-            return true;
-        }
-        return false;
-    }
+    bool remove_set(const SystemSetLabel& label);
 
     /** @brief Set the default schedule configuration. */
     void set_default_schedule_config(const ScheduleConfig& config) { _default_schedule_config = config; }
@@ -433,6 +430,12 @@ EPIX_EXPORT struct EPIX_API Schedule {
     void execute(World& world) { execute(world, _default_schedule_config); }
     /** @brief Execute the schedule with the given configuration. */
     void execute(World& world, const ScheduleConfig& config);
+    /** @brief In O(1), whether an installed producer still needs a successful deferred apply boundary.
+     *  Reports status between schedule operations, including after an operation throws. It is not
+     *  a live execution query. A producer can need an apply even if it enqueued nothing; the World's
+     *  own queue is not checked. */
+    bool needs_apply_deferred() const noexcept { return _data.pending_deferred_count_ != 0; }
+
     /** @brief Apply system-owned deferred buffers in dependency order, ignoring run conditions.
      *  Only installed systems have buffers; removing a system (including run_once cleanup) discards its buffer. */
     void apply_deferred(World& world);

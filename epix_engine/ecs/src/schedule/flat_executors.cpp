@@ -83,7 +83,10 @@ void MultithreadFlatExecutor::execute(ScheduleSystems& _data, World& world, cons
 
     // Check if anything to do
     bool has_system = std::ranges::any_of(cache->nodes, [](const CachedNode& cn) { return (bool)cn.node->system; });
-    if (!has_system) return;
+    if (!has_system) {
+        DeferredStatus::report_tracked(_data, *this);
+        return;
+    }
 
     auto& pool = *world.resource_or_emplace<internal::ScheduleThreadPool>().pool;
 
@@ -174,7 +177,7 @@ void MultithreadFlatExecutor::execute(ScheduleSystems& _data, World& world, cons
                 pending_dispatch.pop_front();
                 spdlog::trace("[schedule] Running exclusive system '{}' on main thread.", system.name());
                 try {
-                    auto res = run_scheduled_system(*cache, oi, world);
+                    auto res = run_scheduled_system(_data, *cache, oi, world);
                     if (!res) handle_error(oi, res.error());
                 } catch (...) {
                     if (!has_pending_error) {
@@ -198,7 +201,7 @@ void MultithreadFlatExecutor::execute(ScheduleSystems& _data, World& world, cons
                 spdlog::trace("[schedule] Running system '{}' on worker thread.", system.name());
                 std::exception_ptr error;
                 try {
-                    auto res = run_scheduled_system(*cache, oi, world);
+                    auto res = run_scheduled_system(_data, *cache, oi, world, false);
                     if (!res) handle_error(oi, res.error());
                 } catch (...) {
                     error = std::current_exception();
@@ -319,6 +322,10 @@ void MultithreadFlatExecutor::execute(ScheduleSystems& _data, World& world, cons
         }
 
         for (auto fi : finishes) {
+            const auto& flat = m_flat_cache->nodes[fi];
+            if (flat.has_system && condition_met.contains(flat.original_index)) {
+                DeferredStatus::complete(_data, *cache, *cache->nodes[flat.original_index].node);
+            }
             running_count--;
             remaining_count--;
             finished_flat.set(fi);
@@ -358,4 +365,5 @@ void MultithreadFlatExecutor::execute(ScheduleSystems& _data, World& world, cons
         };
         spdlog::error("\tRemaining flat nodes: {}", std::views::transform(finished_flat.iter_zeros(), index_to_name));
     }
+    DeferredStatus::report_tracked(_data, *this);
 }

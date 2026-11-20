@@ -18,8 +18,11 @@ void Schedule::add_config(SetConfig config, bool accept_system) {
         bool contain_set    = contains_set(*config.label);
         bool contain_system = contains_system(*config.label);
         if (contain_system && accept_system) {
-            // fully replace.
-            _data.nodes.at(*config.label) = node;
+            // Fully replace the producer; an old cached snapshot may still
+            // own the former node, but it is no longer an installed producer.
+            auto& installed = _data.nodes.at(*config.label);
+            internal::DeferredStatus::discard(_data, *installed);
+            installed = node;
         } else if (contain_set) {
             // merge edges.
             if (contain_system) {
@@ -36,6 +39,24 @@ void Schedule::add_config(SetConfig config, bool accept_system) {
     std::ranges::for_each(config.sub_configs,
                           [&](SetConfig& sub_config) { add_config(std::move(sub_config), accept_system); });
     _data.cache.reset();
+}
+
+bool Schedule::remove_system(const SystemSetLabel& label) {
+    const auto it = _data.nodes.find(label);
+    if (it == _data.nodes.end()) return false;
+    internal::DeferredStatus::discard(_data, *it->second);
+    it->second->system.reset();  // Keep the set.
+    _data.cache.reset();
+    return true;
+}
+
+bool Schedule::remove_set(const SystemSetLabel& label) {
+    const auto it = _data.nodes.find(label);
+    if (it == _data.nodes.end()) return false;
+    internal::DeferredStatus::discard(_data, *it->second);
+    _data.nodes.erase(it);
+    _data.cache.reset();
+    return true;
 }
 
 std::expected<void, SchedulePrepareError> Schedule::prepare(bool check_error) {
@@ -421,13 +442,16 @@ void Schedule::finalize_cache(bool auto_insert) {
     cache.built_with_auto_insert_apply_deferred = auto_insert;
 }
 
-void Schedule::initialize_systems(World& world, bool force) {
+void Schedule::initialize_systems(World& world, bool force) try {
     if (force) _data.cache.reset();
     spdlog::trace("[schedule] Initializing systems for schedule '{}', force={}.", label().to_string(), force);
     for (auto& [label, node] : _data.nodes) {
         if (node->system && (!node->system->initialized() || force)) {
-            node->has_unapplied_deferred = false;
+            // A previous failed initialization may have left a finalized
+            // cache that does not yet classify this system as deferred.
+            if (_data.cache && _data.cache->built_with_auto_insert_apply_deferred.has_value()) _data.cache.reset();
             node->system_access = node->system->initialize(world);
+            internal::DeferredStatus::discard(_data, *node);
         }
         node->condition_access.resize(node->conditions.size());
         for (auto&& [index, condition] : std::views::filter(std::views::enumerate(node->conditions), [&](auto&& pair) {
@@ -450,6 +474,11 @@ void Schedule::initialize_systems(World& world, bool force) {
             ps.initialized = true;
         }
     }
+} catch (...) {
+    // A force initialize can discard earlier buffers before a later system
+    // or condition throws. Keep the marks of systems that did not succeed.
+    internal::DeferredStatus::rebuild(_data);
+    throw;
 }
 
 void Schedule::check_change_tick(Tick change_tick) {
@@ -466,7 +495,7 @@ void Schedule::check_change_tick(Tick change_tick) {
 
 std::unique_ptr<ScheduleExecutor> Schedule::default_executor() { return std::make_unique<executors::AutoExecutor>(); }
 
-void Schedule::execute(World& world, const ScheduleConfig& config) {
+void Schedule::execute(World& world, const ScheduleConfig& config) try {
     spdlog::trace("[schedule] Executing schedule '{}'.", label().to_string());
     if (!executor) {
         set_executor(default_executor());
@@ -523,14 +552,25 @@ void Schedule::execute(World& world, const ScheduleConfig& config) {
 
         // Dispatch and publish from the same graph even if the executor invalidates the cache.
         const auto cache = _data.cache;
+        _data.tracked_executor_ = nullptr;
         executor->execute(_data, world, config.executor_config);
-        if (config.apply_final_deferred) internal::apply_completed_deferred(*cache, world);
+        const bool tracked = _data.tracked_executor_ == executor.get();
+        if (config.apply_final_deferred) {
+            internal::apply_completed_deferred(_data, *cache, world, true, !tracked);
+        }
+        if (!tracked && !config.run_once && (!config.apply_final_deferred || cache != _data.cache)) {
+            // Taskflow and custom executors need a caller-side summary when
+            // final apply did not cover all current producers. A stable cache
+            // avoids scanning non-producers and sets.
+            internal::DeferredStatus::rebuild(_data, cache.get());
+        }
 
         // run_once cleanup: remove executed systems
         if (config.run_once) {
             bool any_system = false;
             for (auto it = _data.nodes.begin(); it != _data.nodes.end();) {
                 if (it->second->system) {
+                    internal::DeferredStatus::discard(_data, *it->second);
                     it         = _data.nodes.erase(it);
                     any_system = true;
                 } else {
@@ -549,9 +589,12 @@ void Schedule::execute(World& world, const ScheduleConfig& config) {
             auto res = ps.system->run({}, world);
         }
     }
+} catch (...) {
+    internal::DeferredStatus::rebuild(_data);
+    throw;
 }
 
-void Schedule::apply_deferred(World& world) {
+void Schedule::apply_deferred(World& world) try {
     if (!_data.cache && !prepare()) throw std::logic_error("Cannot apply deferred buffers of an invalid schedule");
     auto cache = _data.cache;
     const bool finalized = cache->built_with_auto_insert_apply_deferred.has_value();
@@ -559,11 +602,13 @@ void Schedule::apply_deferred(World& world) {
     const auto& order = finalized ? cache->deferred_order : uncached_order;
     for (auto index : order) {
         auto& node = *cache->nodes[index].node;
-        if (node.system && node.system->initialized()) {
-            node.has_unapplied_deferred = false;
-            node.system->apply_deferred(world);
+        if (node.system && node.system->initialized() && internal::DeferredStatus::installed(_data, *cache, node)) {
+            internal::apply_node_deferred(_data, *cache, node, world, true);
         }
     }
+} catch (...) {
+    internal::DeferredStatus::rebuild(_data);
+    throw;
 }
 
 void Schedule::extract_systems_from_config(SetConfig& config, std::vector<PrePostSystem>& target) {

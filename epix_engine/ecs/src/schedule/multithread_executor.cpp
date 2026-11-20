@@ -35,6 +35,7 @@ void MultithreadClassicExecutor::execute(ScheduleSystems& _data, World& world, c
     bool has_system = std::ranges::any_of(cache->nodes, [](const CachedNode& cn) { return (bool)cn.node->system; });
     if (!has_system) {
         spdlog::trace("[schedule] No systems to execute, skipping.");
+        ::epix::ecs::internal::DeferredStatus::report_tracked(_data, *this);
         return;
     }
     spdlog::trace("[schedule] Dispatching {} nodes.", cache->nodes.size());
@@ -138,7 +139,7 @@ void MultithreadClassicExecutor::execute(ScheduleSystems& _data, World& world, c
                 pending_dispatch.pop_front();
                 spdlog::trace("[schedule] Running exclusive system '{}' on main thread.", system.name());
                 try {
-                    auto res = ::epix::ecs::internal::run_scheduled_system(*cache, idx, world);
+                    auto res = ::epix::ecs::internal::run_scheduled_system(_data, *cache, idx, world);
                     if (!res) handle_error(idx, res.error());
                 } catch (...) {
                     if (!has_pending_error) {
@@ -161,7 +162,7 @@ void MultithreadClassicExecutor::execute(ScheduleSystems& _data, World& world, c
                 spdlog::trace("[schedule] Running system '{}' on worker thread.", system.name());
                 std::exception_ptr error;
                 try {
-                    auto res = ::epix::ecs::internal::run_scheduled_system(*cache, idx, world);
+                    auto res = ::epix::ecs::internal::run_scheduled_system(_data, *cache, idx, world, false);
                     if (!res) handle_error(idx, res.error());
                 } catch (...) {
                     error = std::current_exception();
@@ -277,6 +278,7 @@ void MultithreadClassicExecutor::execute(ScheduleSystems& _data, World& world, c
 
         for (auto&& finished_index : finishes) {
             CachedNode& cached_node = cache->nodes[finished_index];
+            ::epix::ecs::internal::DeferredStatus::complete(_data, *cache, *cached_node.node);
             if (exec_state.child_count[finished_index] != 0) {
                 exec_state.running_count--;
                 exec_state.child_count[finished_index]--;
@@ -338,4 +340,5 @@ void MultithreadClassicExecutor::execute(ScheduleSystems& _data, World& world, c
         spdlog::error("\tRemaining: {}\tNot Exited: {}, with remaining depends:{}\n\tand remaining children:{}",
                       remaining_nodes, entered_nodes, remaining_depends, remaining_children);
     }
+    ::epix::ecs::internal::DeferredStatus::report_tracked(_data, *this);
 }
