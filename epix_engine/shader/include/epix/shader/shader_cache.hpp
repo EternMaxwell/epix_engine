@@ -9,6 +9,7 @@
 #include <format>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -106,6 +107,7 @@ EPIX_EXPORT struct EPIX_API ShaderCacheError {
             SessionCreation,
             ModuleLoad,
             Compose,
+            Specialize,
             Link,
             CodeGeneration,
             /** @brief The shader has no entry points and cannot be compiled
@@ -118,10 +120,80 @@ EPIX_EXPORT struct EPIX_API ShaderCacheError {
         std::string message;
     };
 
+    // Engine-level configuration errors are distinct from Slang compiler diagnostics.
+    struct SpecializationConfigError {
+        // A diagnostic position, not a configuration key. Explicit owners from configs are weak.
+        struct DefineAt { std::string name; };
+        struct ModuleAt {
+            std::optional<assets::Handle<Shader>> owner;
+            std::string parameter;
+        };
+        struct EntryAt {
+            std::optional<assets::Handle<Shader>> owner;
+            std::optional<std::string> entry;
+            std::string parameter;
+        };
+        struct LinkAt { std::string name; };
+        using Target = std::variant<DefineAt, ModuleAt, EntryAt, LinkAt>;
+
+        struct AssetOrigin { assets::AssetPath source_asset; };
+        struct PipelineOrigin {};
+        using Origin = std::variant<AssetOrigin, PipelineOrigin>;
+        struct InvalidEntryContext {
+            Target target;
+            Origin origin;
+        };
+        struct UnknownTarget {
+            Target target;
+            Origin origin;
+            std::string detail;
+        };
+        struct AmbiguousTarget {
+            Target target;
+            Origin origin;
+            std::string detail;
+        };
+        struct InactiveTarget {
+            Target target;  // Only a pipeline assignment.
+        };
+        struct DuplicateTarget {
+            Target target;  // Resolved target, not either alias.
+            Origin origin;                     // One configuration supplied both.
+            std::string detail;
+        };
+        struct MissingParameter {
+            Target target;  // Resolved required slot.
+        };
+        struct WrongKind {
+            Target target;
+            Origin origin;
+            ShaderSpecialization::Kind expected;
+            ShaderSpecialization::Kind found;
+        };
+        struct ConflictingDefaults {
+            Target target;  // Resolved subject of the conflict.
+            std::string detail;                 // May name multiple asset sources.
+        };
+        struct UnsupportedConfiguration {
+            std::optional<Target> target;  // Supplied position, when one is known.
+            std::optional<Origin> origin;  // When attributable.
+            std::string detail;
+        };
+        struct ReflectionUnavailable {
+            std::string detail;                 // No proven target to report.
+        };
+        using Cause = std::variant<InvalidEntryContext, UnknownTarget, AmbiguousTarget,
+                                   InactiveTarget, DuplicateTarget, MissingParameter,
+                                   WrongKind, ConflictingDefaults, UnsupportedConfiguration,
+                                   ReflectionUnavailable>;
+        assets::AssetPath shader;
+        std::optional<std::string> entry;
+        Cause cause;
+    };
+
     /** @brief The active error value. */
-    std::
-        variant<ShaderNotLoaded, ProcessShaderError, ShaderImportNotYetAvailable, CreateShaderModule, SlangCompileError>
-            data;
+    std::variant<ShaderNotLoaded, ProcessShaderError, ShaderImportNotYetAvailable, CreateShaderModule,
+                 SlangCompileError, SpecializationConfigError> data;
 
     /** @brief Create a `ShaderNotLoaded` error. */
     static ShaderCacheError not_loaded(assets::AssetId<Shader> id) { return {ShaderNotLoaded{id}}; }
@@ -151,27 +223,7 @@ EPIX_EXPORT struct EPIX_API ShaderCacheError {
     }
 
     /** @brief Build a readable error message. */
-    std::string message() const {
-        return std::visit(
-            [](auto&& e) -> std::string {
-                using T = std::decay_t<decltype(e)>;
-                if constexpr (std::is_same_v<T, ShaderNotLoaded>) {
-                    return std::format("shader not loaded (id={})", assets::UntypedAssetId(e.id));
-                } else if constexpr (std::is_same_v<T, ProcessShaderError>) {
-                    return "shader processing error";
-                } else if constexpr (std::is_same_v<T, ShaderImportNotYetAvailable>) {
-                    if (e.missing_imports.empty()) {
-                        return "shader import not yet available";
-                    }
-                    return std::format("shader imports not yet available: {}", e.missing_imports);
-                } else if constexpr (std::is_same_v<T, CreateShaderModule>) {
-                    return std::format("create shader module failed: {}", e.wgpu_message);
-                } else if constexpr (std::is_same_v<T, SlangCompileError>) {
-                    return std::format("Slang compilation failed: {}", e.message);
-                }
-            },
-            data);
-    }
+    std::string message() const;
 };
 
 /** @brief Runtime cache for resolved and compiled shaders.

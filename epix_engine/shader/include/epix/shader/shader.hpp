@@ -15,6 +15,7 @@
 #include <format>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <stdexec/execution.hpp>
@@ -23,6 +24,7 @@
 #include <system_error>
 #include <tuple>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -50,6 +52,68 @@ inline std::string canonical_asset_path_string(const assets::AssetPath& path) {
         normalized += *path.label;
     }
     return normalized;
+}
+
+/** @brief Owns the literal or expression text of a named shader setting. */
+EPIX_EXPORT class ShaderSpecialization {
+public:
+    enum class Kind { Define, Type, Value };
+
+    // Like define(true); enables ordinary map operator[] assignment.
+    ShaderSpecialization() = default;
+
+    static ShaderSpecialization define() { return {}; }
+    // Macro tokens retain their literal spelling, including the unsigned u suffix.
+    template <std::integral T>
+        requires (sizeof(T) <= sizeof(std::uint32_t))
+    static ShaderSpecialization define(T input);
+
+    static ShaderSpecialization type(std::string_view name) { return {Kind::Type, std::string(name)}; }
+    static ShaderSpecialization value(std::string_view expression) { return {Kind::Value, std::string(expression)}; }
+
+    // Slang checks the target parameter's type. Character pointers use the text overload.
+    template <std::integral T>
+    static ShaderSpecialization value(T input);
+
+    Kind kind() const noexcept { return kind_; }
+    bool operator==(const ShaderSpecialization&) const = default;
+
+private:
+    ShaderSpecialization(Kind kind, std::string text) : kind_(kind), text_(std::move(text)) {}
+
+    template <std::integral T>
+    static std::string integral_literal(T input);
+
+    Kind kind_ = Kind::Define;
+    std::string text_ = "true";
+};
+
+template <std::integral T>
+    requires (sizeof(T) <= sizeof(std::uint32_t))
+ShaderSpecialization ShaderSpecialization::define(T input) {
+    return {Kind::Define, integral_literal(input)};
+}
+
+template <std::integral T>
+ShaderSpecialization ShaderSpecialization::value(T input) {
+    return {Kind::Value, integral_literal(input)};
+}
+
+template <std::integral T>
+std::string ShaderSpecialization::integral_literal(T input) {
+    if constexpr (std::same_as<T, bool>) {
+        return input ? "true" : "false";
+    } else if constexpr (std::is_signed_v<T>) {
+        static_assert(sizeof(T) <= sizeof(std::int64_t));
+        const auto number = static_cast<std::int64_t>(input);
+        if constexpr (sizeof(T) > sizeof(std::int32_t)) return std::format("{}ll", number);
+        else return std::format("{}", number);
+    } else {
+        static_assert(sizeof(T) <= sizeof(std::uint64_t));
+        const auto number = static_cast<std::uint64_t>(input);
+        if constexpr (sizeof(T) > sizeof(std::uint32_t)) return std::format("{}ull", number);
+        else return std::format("{}u", number);
+    }
 }
 
 /** @brief One shader definition value.
@@ -258,6 +322,81 @@ EPIX_EXPORT struct EPIX_API ShaderImport {
 // ─── Forward-declare Shader so Handle<Shader> can be used in fields ────────
 EPIX_EXPORT struct EPIX_API Shader;
 
+/** @brief Named specialization settings grouped by scope and declaration context.
+ *
+ * Omitted owners are relative to the configuration. Explicit owners are weak:
+ * keep the asset alive separately if it must remain loaded.
+ */
+EPIX_EXPORT struct ShaderSpecializations {
+    using Parameters = std::unordered_map<std::string, ShaderSpecialization>;
+
+    Parameters defines;
+    Parameters links;
+
+    Parameters& module() & { return modules_[std::nullopt]; }
+    Parameters& module(const assets::Handle<Shader>& owner) &;
+
+    /** @brief Use the entry selected by the request. Not valid in asset defaults. */
+    Parameters& entry() & { return entries_[EntryContext{}]; }
+    /** @brief Use this exact entry name; an empty name is not the shorthand. */
+    Parameters& entry(std::string_view name) & { return entries_[{std::nullopt, std::string(name)}]; }
+    Parameters& entry(const assets::Handle<Shader>& owner, std::string_view name) &;
+
+    // Like assignment through the maps above, these replace an existing value at the same location.
+    auto&& add_define(this auto&& self, std::string_view name, ShaderSpecialization value) {
+        self.defines.insert_or_assign(std::string(name), std::move(value));
+        return std::forward<decltype(self)>(self);
+    }
+    auto&& add_link(this auto&& self, std::string_view name, ShaderSpecialization value) {
+        self.links.insert_or_assign(std::string(name), std::move(value));
+        return std::forward<decltype(self)>(self);
+    }
+    auto&& add_module(this auto&& self, std::string_view parameter, ShaderSpecialization value) {
+        self.module().insert_or_assign(std::string(parameter), std::move(value));
+        return std::forward<decltype(self)>(self);
+    }
+    auto&& add_module(this auto&& self, const assets::Handle<Shader>& owner,
+                      std::string_view parameter, ShaderSpecialization value) {
+        self.module(owner).insert_or_assign(std::string(parameter), std::move(value));
+        return std::forward<decltype(self)>(self);
+    }
+    auto&& add_entry(this auto&& self, std::string_view parameter, ShaderSpecialization value) {
+        self.entry().insert_or_assign(std::string(parameter), std::move(value));
+        return std::forward<decltype(self)>(self);
+    }
+    auto&& add_entry(this auto&& self, std::string_view name, std::string_view parameter,
+                     ShaderSpecialization value) {
+        self.entry(name).insert_or_assign(std::string(parameter), std::move(value));
+        return std::forward<decltype(self)>(self);
+    }
+    auto&& add_entry(this auto&& self, const assets::Handle<Shader>& owner, std::string_view name,
+                     std::string_view parameter, ShaderSpecialization value) {
+        self.entry(owner, name).insert_or_assign(std::string(parameter), std::move(value));
+        return std::forward<decltype(self)>(self);
+    }
+
+    bool operator==(const ShaderSpecializations&) const = default;
+
+private:
+    // A weak handle is an asset id. Storing only the id cannot extend lifetime.
+    using Owner = std::optional<assets::UntypedAssetId>;
+    struct EntryContext {
+        Owner owner;
+        std::optional<std::string> name;
+        bool operator==(const EntryContext&) const = default;
+    };
+    struct EntryContextHash {
+        std::size_t operator()(const EntryContext& context) const noexcept {
+            const auto owner = std::hash<Owner>{}(context.owner);
+            const auto name = std::hash<std::optional<std::string>>{}(context.name);
+            return owner ^ (name + 0x9e3779b9u + (owner << 6) + (owner >> 2));
+        }
+    };
+
+    std::unordered_map<Owner, Parameters> modules_;
+    std::unordered_map<EntryContext, Parameters, EntryContextHash> entries_;
+};
+
 /** @brief Parsed shader asset.
  *
  * `path` is where the shader comes from.
@@ -346,6 +485,15 @@ EPIX_EXPORT struct EPIX_API Shader {
      */
     static Shader from_slang_ir(std::vector<std::uint8_t> bytes, assets::AssetPath path);
 };
+
+inline ShaderSpecializations::Parameters& ShaderSpecializations::module(const assets::Handle<Shader>& owner) & {
+    return modules_[assets::UntypedAssetId(owner.id())];
+}
+
+inline ShaderSpecializations::Parameters& ShaderSpecializations::entry(const assets::Handle<Shader>& owner,
+                                                                       std::string_view name) & {
+    return entries_[{assets::UntypedAssetId(owner.id()), std::string(name)}];
+}
 
 /** @brief Loader settings for shader assets. */
 EPIX_EXPORT struct ShaderSettings {

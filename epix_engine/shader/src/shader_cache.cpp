@@ -10,6 +10,7 @@
 #include <epix/shader.hpp>
 #include <expected>
 #include <filesystem>
+#include <format>
 #include <functional>
 #include <iterator>
 #include <memory>
@@ -1192,6 +1193,135 @@ std::vector<CachedPipelineId> ShaderCache::sync(utils::input_iterable<assets::As
         }
     }
     return std::ranges::to<std::vector>(affected);
+}
+
+std::string ShaderCacheError::message() const {
+    return std::visit(
+        [](auto&& e) -> std::string {
+            using T = std::decay_t<decltype(e)>;
+            if constexpr (std::is_same_v<T, ShaderNotLoaded>) {
+                return std::format("shader not loaded (id={})", assets::UntypedAssetId(e.id));
+            } else if constexpr (std::is_same_v<T, ProcessShaderError>) {
+                return std::visit([](const auto& cause) -> std::string {
+                    using Cause = std::decay_t<decltype(cause)>;
+                    if constexpr (std::is_same_v<Cause, ComposeError::ImportNotFound>) {
+                        return std::format("WGSL composition failed: import '{}' not found", cause.import_name);
+                    } else if constexpr (std::is_same_v<Cause, ComposeError::ParseError>) {
+                        return std::format("WGSL composition failed in '{}': {}", cause.module_name, cause.details);
+                    } else {
+                        return std::format("WGSL composition failed: circular imports {}", cause.cycle_chain);
+                    }
+                }, e.error.data);
+            } else if constexpr (std::is_same_v<T, ShaderImportNotYetAvailable>) {
+                if (e.missing_imports.empty()) {
+                    return "shader import not yet available";
+                }
+                return std::format("shader imports not yet available: {}", e.missing_imports);
+            } else if constexpr (std::is_same_v<T, CreateShaderModule>) {
+                return std::format("create shader module failed: {}", e.wgpu_message);
+            } else if constexpr (std::is_same_v<T, SlangCompileError>) {
+                using Stage = SlangCompileError::Stage;
+                const auto stage = [&] {
+                    switch (e.stage) {
+                        case Stage::SessionCreation: return "session creation";
+                        case Stage::ModuleLoad: return "module load";
+                        case Stage::Compose: return "composition";
+                        case Stage::Specialize: return "specialization";
+                        case Stage::Link: return "link";
+                        case Stage::CodeGeneration: return "code generation";
+                        case Stage::NoEntryPoints: return "entry point discovery";
+                    }
+                    return "unknown stage";
+                }();
+                return std::format("Slang compilation failed ({}): {}", stage, e.message);
+            } else if constexpr (std::is_same_v<T, SpecializationConfigError>) {
+                using E = SpecializationConfigError;
+                const auto kind_name = [](ShaderSpecialization::Kind kind) {
+                    using Kind = ShaderSpecialization::Kind;
+                    switch (kind) {
+                        case Kind::Define: return "Define";
+                        case Kind::Type: return "Type";
+                        case Kind::Value: return "Value";
+                    }
+                    return "unknown kind";
+                };
+                const auto target_name = [](const E::Target& target) {
+                    return std::visit([](const auto& at) {
+                        using At = std::decay_t<decltype(at)>;
+                        if constexpr (std::is_same_v<At, E::DefineAt>) {
+                            return std::format("define {}", at.name);
+                        } else if constexpr (std::is_same_v<At, E::LinkAt>) {
+                            return std::format("link {}", at.name);
+                        } else {
+                            std::string label;
+                            if constexpr (std::is_same_v<At, E::ModuleAt>) {
+                                label = std::format("module {}", at.parameter);
+                            } else {
+                                const std::string_view name = !at.entry ? "<selected>"
+                                    : at.entry->empty() ? "<empty>" : std::string_view(*at.entry);
+                                label = std::format("entry {}::{}", name, at.parameter);
+                            }
+                            if (at.owner) {
+                                if (const auto path = at.owner->path()) label += std::format(" (owner {})", path->string());
+                                else label += std::format(" (owner {})", assets::UntypedAssetId(at.owner->id()));
+                            }
+                            return label;
+                        }
+                    }, target);
+                };
+                return std::visit([&](const auto& cause) {
+                    using Cause = std::decay_t<decltype(cause)>;
+                    std::string context = e.shader.string();
+                    if (e.entry) context += std::format(" [entry {}]", *e.entry);
+                    const auto add_origin = [&](const E::Origin& origin) {
+                        if (const auto* asset = std::get_if<E::AssetOrigin>(&origin)) {
+                            const auto path = asset->source_asset.string();
+                            context += path.empty() ? " [asset]" : std::format(" [asset {}]", path);
+                        } else {
+                            context += " [pipeline]";
+                        }
+                    };
+                    const E::Target* target = nullptr;
+                    if constexpr (std::is_same_v<Cause, E::UnsupportedConfiguration>) {
+                        if (cause.origin) add_origin(*cause.origin);
+                        if (cause.target) target = &*cause.target;
+                    } else {
+                        if constexpr (requires { cause.origin; }) add_origin(cause.origin);
+                        else if constexpr (std::is_same_v<Cause, E::InactiveTarget>) context += " [pipeline]";
+                        if constexpr (requires { cause.target; }) target = &cause.target;
+                    }
+
+                    std::string detail;
+                    if constexpr (std::is_same_v<Cause, E::InvalidEntryContext>) {
+                        detail = "entry shorthand requires a pipeline request with a selected entry";
+                    } else if constexpr (std::is_same_v<Cause, E::UnknownTarget>) {
+                        detail = "unknown target";
+                    } else if constexpr (std::is_same_v<Cause, E::AmbiguousTarget>) {
+                        detail = "ambiguous target";
+                    } else if constexpr (std::is_same_v<Cause, E::InactiveTarget>) {
+                        detail = "target does not belong to the selected entry";
+                    } else if constexpr (std::is_same_v<Cause, E::DuplicateTarget>) {
+                        detail = "duplicate target";
+                    } else if constexpr (std::is_same_v<Cause, E::MissingParameter>) {
+                        detail = "missing required parameter";
+                    } else if constexpr (std::is_same_v<Cause, E::WrongKind>) {
+                        detail = std::format("expected {}, got {}", kind_name(cause.expected), kind_name(cause.found));
+                    } else if constexpr (std::is_same_v<Cause, E::ConflictingDefaults>) {
+                        detail = "conflicting asset defaults";
+                    } else if constexpr (std::is_same_v<Cause, E::UnsupportedConfiguration>) {
+                        detail = "unsupported configuration";
+                    } else if constexpr (std::is_same_v<Cause, E::ReflectionUnavailable>) {
+                        detail = "reflection unavailable";
+                    }
+                    if constexpr (requires { cause.detail; }) {
+                        if (!cause.detail.empty()) detail += ": " + cause.detail;
+                    }
+                    if (target) return std::format("{}: specialization '{}': {}", context, target_name(*target), detail);
+                    return std::format("{}: specialization: {}", context, detail);
+                }, e.cause);
+            }
+        },
+        data);
 }
 
 }  // namespace epix::shader
