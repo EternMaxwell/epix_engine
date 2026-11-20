@@ -16,7 +16,7 @@
 using namespace epix::ecs;
 
 TEST(CameraMarkers, SupplyCameraRenderTargetRequirements) {
-    epix::ecs::World world(2);
+    epix::ecs::World world{};
     const auto raw_camera = world.spawn(::epix::camera::Camera{}).id();
     const auto camera2d   = world.spawn(::epix::camera::Camera2d{}).id();
     const auto camera3d   = world.spawn(::epix::camera::Camera3d{}).id();
@@ -126,7 +126,7 @@ TEST(RenderLayers, NonemptySelfAndCopiesStillIntersect) {
 
 TEST(RenderLayers, EmptyCameraRenderableMaskDoesNotBypassVisibilityFiltering) {
     using namespace ::epix::camera;
-    World world(2);
+    World world{};
     const auto visibility_class = epix::meta::type_index(epix::meta::type_id<int>());
     // Both visibility queries read this entity's same RenderLayers component.
     // NoCpuCulling removes frustum rejection as an alternative explanation.
@@ -701,7 +701,7 @@ TEST(CubemapVisibleEntities, IteratorsAreLazyViews) {
 
 TEST(VisibilityClass, AddHookAppendsTheComponentType) {
     struct CustomRenderable {};
-    epix::ecs::World world(epix::ecs::WorldId(0));
+    epix::ecs::World world{};
     const auto component_id = world.registrator().register_component<CustomRenderable>();
     const auto entity       = world.spawn(::epix::camera::VisibilityClass{}).id();
 

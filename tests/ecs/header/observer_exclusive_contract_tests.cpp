@@ -13,7 +13,7 @@ struct WrappedWorld {
 }  // namespace
 
 TEST(ObserverExclusiveContract, MutableWorldSystemIsExclusiveBeforeAndAfterInitialization) {
-    ecs::World world{2};
+    ecs::World world{};
     auto system = ecs::make_system_unique([](ecs::World&) {});
     EXPECT_TRUE(system->is_exclusive());
     system->initialize(world);
@@ -21,7 +21,7 @@ TEST(ObserverExclusiveContract, MutableWorldSystemIsExclusiveBeforeAndAfterIniti
 }
 
 TEST(ObserverExclusiveContract, ReadOnlyWorldDoesNotBecomeExclusive) {
-    ecs::World world{2};
+    ecs::World world{};
     auto system = ecs::make_system_unique([](const ecs::World&) {});
     EXPECT_FALSE(system->is_exclusive());
     system->initialize(world);
@@ -29,14 +29,14 @@ TEST(ObserverExclusiveContract, ReadOnlyWorldDoesNotBecomeExclusive) {
 }
 
 TEST(ObserverExclusiveContract, MutableWorldObserverIsRejectedWithoutCreatingAnEntity) {
-    ecs::World world{2};
+    ecs::World world{};
     const auto before = world.entities().used_count();
     EXPECT_THROW(world.add_observer([](ecs::On<ecs::Add, ExclusiveProbe>, ecs::World&) {}), std::logic_error);
     EXPECT_EQ(world.entities().used_count(), before);
 }
 
 TEST(ObserverExclusiveContract, TupleAndFromParamPropagateExclusiveMetadata) {
-    ecs::World world{2};
+    ecs::World world{};
     auto nested = ecs::make_system_unique([](std::tuple<std::tuple<ecs::World&>>) {});
     auto wrapped = ecs::make_system_unique([](WrappedWorld) {});
     auto optional = ecs::make_system_unique([](std::optional<std::reference_wrapper<ecs::World>>) {});
@@ -54,7 +54,7 @@ TEST(ObserverExclusiveContract, TupleAndFromParamPropagateExclusiveMetadata) {
 }
 
 TEST(ObserverExclusiveContract, ReadOnlyWorldIsAllowedInAnObserver) {
-    ecs::World world{2};
+    ecs::World world{};
     unsigned count = 0;
     world.add_observer([&](ecs::On<ecs::Add, ExclusiveProbe> event, const ecs::World& current) {
         EXPECT_TRUE(current.entity(event->entity).contains<ExclusiveProbe>());
@@ -65,7 +65,7 @@ TEST(ObserverExclusiveContract, ReadOnlyWorldIsAllowedInAnObserver) {
 }
 
 TEST(ObserverExclusiveContract, DeferredRejectionDoesNotReserveAnEntity) {
-    ecs::World world{2};
+    ecs::World world{};
     auto system = ecs::make_system_unique([](ecs::Commands commands) {
         EXPECT_THROW(commands.add_observer([](ecs::On<ecs::Add, ExclusiveProbe>, ecs::World&) {}), std::logic_error);
     });

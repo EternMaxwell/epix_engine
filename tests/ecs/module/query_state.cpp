@@ -18,7 +18,7 @@ struct X {
 TEST(ecs, query_state) {
     using namespace epix::ecs;
 
-    World wc(WorldId(1));
+    World wc{};
 
     // QueryState::create_uninit should work even when no components are registered
     auto qs_uninit = QueryState<std::tuple<>>::create_uninit(wc);

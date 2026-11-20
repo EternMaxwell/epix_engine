@@ -56,7 +56,7 @@ app.add_systems(Update, into(step_a, step_b, step_c).chain());
 ### Using Schedule directly (tests / custom runners)
 
 ```cpp
-World world(WorldId(1));
+World world{};
 Schedule sched(Update);
 
 sched.add_systems(into(spawn_entities));

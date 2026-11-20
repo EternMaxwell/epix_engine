@@ -2,11 +2,15 @@
 #include <spdlog/spdlog.h>
 
 #include <epix/app.hpp>
+#include <array>
+#include <barrier>
 #include <format>
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace epix::app;
@@ -74,4 +78,26 @@ TEST(core, app_updates_clear_removed_component_trackers_on_the_next_boundary) {
 
     app.update();
     EXPECT_TRUE(std::ranges::empty(app.world().removed<AppTracked>()));
+}
+
+TEST(core, world_ids_are_unique_across_apps_and_threads) {
+    constexpr std::size_t thread_count = 8;
+    std::array<std::array<WorldId, 4>, thread_count> ids{};
+    {
+        std::barrier start(static_cast<std::ptrdiff_t>(thread_count));
+        std::array<std::jthread, thread_count> workers;
+        for (std::size_t i = 0; i < workers.size(); ++i) {
+            workers[i] = std::jthread([&, i] {
+                start.arrive_and_wait();
+                World standalone{};
+                auto root = App::create();
+                auto other_root = App{1};
+                auto& child = root.sub_app_or_insert(1);
+                ids[i] = {standalone.id(), root.world().id(), other_root.world().id(), child.world().id()};
+            });
+        }
+    }
+    std::set<WorldId> distinct;
+    for (const auto& row : ids) distinct.insert(row.begin(), row.end());
+    EXPECT_EQ(distinct.size(), ids.size() * ids.front().size());
 }

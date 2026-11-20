@@ -42,15 +42,10 @@ namespace epix::ecs {
  *  and querying components. Supports change detection via ticks. */
 EPIX_EXPORT struct EPIX_API World {
    public:
-    World(WorldId id)
-        : _id(id),
-          _components(),
-          _storage(),
-          _change_tick(std::make_unique<std::atomic<std::uint32_t>>(1)),
-          _last_change_tick(0),
-          _last_check_tick(0) {
-        registrator().register_component<IsResource>();
-    }
+    /** @brief Create a world with a process-unique identifier. */
+    World();
+    // Moving transfers the world's identity along with its ECS state.
+    // A moved-from World may only be destroyed or reassigned.
     World(const World&)            = delete;
     World(World&&)                 = default;
     World& operator=(const World&) = delete;

@@ -59,7 +59,7 @@ void func2(Query<Item<Entity, Opt<const C1&>, Opt<const C2&>, Opt<const C3&>>> q
 }  // namespace
 
 TEST(ecs, system) {
-    World world(WorldId(1));
+    World world{};
 
     int counter  = 0;
     auto lambda1 = [&](World& world) {
@@ -106,7 +106,7 @@ TEST(ecs, system) {
 }
 
 TEST(ecs, SystemChangeTickMatchesFunctionSystemTicks) {
-    World world(WorldId(1));
+    World world{};
     std::vector<std::pair<Tick, Tick>> observed;
     auto system = make_system_unique([&](SystemChangeTick ticks) {
         observed.emplace_back(ticks.last_run(), ticks.this_run());

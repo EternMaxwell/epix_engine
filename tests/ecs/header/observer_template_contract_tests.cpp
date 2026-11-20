@@ -123,7 +123,7 @@ static_assert(!CanMatch<std::vector<int>&>);
 static_assert(!CanMatch<int>);
 
 TEST(ObserverTemplateContract, AcceptedCallbacksRemainUsableAtRuntime) {
-    ecs::World world{2};
+    ecs::World world{};
     int count = 0;
     PlainCallback lvalue;
     world.add_observer(lvalue);

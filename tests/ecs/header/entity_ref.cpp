@@ -31,7 +31,7 @@ struct epix::ecs::sparse_component<D> : std::true_type {};
 using namespace epix::ecs;
 
 TEST(ecs, entity_ref) {
-    World world(0);
+    World world{};
 
     // register components
     // TypeId ta = registry->type_id<A>();

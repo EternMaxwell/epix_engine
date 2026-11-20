@@ -86,7 +86,7 @@ bool run_first(Res<Gate> gate) { return gate->run; }
 class DeferredOrdering : public testing::TestWithParam<Executor> {};
 
 TEST_P(DeferredOrdering, nested_fan_in_empty_set_and_condition_see_commands) {
-    World world(0);
+    World world{};
     world.insert_resource(Gate{});
     world.insert_resource(Seen{});
     auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
@@ -121,7 +121,7 @@ TEST_P(DeferredOrdering, nested_fan_in_empty_set_and_condition_see_commands) {
 }
 
 TEST_P(DeferredOrdering, disable_auto_insert_keeps_end_apply) {
-    World world(0);
+    World world{};
     world.insert_resource(Seen{});
     auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
     schedule.set_default_schedule_config({.auto_insert_apply_deferred = false});
@@ -149,7 +149,7 @@ TEST(DeferredOrderingParallel, commands_producers_can_overlap_before_one_barrier
                 if (!cv.wait_for(guard, std::chrono::seconds(2), [&] { return arrived == 2; })) timed_out = true;
             }
         } both;
-        World world(0);
+        World world{};
         world.insert_resource(Seen{});
         auto schedule = Schedule(0).with_executor(make_executor(kind));
         schedule.configure_sets(sets(Stage::Producers));
@@ -163,7 +163,7 @@ TEST(DeferredOrderingParallel, commands_producers_can_overlap_before_one_barrier
 }
 
 TEST_P(DeferredOrdering, barrier_inside_gated_parent_with_its_own_system) {
-    World world(0);
+    World world{};
     world.insert_resource(Gate{});
     world.insert_resource(Seen{});
     world.insert_resource(Published{});
@@ -180,7 +180,7 @@ TEST_P(DeferredOrdering, barrier_inside_gated_parent_with_its_own_system) {
 }
 
 TEST_P(DeferredOrdering, applies_each_completed_buffer_once_across_barriers_and_tail) {
-    World world(0);
+    World world{};
     world.insert_resource(AppliedBuffers{});
     auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
     auto produce = [](Deferred<CountedBuffer> buffer) { buffer->ran = true; };
@@ -204,7 +204,7 @@ TEST_P(DeferredOrdering, applies_each_completed_buffer_once_across_barriers_and_
 }
 
 TEST_P(DeferredOrdering, manual_apply_uses_owned_buffers_after_handled_body_errors) {
-    World world(0);
+    World world{};
     auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
     auto& config = schedule.default_schedule_config().executor_config;
     auto fallible = [](Commands cmd) -> std::expected<void, std::runtime_error> {
@@ -227,7 +227,7 @@ TEST_P(DeferredOrdering, manual_apply_uses_owned_buffers_after_handled_body_erro
 }
 
 TEST_P(DeferredOrdering, ignored_edges_preserve_order_and_forward_pending_work_through_a_set) {
-    World world(0);
+    World world{};
     world.insert_resource(Seen{});
     auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
     schedule.default_schedule_config().apply_final_deferred = false;
@@ -251,7 +251,7 @@ TEST_P(DeferredOrdering, ignored_edges_preserve_order_and_forward_pending_work_t
 TEST_P(DeferredOrdering, chain_ignore_deferred_and_explicit_sync_work_without_tail) {
     for (bool auto_insert : {false, true}) {
         SCOPED_TRACE(auto_insert);
-        World world(0);
+        World world{};
         world.insert_resource(Seen{});
         auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
         schedule.set_default_schedule_config({.auto_insert_apply_deferred = auto_insert, .apply_final_deferred = false});
@@ -272,7 +272,7 @@ TEST_P(DeferredOrdering, chain_ignore_deferred_and_explicit_sync_work_without_ta
 }
 
 TEST_P(DeferredOrdering, ignored_dependency_into_exclusive_system_still_syncs) {
-    World world(0);
+    World world{};
     world.insert_resource(Published{});
     auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
     schedule.default_schedule_config().apply_final_deferred = false;
@@ -284,7 +284,7 @@ TEST_P(DeferredOrdering, ignored_dependency_into_exclusive_system_still_syncs) {
 }
 
 TEST_P(DeferredOrdering, another_incoming_edge_can_sync_an_ignored_dependency) {
-    World world(0);
+    World world{};
     world.insert_resource(Seen{});
     auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
     schedule.default_schedule_config().apply_final_deferred = false;
@@ -296,7 +296,7 @@ TEST_P(DeferredOrdering, another_incoming_edge_can_sync_an_ignored_dependency) {
 }
 
 TEST_P(DeferredOrdering, a_conditional_apply_node_does_not_guarantee_publication) {
-    World world(0);
+    World world{};
     world.insert_resource(Seen{});
     world.insert_resource(Gate{false});
     auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
@@ -311,7 +311,7 @@ TEST_P(DeferredOrdering, a_conditional_apply_node_does_not_guarantee_publication
 TEST_P(DeferredOrdering, reuses_standalone_but_not_hierarchical_explicit_markers) {
     for (bool in_set : {false, true}) {
         SCOPED_TRACE(in_set);
-        World world(0);
+        World world{};
         world.insert_resource(Seen{});
         const ApplyDeferred marker{};
         auto inspect = [=](std::shared_ptr<const ScheduleCache> snapshot) {
@@ -352,7 +352,7 @@ TEST_P(DeferredOrdering, reuses_standalone_but_not_hierarchical_explicit_markers
 }
 
 TEST_P(DeferredOrdering, rebuilds_for_a_mutated_default_config_after_a_cached_run) {
-    World world(0);
+    World world{};
     world.insert_resource(Seen{});
     auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
     auto& defaults = schedule.default_schedule_config();
@@ -370,7 +370,7 @@ TEST_P(DeferredOrdering, rebuilds_for_a_mutated_default_config_after_a_cached_ru
 }
 
 TEST_P(DeferredOrdering, per_call_config_overrides_defaults_and_only_auto_insertion_rebuilds) {
-    World world(0);
+    World world{};
     world.insert_resource(Gate{});
     world.insert_resource(Seen{});
     std::shared_ptr<const ScheduleCache> dispatched_cache;
@@ -424,7 +424,7 @@ TEST_P(DeferredOrdering, per_call_config_overrides_defaults_and_only_auto_insert
 TEST_P(DeferredOrdering, tail_publishes_before_the_next_iteration_and_before_cleanup_and_post_systems) {
     for (bool run_once : {false, true}) {
         SCOPED_TRACE(run_once);
-        World world(0);
+        World world{};
         world.insert_resource(AppliedBuffers{});
         auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
         auto produce = [](Deferred<CountedBuffer> buffer) { buffer->ran = true; };
@@ -446,7 +446,7 @@ TEST_P(DeferredOrdering, tail_publishes_before_the_next_iteration_and_before_cle
 }
 
 TEST_P(DeferredOrdering, unhandled_error_does_not_publish_retained_work_at_the_tail) {
-    World world(0);
+    World world{};
     auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
     auto fail = []() -> std::expected<void, std::runtime_error> {
         return std::unexpected(std::runtime_error("unhandled failure"));
@@ -459,7 +459,7 @@ TEST_P(DeferredOrdering, unhandled_error_does_not_publish_retained_work_at_the_t
 TEST_P(DeferredOrdering, retained_buffers_survive_skipped_producers_on_the_next_execute) {
     for (bool explicit_sync : {false, true}) {
         SCOPED_TRACE(explicit_sync);
-        World world(0);
+        World world{};
         world.insert_resource(Gate{});
         auto schedule = Schedule(0).with_executor(make_executor(GetParam()));
         schedule.set_default_schedule_config({.auto_insert_apply_deferred = false, .apply_final_deferred = false});
@@ -483,7 +483,7 @@ TEST_P(DeferredOrdering, retained_buffers_survive_skipped_producers_on_the_next_
 }
 
 TEST_P(DeferredOrdering, retained_buffers_can_be_applied_from_a_different_schedule) {
-    World world(0);
+    World world{};
     auto extract = Schedule(0).with_executor(make_executor(GetParam()));
     extract.set_default_schedule_config({.auto_insert_apply_deferred = false, .apply_final_deferred = false});
     extract.add_systems(into(first));
@@ -498,7 +498,7 @@ TEST_P(DeferredOrdering, retained_buffers_can_be_applied_from_a_different_schedu
 }
 
 TEST(DeferredOrderingLifecycle, retained_work_survives_auto_executor_replacement) {
-    World world(0);
+    World world{};
     world.insert_resource(Gate{});
     world.insert_resource(AppliedBuffers{});
     auto producer = [](Deferred<CountedBuffer> buffer) { buffer->ran = true; };
@@ -536,7 +536,7 @@ TEST(DeferredOrderingLifecycle, discards_work_when_the_owning_system_is_removed_
     enum class Cleanup { Remove, Replace, ForceInitialize, RunOnce };
     for (auto operation : {Cleanup::Remove, Cleanup::Replace, Cleanup::ForceInitialize, Cleanup::RunOnce}) {
         SCOPED_TRACE(static_cast<int>(operation));
-        World world(0);
+        World world{};
         world.insert_resource(Gate{});
         world.insert_resource(AppliedBuffers{});
         auto producer = [](Deferred<CountedBuffer> buffer) { buffer->ran = true; };

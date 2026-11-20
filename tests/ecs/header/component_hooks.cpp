@@ -44,7 +44,7 @@ struct C2 {
 }  // namespace
 
 TEST(ecs, component_hooks) {
-    World world(WorldId(1));
+    World world{};
     C1::inserted = C1::removed = C1::replaced = C1::added = C1::despawned = 0;
     C2::inserted = C2::removed = C2::replaced = C2::added = C2::despawned = 0;
 

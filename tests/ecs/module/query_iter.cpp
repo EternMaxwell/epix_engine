@@ -79,7 +79,7 @@ static_assert(!std::ranges::range<const MutableQueryRange>);
 TEST(ecs, query_iter) {
     using namespace epix::ecs;
 
-    World wc(0);
+    World wc{};
 
     // spawn a couple entities with P
     for (int i = 0; i < 5; ++i) {
@@ -104,7 +104,7 @@ TEST(ecs, query_iter) {
 TEST(ecs, query_iter_ranges_and_archetypal_fast_path) {
     using namespace epix::ecs;
 
-    World world(0);
+    World world{};
     for (int i = 0; i < 5; ++i) {
         world.spawn(make_bundle<P>(std::forward_as_tuple(i)));
         world.spawn(make_bundle<std::string, P>(std::forward_as_tuple("entity"), std::forward_as_tuple(i)));

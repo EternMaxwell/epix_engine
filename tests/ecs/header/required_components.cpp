@@ -87,7 +87,7 @@ template <>
 struct epix::ecs::sparse_component<TransitiveSparseRequired> : std::true_type {};
 
 TEST(ecs, required_components_manual_registration) {
-    World world(WorldId(0));
+    World world{};
 
     world.register_required_components_with<ManualRoot>([] { return ManualRequired{11}; });
 
@@ -99,7 +99,7 @@ TEST(ecs, required_components_manual_registration) {
 }
 
 TEST(ecs, required_components_static_registration) {
-    World world(WorldId(0));
+    World world{};
 
     auto entity = world.spawn(StaticRoot{}).id();
     auto ref    = world.get_entity(entity).value();
@@ -108,7 +108,7 @@ TEST(ecs, required_components_static_registration) {
 }
 
 TEST(ecs, required_components_static_registration_with_type_id) {
-    World world(WorldId(0));
+    World world{};
 
     auto entity = world.spawn(IdHookRoot{}).id();
     auto ref    = world.get_entity(entity).value();
@@ -117,7 +117,7 @@ TEST(ecs, required_components_static_registration_with_type_id) {
 }
 
 TEST(ecs, required_components_transitive_sparse_registration) {
-    World world(WorldId(0));
+    World world{};
 
     auto entity = world.spawn(TransitiveRoot{}).id();
     auto ref    = world.get_entity(entity).value();
@@ -128,7 +128,7 @@ TEST(ecs, required_components_transitive_sparse_registration) {
 }
 
 TEST(ecs, required_components_keep_explicit_bundle_component) {
-    World world(WorldId(0));
+    World world{};
     ExplicitBundleRoot::required_constructor_calls = 0;
 
     auto entity = world
@@ -143,7 +143,7 @@ TEST(ecs, required_components_keep_explicit_bundle_component) {
 }
 
 TEST(ecs, required_components_direct_registration_overrides_inherited_constructor) {
-    World world(WorldId(0));
+    World world{};
 
     auto entity = world.spawn(RecursiveRootRequired{}).id();
     auto ref    = world.get_entity(entity).value();
@@ -159,7 +159,7 @@ TEST(ecs, components_register_required_components_typed_api) {
         int value;
     };
 
-    World world(WorldId(0));
+    World world{};
     auto registrator = world.registrator();
     TypeId root      = registrator.register_component<Root>();
     TypeId required  = registrator.register_component<Required>();
@@ -178,7 +178,7 @@ TEST(ecs, runtime_required_components_propagate_to_existing_requirees) {
         int value;
     };
 
-    World world(WorldId(0));
+    World world{};
     world.register_required_components_with<Root>([] { return Middle{}; });
     world.register_required_components_with<Middle>([] { return Leaf{}; });
     world.register_required_components_with<Leaf>([] { return Marker{7}; });
@@ -197,7 +197,7 @@ TEST(ecs, required_components_use_depth_first_precedence) {
         int value;
     };
 
-    World world(WorldId(0));
+    World world{};
     world.register_required_components_with<Root>([] { return Left{}; });
     world.register_required_components_with<Root>([] { return Right{}; });
     world.register_required_components_with<Left>([] { return LeftLeaf{}; });
@@ -213,7 +213,7 @@ TEST(ecs, runtime_required_components_reject_duplicate_cycle_and_existing_archet
     struct B {};
     struct C {};
 
-    World world(WorldId(0));
+    World world{};
     ASSERT_TRUE(world.try_register_required_components_with<A>([] { return B{}; }));
     EXPECT_EQ(world.try_register_required_components_with<A>([] { return B{}; }).error().kind,
               RequiredComponentsErrorKind::DuplicateRegistration);
@@ -226,7 +226,7 @@ TEST(ecs, runtime_required_components_reject_duplicate_cycle_and_existing_archet
 }
 
 TEST(ecs, flush_applies_queued_component_registrations) {
-    World world(WorldId(0));
+    World world{};
 
     TypeId root = world.queued_registrator().queue_register_component<QueuedFlushRoot>();
     ASSERT_EQ(world.components().num_queued(), 1);

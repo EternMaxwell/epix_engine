@@ -1,9 +1,34 @@
 #include <spdlog/spdlog.h>
 
+#include <atomic>
 #include <epix/ecs/world.hpp>
+#include <limits>
+#include <stdexcept>
 #include <vector>
 
 namespace epix::ecs {
+namespace {
+WorldId allocate_world_id() {
+    static std::atomic<WorldId::value_type> next{0};
+    auto candidate = next.load(std::memory_order_relaxed);
+    do {
+        // Do not wrap around and issue an ID that a QueryState may still hold.
+        if (candidate == std::numeric_limits<WorldId::value_type>::max()) {
+            throw std::overflow_error("WorldId space exhausted");
+        }
+    } while (!next.compare_exchange_weak(candidate, candidate + 1, std::memory_order_relaxed));
+    return WorldId{candidate};
+}
+}  // namespace
+
+World::World()
+    : _id(allocate_world_id()),
+      _change_tick(std::make_unique<std::atomic<std::uint32_t>>(1)),
+      _last_change_tick(0),
+      _last_check_tick(0) {
+    registrator().register_component<IsResource>();
+}
+
 void IsResource::on_insert(World& world, HookContext context) {
     auto marker = world.entity(context.entity).get<IsResource>();
     if (!marker) return;

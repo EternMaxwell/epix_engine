@@ -10,8 +10,8 @@ struct ExtractAccessSource {
 };
 
 TEST(Extract, UsesExtractedWorldProxyAccessForReadAndMutation) {
-    epix::ecs::World main_world(2);
-    epix::ecs::World render_world(2);
+    epix::ecs::World main_world{};
+    epix::ecs::World render_world{};
     main_world.insert_resource(ExtractAccessSource{42});
     render_world.insert_resource(epix::app::ExtractedWorld{main_world});
 

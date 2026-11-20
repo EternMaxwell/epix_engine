@@ -63,7 +63,7 @@ void func2(Query<Item<Entity, Opt<const C1&>, Opt<const C2&>, Opt<const C3&>>> q
 }  // namespace
 
 TEST(ecs, system) {
-    World world(WorldId(1));
+    World world{};
 
     int counter  = 0;
     auto lambda1 = [&](World& world) {

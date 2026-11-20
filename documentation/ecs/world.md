@@ -17,7 +17,7 @@ In normal use you do not call `World` directly; systems receive typed params lik
 ### Spawn and insert components
 
 ```cpp
-World world(WorldId(1));
+World world{}; // The process assigns the WorldId.
 
 // Spawn immediately — returns EntityWorldMut for further mutation
 auto e = world.spawn(Position{0, 0}, Velocity{1, 2});

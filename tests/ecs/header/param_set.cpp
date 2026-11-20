@@ -43,7 +43,7 @@ TEST(ParamSet, ExposesOneMemberAtATime) {
 }
 
 TEST(ParamSet, AppliesMutationsThroughIndividualMembers) {
-    World world(2);
+    World world{};
     world.insert_resource(ParamSetResourceA{1});
     world.insert_resource(ParamSetResourceB{2});
 

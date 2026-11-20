@@ -11,7 +11,7 @@ resource instance becomes the type's canonical resource entity and is cached by
 `ResourceEntities`.
 
 ```cpp
-World world{WorldId{1}};
+World world{};
 world.insert_resource(Settings{.volume = 0.8f});
 
 Entity entity = world.resource_entity<Settings>().value();

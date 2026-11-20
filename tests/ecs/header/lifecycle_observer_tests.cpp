@@ -58,7 +58,7 @@ namespace {
 
 class LifecycleObservers : public testing::Test {
    protected:
-    ecs::World world{2};
+    ecs::World world{};
     void SetUp() override {
         world.init_resource<Trace>();
         world.registrator().register_component<A>();
@@ -166,7 +166,7 @@ TEST_F(LifecycleObservers, PersistentSystemStateAndObserverIdentity) {
     EXPECT_EQ(owners, (std::vector{owner, owner}));
 }
 TEST_F(LifecycleObservers, RegistrationsAreScopedToTheirWorld) {
-    ecs::World other{3};
+    ecs::World other{};
     other.registrator().register_component<Other>();
     int count = 0;
     world.add_observer([&](ecs::On<ecs::Add, Plain>) { ++count; });

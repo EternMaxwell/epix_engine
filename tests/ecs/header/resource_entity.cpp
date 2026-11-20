@@ -51,7 +51,7 @@ static_assert(std::constructible_from<ComponentsRegistrator, Components&, Compon
 static_assert(!std::constructible_from<ComponentsRegistrator, Components&, ComponentIds&, Archetypes&>);
 
 TEST(ecs, resource_is_an_entity_component) {
-    World world(WorldId(1));
+    World world{};
     world.insert_resource(TestResource{1});
 
     auto resource_id     = world.components().get_valid_id<TestResource>().value();
@@ -81,7 +81,7 @@ TEST(ecs, resource_is_an_entity_component) {
 }
 
 TEST(ecs, system_resource_registration_configures_is_resource) {
-    World world(WorldId(6));
+    World world{};
     auto system = make_system_unique(read_resource);
     system->initialize(world);
 
@@ -92,7 +92,7 @@ TEST(ecs, system_resource_registration_configures_is_resource) {
 }
 
 TEST(ecs, queued_resource_registration_configures_is_resource) {
-    World world(WorldId(9));
+    World world{};
     auto resource_id = world.queued_registrator().queue_register_resource<TestResource>();
     world.flush_components();
 
@@ -103,7 +103,7 @@ TEST(ecs, queued_resource_registration_configures_is_resource) {
 }
 
 TEST(ecs, all_resource_registrations_require_is_resource) {
-    World world(WorldId(14));
+    World world{};
     auto registrator = world.registrator();
     auto movable_id  = registrator.register_resource<TestResource>();
     auto second_id   = registrator.register_resource<SecondaryResource>();
@@ -118,7 +118,7 @@ TEST(ecs, all_resource_registrations_require_is_resource) {
 }
 
 TEST(ecs, direct_entity_mutation_is_visible_to_resource_change_detection) {
-    World world(WorldId(7));
+    World world{};
     world.insert_resource(TestResource{1});
     bool modified = false;
     auto system   = make_system_unique([&](Res<TestResource> resource) { modified = resource.is_modified(); });
@@ -137,7 +137,7 @@ TEST(ecs, direct_entity_mutation_is_visible_to_resource_change_detection) {
 }
 
 TEST(ecs, is_resource_enforces_singleton_and_removal_invariants) {
-    World world(WorldId(2));
+    World world{};
     world.insert_resource(TestResource{1});
     auto resource_id = world.components().get_valid_id<TestResource>().value();
     auto canonical   = world.resource_entity<TestResource>().value();
@@ -164,14 +164,14 @@ TEST(ecs, is_resource_enforces_singleton_and_removal_invariants) {
 }
 
 TEST(ecs, registrator_rejects_normal_component_as_resource) {
-    World world(WorldId(8));
+    World world{};
     auto registrator = world.registrator();
     registrator.register_component<TestResource>();
     EXPECT_THROW(registrator.register_resource<TestResource>(), std::logic_error);
 }
 
 TEST(ecs, invalid_is_resource_marker_is_removed_through_entity_access) {
-    World world(WorldId(10));
+    World world{};
     world.insert_resource(TestResource{1});
     auto entity      = world.resource_entity<TestResource>().value();
     auto ordinary_id = world.registrator().register_component<OrdinaryComponent>();
@@ -185,7 +185,7 @@ TEST(ecs, invalid_is_resource_marker_is_removed_through_entity_access) {
 }
 
 TEST(ecs, sparse_set_resource_uses_entity_component_storage) {
-    World world(WorldId(11));
+    World world{};
     world.insert_resource(SparseResource{5});
 
     auto entity = world.resource_entity<SparseResource>().value();
@@ -197,7 +197,7 @@ TEST(ecs, sparse_set_resource_uses_entity_component_storage) {
 }
 
 TEST(ecs, resource_take_and_clear_preserve_resource_entities) {
-    World world(WorldId(12));
+    World world{};
     world.insert_resource(TestResource{3});
     world.emplace_resource<SecondaryResource>(4);
     auto entity           = world.resource_entity<TestResource>().value();
@@ -223,7 +223,7 @@ TEST(ecs, resource_take_and_clear_preserve_resource_entities) {
 }
 
 TEST(ecs, all_resources_use_entity_component_storage) {
-    World world(WorldId(3));
+    World world{};
     world.emplace_resource<SecondaryResource>(42);
 
     auto entity = world.resource_entity<SecondaryResource>();
@@ -241,7 +241,7 @@ TEST(ecs, all_resources_use_entity_component_storage) {
 }
 
 TEST(ecs, secondary_resource_uses_standard_system_param) {
-    World world(WorldId(15));
+    World world{};
     world.emplace_resource<SecondaryResource>(41);
 
     auto system = make_system_unique(mutate_secondary_resource);
@@ -251,7 +251,7 @@ TEST(ecs, secondary_resource_uses_standard_system_param) {
 }
 
 TEST(ecs, clear_entities_preserves_resources) {
-    World world(WorldId(13));
+    World world{};
     world.insert_resource(TestResource{42});
     auto ordinary = world.spawn(OrdinaryComponent{7}).id();
     auto resource = world.resource_entity<TestResource>().value();
@@ -274,7 +274,7 @@ TEST(ecs, clear_entities_preserves_resources) {
 }
 
 TEST(ecs, resource_access_conflicts_with_component_access) {
-    World world(WorldId(4));
+    World world{};
     world.register_resource<TestResource>();
     // Entity-backed resources and ordinary queries address the same component storage.
     auto system = make_system_unique(conflicting_resource_access);
@@ -282,7 +282,7 @@ TEST(ecs, resource_access_conflicts_with_component_access) {
 }
 
 TEST(ecs, deferred_commands_use_entity_resource_storage) {
-    World world(WorldId(5));
+    World world{};
     auto insert_system = make_system_unique(insert_resources_deferred);
     insert_system->initialize(world);
     ASSERT_TRUE(insert_system->run({}, world));

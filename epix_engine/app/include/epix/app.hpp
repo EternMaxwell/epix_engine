@@ -4,10 +4,8 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
-#include <atomic>
 #include <concepts>
 #include <cstddef>
-#include <cstdint>
 #include <epix/common.hpp>
 #include <epix/ecs.hpp>
 #include <epix/traits.hpp>
@@ -127,8 +125,7 @@ EPIX_EXPORT namespace epix::app {
      *  Provides a fluent API for configuration and execution. */
     struct EPIX_API App {
        public:
-        App(const AppLabel& label                                 = AppLabel::from_type<App>(),
-            std::shared_ptr<std::atomic<std::uint32_t>> world_ids = std::make_shared<std::atomic<std::uint32_t>>(0));
+        App(const AppLabel& label = AppLabel::from_type<App>());
         App(const App&)            = delete;
         App(App&&)                 = default;
         App& operator=(const App&) = delete;
@@ -482,17 +479,13 @@ EPIX_EXPORT namespace epix::app {
 
         std::unordered_map<AppLabel, std::unique_ptr<App>> _sub_apps;
 
-        std::shared_ptr<std::atomic<std::uint32_t>> _world_ids;
         ecs::World _world;
         bool _has_updated = false;
 
         std::move_only_function<void(App&, ecs::World&)> extract_fn;
         std::unique_ptr<AppRunner> runner;
 
-        explicit App(
-            DefaultCreateTag tag,
-            const AppLabel& label                                 = AppLabel::from_type<App>(),
-            std::shared_ptr<std::atomic<std::uint32_t>> world_ids = std::make_shared<std::atomic<std::uint32_t>>(0));
+        explicit App(DefaultCreateTag tag, const AppLabel& label = AppLabel::from_type<App>());
     };
     static_assert(std::movable<App>);
 }  // namespace epix::app

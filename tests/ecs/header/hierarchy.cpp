@@ -8,7 +8,7 @@
 TEST(ecs, hierarchy) {
     using namespace epix::ecs;
 
-    World world(WorldId(1));
+    World world{};
 
     // spawn a parent entity
     auto parent_mut = world.spawn();

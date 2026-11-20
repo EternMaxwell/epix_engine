@@ -87,7 +87,7 @@ void collect_sparse_added(Query<Item<Entity, const SparseV&>, Added<SparseV>> qu
 
 // bevy_ecs/src/bundle/tests.rs:203-215 `insert_if_new`
 TEST(ecs, insert_if_new_keeps_existing_table_value) {
-    World world(WorldId(1));
+    World world{};
     auto spawned = world.spawn();
     spawned.insert(V("one"));
     auto entity = spawned.id();
@@ -104,7 +104,7 @@ TEST(ecs, insert_if_new_keeps_existing_table_value) {
 
 // bevy_ecs/src/bundle/tests.rs:225-237 `sparse_set_insert_if_new`
 TEST(ecs, insert_if_new_keeps_existing_sparse_value) {
-    World world(WorldId(1));
+    World world{};
     auto spawned = world.spawn();
     spawned.insert(SparseV("one"));
     auto entity = spawned.id();
@@ -120,7 +120,7 @@ TEST(ecs, insert_if_new_keeps_existing_sparse_value) {
 }
 
 TEST(ecs, insert_replaces_existing_table_value) {
-    World world(WorldId(1));
+    World world{};
     auto spawned = world.spawn();
     spawned.insert(V("one"));
     auto entity = spawned.id();
@@ -138,7 +138,7 @@ TEST(ecs, insert_replaces_existing_table_value) {
 }
 
 TEST(ecs, insert_replaces_existing_sparse_value) {
-    World world(WorldId(1));
+    World world{};
     auto spawned = world.spawn();
     spawned.insert(SparseV("one"));
     auto entity = spawned.id();
@@ -155,7 +155,7 @@ TEST(ecs, insert_replaces_existing_sparse_value) {
 }
 
 TEST(ecs, emplace_replaces_existing_value) {
-    World world(WorldId(1));
+    World world{};
     auto spawned = world.spawn();
     spawned.insert(V("one"));
     auto entity = spawned.id();
@@ -171,7 +171,7 @@ TEST(ecs, emplace_replaces_existing_value) {
 // The bundle status vector is zipped against the bundle write order, so a bundle
 // that mixes existing and new components must still write every component.
 TEST(ecs, insert_aligns_statuses_with_bundle_write_order) {
-    World world(WorldId(1));
+    World world{};
     auto spawned = world.spawn();
     spawned.insert(V("one"));
     spawned.insert(SparseV("one"));
@@ -201,7 +201,7 @@ TEST(ecs, insert_aligns_statuses_with_bundle_write_order) {
 
 // bevy_ecs/src/bundle/tests.rs:116-135 `component_hook_order_replace`
 TEST(ecs, insert_mode_component_hooks) {
-    World world(WorldId(1));
+    World world{};
     V::inserted = 0;
     V::replaced = 0;
 
@@ -223,7 +223,7 @@ TEST(ecs, insert_mode_component_hooks) {
 }
 
 TEST(ecs, try_insert_batch_replaces_value) {
-    World world(WorldId(1));
+    World world{};
     auto spawned = world.spawn();
     spawned.insert(V("one"));
     auto entity = spawned.id();
@@ -244,7 +244,7 @@ TEST(ecs, try_insert_batch_replaces_value) {
 // so it matches a freshly added component exactly as Bevy's `Changed<T>` does
 // (bevy_ecs/src/system/mod.rs:542-568).
 TEST(ecs, insert_mode_drives_change_detection) {
-    World world(WorldId(1));
+    World world{};
     world.insert_resource(SeenModified{});
     world.insert_resource(SeenAdded{});
     world.insert_resource(SparseSeenModified{});

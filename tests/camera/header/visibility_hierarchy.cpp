@@ -33,7 +33,7 @@ TEST(camera_visibility, inherited_visibility_follows_parent_children_hierarchy) 
     using namespace epix::camera;
     using namespace epix::ecs;
 
-    World world(WorldId(1));
+    World world{};
     world.register_required_components<Visibility, InheritedVisibility>();
 
     const Entity root = world.spawn(Visibility::hidden()).id();
@@ -64,7 +64,7 @@ TEST(camera_visibility, visibility_bookkeeping_bypasses_change_detection) {
 
     static_assert(SetViewVisibility<Mut<ViewVisibility>>);
 
-    World world(WorldId(2));
+    World world{};
     const Entity entity = world.spawn(ViewVisibility::HIDDEN).id();
     Schedule reset_schedule(ScheduleLabel::from_type<CameraProjectionPlugin>());
     reset_schedule.add_systems(into(reset_view_visibility));

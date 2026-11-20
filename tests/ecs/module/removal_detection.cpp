@@ -35,7 +35,7 @@ template <>
 struct epix::ecs::sparse_component<SparseTag> : std::true_type {};
 
 TEST(ecs, removed_components_records_remove_and_despawn_but_not_replace) {
-    World world(1);
+    World world{};
     Entity removed_entity   = world.spawn(Position{1}, SparseTag{}).id();
     Entity despawned_entity = world.spawn(Position{2}, Velocity{}).id();
 
@@ -52,7 +52,7 @@ TEST(ecs, removed_components_records_remove_and_despawn_but_not_replace) {
 }
 
 TEST(ecs, removed_components_readers_are_independent_and_retained_for_two_clears) {
-    World world(2);
+    World world{};
     Entity entity = world.spawn(Position{}).id();
 
     std::vector<Entity> first_reads;
@@ -83,7 +83,7 @@ TEST(ecs, removed_components_readers_are_independent_and_retained_for_two_clears
 }
 
 TEST(ecs, removed_components_supports_runtime_component_ids) {
-    World world(3);
+    World world{};
     Entity entity      = world.spawn(Velocity{}).id();
     TypeId velocity_id = world.components().get_valid_id<Velocity>().value();
 
@@ -93,7 +93,7 @@ TEST(ecs, removed_components_supports_runtime_component_ids) {
 }
 
 TEST(ecs, removed_components_only_reports_bundle_members_that_were_present) {
-    World world(4);
+    World world{};
     Entity entity = world.spawn(Position{}).id();
 
     world.entity_mut(entity).remove<Position, Velocity>();
@@ -103,7 +103,7 @@ TEST(ecs, removed_components_only_reports_bundle_members_that_were_present) {
 }
 
 TEST(ecs, removed_components_tracks_resource_removal) {
-    World world(5);
+    World world{};
     world.insert_resource(Position{7});
 
     auto value = world.take_resource<Position>();
@@ -114,7 +114,7 @@ TEST(ecs, removed_components_tracks_resource_removal) {
 }
 
 TEST(ecs, removed_components_exposes_bevy_reader_api) {
-    World world(6);
+    World world{};
     Entity first_entity  = world.spawn(Position{}).id();
     Entity second_entity = world.spawn(Position{}).id();
 
@@ -150,7 +150,7 @@ TEST(ecs, removed_components_exposes_bevy_reader_api) {
 }
 
 TEST(ecs, removed_components_is_recorded_after_remove_hooks) {
-    World world(7);
+    World world{};
     HookedRemoval::event_visible_during_hook = false;
     Entity entity                            = world.spawn(HookedRemoval{}).id();
 

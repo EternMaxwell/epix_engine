@@ -79,7 +79,7 @@ static_assert(!std::ranges::range<const MutableQueryRange>);
 TEST(ecs, query_iter) {
     using namespace epix::ecs;
 
-    World wc(0);
+    World wc{};
 
     // spawn a couple entities with P
     for (int i = 0; i < 5; ++i) {
@@ -104,7 +104,7 @@ TEST(ecs, query_iter) {
 TEST(ecs, query_iter_ranges_and_archetypal_fast_path) {
     using namespace epix::ecs;
 
-    World world(0);
+    World world{};
     for (int i = 0; i < 5; ++i) {
         world.spawn(make_bundle<P>(std::forward_as_tuple(i)));
         world.spawn(make_bundle<std::string, P>(std::forward_as_tuple("entity"), std::forward_as_tuple(i)));
@@ -211,7 +211,7 @@ concept CanIterWithoutArgs = requires(Q query) { query.iter(); };
 
 TEST(ecs, query_runtime_args_are_per_call_and_preserve_matching_and_access) {
     using namespace epix::ecs;
-    World world(0);
+    World world{};
     const auto low = world.spawn(P{2}).id();
     const auto high = world.spawn(P{7}).id();
     const auto other = world.spawn(9).id();
@@ -246,7 +246,7 @@ TEST(ecs, query_runtime_args_are_per_call_and_preserve_matching_and_access) {
 
 TEST(ecs, query_runtime_args_compose_by_position_for_data_opt_and_filters) {
     using namespace epix::ecs;
-    World world(0);
+    World world{};
     const auto a = world.spawn(P{3}).id();
     const auto b = world.spawn(P{6}).id();
     const auto c = world.spawn(9).id();
@@ -275,7 +275,7 @@ TEST(ecs, query_runtime_args_do_not_partition_writable_access) {
         (void)low.iter(1);
         (void)high.iter(100);
     });
-    World world(0);
+    World world{};
     EXPECT_THROW(conflicting->initialize(world), std::runtime_error);
 }
 
@@ -285,7 +285,7 @@ TEST(ecs, query_runtime_args_convert_and_are_owned_by_iteration) {
         int value;
         operator int() const { return value; }
     } threshold{5};
-    World world(0);
+    World world{};
     world.spawn(P{4});
     const auto above = world.spawn(P{6}).id();
     auto state = world.query_filtered<Entity, AtLeast>();
@@ -300,7 +300,7 @@ TEST(ecs, query_runtime_args_convert_and_are_owned_by_iteration) {
 
 TEST(ecs, query_data_args_survive_readonly_conversion_and_rvalue_leaf_init) {
     using namespace epix::ecs;
-    World world(0);
+    World world{};
     const auto entity = world.spawn(P{7}).id();
     auto state = world.query<Item<P&, RvalueScaled>>();
     auto writable = state.query_with_ticks(world, Tick{3}, Tick{11});
@@ -330,7 +330,7 @@ TEST(ecs, query_data_args_survive_readonly_conversion_and_rvalue_leaf_init) {
 
 TEST(ecs, query_state_forwards_data_args_and_ticks_and_retains_manual_cache_behavior) {
     using namespace epix::ecs;
-    World world(0);
+    World world{};
     const auto first = world.spawn(P{3}).id();
     const World& readonly = world;
     auto state = world.query<RvalueScaled>();
@@ -347,6 +347,6 @@ TEST(ecs, query_state_forwards_data_args_and_ticks_and_retains_manual_cache_beha
     EXPECT_EQ(std::ranges::distance(state.iter_manual(readonly, 2)), 2);
     EXPECT_EQ(std::ranges::distance(state.iter_with_ticks(readonly, Tick{7}, Tick{21}, 3)), 2);
 
-    const World other(1);
+    const World other{};
     EXPECT_THROW((void)state.iter_manual_with_ticks(other, Tick{2}, Tick{8}, 2), std::runtime_error);
 }

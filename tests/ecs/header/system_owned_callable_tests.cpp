@@ -23,7 +23,7 @@ struct ThrowingCopy {
 }  // namespace
 
 TEST(SystemOwnedCallable, NoncopyableCallableRunsWithoutRequiringClone) {
-    ecs::World world{2};
+    ecs::World world{};
     auto system = ecs::make_system_unique([owned = std::make_unique<int>(40)]() mutable { return ++*owned; });
     system->initialize(world);
     const auto first = system->run({}, world);
@@ -36,7 +36,7 @@ TEST(SystemOwnedCallable, NoncopyableCallableRunsWithoutRequiringClone) {
 }
 
 TEST(SystemOwnedCallable, CopyableCallableStillClonesIntoAnUninitializedSystem) {
-    ecs::World world{2};
+    ecs::World world{};
     auto system = ecs::make_system_unique([](ecs::Local<int> value) { return ++*value; });
     system->initialize(world);
     EXPECT_EQ(system->run({}, world).value(), 1);
@@ -51,7 +51,7 @@ TEST(SystemOwnedCallable, CopyableCallableStillClonesIntoAnUninitializedSystem) 
 TEST(SystemOwnedCallable, ExplicitCopyConstructorIsSupported) {
     static_assert(std::is_copy_constructible_v<ExplicitCopy>);
     static_assert(!std::copy_constructible<ExplicitCopy>);
-    ecs::World world{2};
+    ecs::World world{};
     auto system = ecs::make_system_unique(ExplicitCopy{});
     system->initialize(world);
     EXPECT_EQ(system->run({}, world).value(), 1);

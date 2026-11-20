@@ -14,7 +14,7 @@ TEST(ecs_event, module_exposes_event_lifetime) {
 }
 
 TEST(ecs_event, registry_updates_entity_backed_event_resources) {
-    World world(WorldId(20));
+    World world{};
     EventRegistry::register_event<int>(world);
 
     auto entity = world.resource_entity<Events<int>>();

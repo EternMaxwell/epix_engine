@@ -37,7 +37,7 @@ template<> struct epix::ecs::sparse_component<ExtraSparse> : std::true_type {};
 namespace {
 template<class T> class ReplacementHooks : public testing::Test {
  protected:
-    ecs::World world{2};
+    ecs::World world{};
     ecs::Entity entity;
     void SetUp() override {
         world.init_resource<Events>();
@@ -103,7 +103,7 @@ TYPED_TEST(ReplacementHooks, DespawnRunsDespawnReplaceRemoveWithTheOldValue) {
 }
 
 TEST(ReplacementHookConsumers, ReparentingDetachesTheOldRelationAndAttachesTheNewOne) {
-    ecs::World world{2};
+    ecs::World world{};
     const auto old_parent = world.spawn().id();
     const auto new_parent = world.spawn().id();
     const auto child = world.entity_mut(old_parent).spawn().id();
@@ -115,7 +115,7 @@ TEST(ReplacementHookConsumers, ReparentingDetachesTheOldRelationAndAttachesTheNe
 }
 
 TEST(ReplacementHookConsumers, ReplacingTheChildrenCollectionDetachesItsOldRelations) {
-    ecs::World world{2};
+    ecs::World world{};
     const auto parent = world.spawn().id();
     const auto child = world.entity_mut(parent).spawn().id();
     world.entity_mut(parent).insert(ecs::Children{});
@@ -125,7 +125,7 @@ TEST(ReplacementHookConsumers, ReplacingTheChildrenCollectionDetachesItsOldRelat
 }
 
 TEST(ReplacementHookConsumers, DeferredDespawnRetiresDescendantsAfterTheirOldParentIsGone) {
-    ecs::World world{2};
+    ecs::World world{};
     const auto parent = world.spawn().id();
     const auto child = world.entity_mut(parent).spawn().id();
     const auto grandchild = world.entity_mut(child).spawn().id();

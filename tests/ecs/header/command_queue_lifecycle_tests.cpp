@@ -12,7 +12,7 @@ namespace {
 namespace ecs = epix::ecs;
 
 TEST(CommandQueueLifecycle, ReentrantFlushConsumesTheCurrentCommandOnlyOnce) {
-    ecs::World world{2};
+    ecs::World world{};
     int runs = 0;
     world.command_queue().push([&](ecs::World& w) {
         // Bound the broken baseline's recursion so the regression can report
@@ -24,7 +24,7 @@ TEST(CommandQueueLifecycle, ReentrantFlushConsumesTheCurrentCommandOnlyOnce) {
 }
 
 TEST(CommandQueueLifecycle, DetachedCommandsFlushNewWorldCommandsBeforeTheirOldTail) {
-    ecs::World world{2};
+    ecs::World world{};
     ecs::internal::CommandQueue detached;
     std::vector<int> order;
     detached.push([&](ecs::World& w) {
@@ -37,7 +37,7 @@ TEST(CommandQueueLifecycle, DetachedCommandsFlushNewWorldCommandsBeforeTheirOldT
 }
 
 TEST(CommandQueueLifecycle, WorldCommandsRunBeforeDetachedCommands) {
-    ecs::World world{2};
+    ecs::World world{};
     ecs::internal::CommandQueue detached;
     std::vector<int> order;
     world.command_queue().push([&](ecs::World&) { order.push_back(1); });
@@ -47,7 +47,7 @@ TEST(CommandQueueLifecycle, WorldCommandsRunBeforeDetachedCommands) {
 }
 
 TEST(CommandQueueLifecycle, AQueuedSpawnDoesNotReapplyItsOwningCommand) {
-    ecs::World world{2};
+    ecs::World world{};
     int runs = 0;
     ecs::Entity spawned;
     world.command_queue().push([&](ecs::World& w) {
@@ -60,7 +60,7 @@ TEST(CommandQueueLifecycle, AQueuedSpawnDoesNotReapplyItsOwningCommand) {
 }
 
 TEST(CommandQueueLifecycle, SameQueueNewCommandsRunBeforeTheOldTail) {
-    ecs::World world{2};
+    ecs::World world{};
     std::vector<int> order;
     world.command_queue().push([&](ecs::World& w) {
         order.push_back(1);
@@ -72,7 +72,7 @@ TEST(CommandQueueLifecycle, SameQueueNewCommandsRunBeforeTheOldTail) {
 }
 
 TEST(CommandQueueLifecycle, FailureConsumesTheFailedCommandAndRetainsOldTailBeforeNewCommands) {
-    ecs::World world{2};
+    ecs::World world{};
     std::vector<int> order;
     world.command_queue().push([&](ecs::World& w) {
         order.push_back(1);
@@ -87,7 +87,7 @@ TEST(CommandQueueLifecycle, FailureConsumesTheFailedCommandAndRetainsOldTailBefo
 }
 
 TEST(CommandQueueLifecycle, NestedFailureRecoversTheInnerTailBeforeTheOuterTail) {
-    ecs::World world{2};
+    ecs::World world{};
     std::vector<int> order;
     world.command_queue().push([&](ecs::World& w) {
         order.push_back(1);
@@ -106,7 +106,7 @@ TEST(CommandQueueLifecycle, NestedFailureRecoversTheInnerTailBeforeTheOuterTail)
 }
 
 TEST(CommandQueueLifecycle, CaughtInnerFailureKeepsRecoveryBeforeOuterTailAndLaterCommands) {
-    ecs::World world{2};
+    ecs::World world{};
     std::vector<int> order;
     world.command_queue().push([&](ecs::World& w) {
         order.push_back(1);
@@ -128,7 +128,7 @@ TEST(CommandQueueLifecycle, CaughtInnerFailureKeepsRecoveryBeforeOuterTailAndLat
 }
 
 TEST(CommandQueueLifecycle, CaughtInnerFailureRemainsSeparateUntilALaterRootUnwind) {
-    ecs::World world{2};
+    ecs::World world{};
     std::vector<int> order;
     world.command_queue().push([&](ecs::World& w) {
         order.push_back(1);
@@ -156,7 +156,7 @@ struct Counted {
 };
 
 TEST(CommandQueueLifecycle, MoveOnlyCommandsAreDestroyedOnceAcrossFailureAndAppend) {
-    ecs::World world{2};
+    ecs::World world{};
     int destroyed = 0;
     std::vector<int> order;
     auto owner = [&] { return std::unique_ptr<Counted>(new Counted{&destroyed}); };
@@ -175,7 +175,7 @@ TEST(CommandQueueLifecycle, MoveOnlyCommandsAreDestroyedOnceAcrossFailureAndAppe
 }
 
 TEST(CommandQueueLifecycle, ConsumedPrefixCompactsCorrectlyAcrossPushAndAppendGrowth) {
-    ecs::World world{2};
+    ecs::World world{};
     int destroyed = 0;
     std::vector<int> order;
     auto owner = [&] { return std::unique_ptr<Counted>(new Counted{&destroyed}); };
@@ -221,7 +221,7 @@ TEST(CommandQueueLifecycle, DroppingAnUnappliedRecoveredTailDoesNotDestroyTheFai
     int destroyed = 0;
     bool tail_applied = false;
     {
-        ecs::World world{2};
+        ecs::World world{};
         auto owner = [&] { return std::unique_ptr<Counted>(new Counted{&destroyed}); };
         world.command_queue().push([payload = owner()](ecs::World&) {
             throw std::runtime_error("expected abandoned failure");
@@ -246,7 +246,7 @@ struct ThrowingMove {
 
 TEST(CommandQueueLifecycle, FailedPushConstructionDoesNotLeaveAHoleBeforeTheNextCommand) {
     int destroyed = 0;
-    ecs::World world{2};
+    ecs::World world{};
     std::vector<int> order;
     world.command_queue().push([&](ecs::World&) { order.push_back(1); });
     ThrowingMove::fail = true;
@@ -262,7 +262,7 @@ TEST(CommandQueueLifecycle, FailedPushConstructionDoesNotLeaveAHoleBeforeTheNext
 TEST(CommandQueueLifecycle, FailedGrowthDestroysPartialDestinationsWithoutDoubleDroppingSources) {
     int destroyed = 0;
     {
-        ecs::World world{2};
+        ecs::World world{};
         world.command_queue().push([payload = std::unique_ptr<Counted>(new Counted{&destroyed})](ecs::World&) {});
         world.command_queue().push([payload = ThrowingMove{destroyed}](ecs::World&) {});
         const std::array<int, 4096> large{};
@@ -280,7 +280,7 @@ TEST(CommandQueueLifecycle, FailedAppendRetainsDestinationAndCleansPartialMovedO
     int destroyed = 0;
     int applied = 0;
     {
-        ecs::World world{2};
+        ecs::World world{};
         ecs::internal::CommandQueue other;
         world.command_queue().push([&](ecs::World&) { ++applied; });
         other.push([payload = std::unique_ptr<Counted>(new Counted{&destroyed})](ecs::World&) {});
@@ -300,7 +300,7 @@ TEST(CommandQueueLifecycle, WorldDestructionDropsOwnersStillInSeparateRecovery) 
     // owners undropped here; Epix destroys them without applying the commands.
     int destroyed = 0;
     {
-        ecs::World world{2};
+        ecs::World world{};
         world.command_queue().push([&](ecs::World& w) {
             w.command_queue().push([](ecs::World&) { throw std::runtime_error("expected caught failure"); });
             w.command_queue().push([owner = std::unique_ptr<Counted>(new Counted{&destroyed})](ecs::World&) {});
@@ -329,7 +329,7 @@ using CommandAlignments = testing::Types<std::integral_constant<std::size_t, 8>,
 TYPED_TEST_SUITE(PackedCommandAlignment, CommandAlignments);
 
 TYPED_TEST(PackedCommandAlignment, SmallPrecedingCommandDoesNotMisalignExecution) {
-    ecs::World world{2};
+    ecs::World world{};
     std::uintptr_t observed = 0;
     world.command_queue().push([](ecs::World&) {});
     world.command_queue().push(AlignedCommand<TypeParam::value>{observed});
@@ -339,7 +339,7 @@ TYPED_TEST(PackedCommandAlignment, SmallPrecedingCommandDoesNotMisalignExecution
 }
 
 TYPED_TEST(PackedCommandAlignment, GrowthAndAppendPreserveExecutionAlignment) {
-    ecs::World world{2};
+    ecs::World world{};
     std::uintptr_t observed = 0;
     world.command_queue().push([](ecs::World&) {});
     const std::array<std::uint8_t, 257> ballast{};
@@ -354,7 +354,7 @@ TYPED_TEST(PackedCommandAlignment, GrowthAndAppendPreserveExecutionAlignment) {
 }
 
 TYPED_TEST(PackedCommandAlignment, ConsumedPrefixRecoveryPreservesExecutionAlignment) {
-    ecs::World world{2};
+    ecs::World world{};
     std::uintptr_t observed = 0;
     world.command_queue().push([](ecs::World&) { throw std::runtime_error("expected prefix failure"); });
     world.command_queue().push(AlignedCommand<TypeParam::value>{observed});

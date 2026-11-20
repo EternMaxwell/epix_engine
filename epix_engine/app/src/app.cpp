@@ -56,16 +56,12 @@ App App::create() {
     return App(DefaultCreateTag{});
 }
 
-App::App(const AppLabel& label, std::shared_ptr<std::atomic<std::uint32_t>> world_ids)
-    : _terminate_handler_guard(std::make_shared<TerminateHandlerGuard>()),
-      _label(label),
-      _world_ids(std::move(world_ids)),
-      _world(_world_ids->fetch_add(1)) {}
+App::App(const AppLabel& label)
+    : _terminate_handler_guard(std::make_shared<TerminateHandlerGuard>()), _label(label) {}
 
 App::~App() = default;
 
-App::App(DefaultCreateTag, const AppLabel& label, std::shared_ptr<std::atomic<uint32_t>> world_ids)
-    : App(label, std::move(world_ids)) {
+App::App(DefaultCreateTag, const AppLabel& label) : App(label) {
     add_plugins(MainSchedulePlugin{});
     set_runner(std::make_unique<DefaultRunner>());
     add_event<AppExit>();
@@ -75,7 +71,7 @@ App& App::sub_app_or_insert(const AppLabel& label) {
     auto&& [it, inserted] = _sub_apps.emplace(label, nullptr);
     if (inserted) {
         spdlog::debug("[app] Created sub-app '{}' for parent '{}'.", label.to_string(), _label.to_string());
-        it->second = std::make_unique<App>(label, _world_ids);
+        it->second = std::make_unique<App>(label);
     }
     return *it->second;
 }
@@ -83,7 +79,7 @@ App& App::sub_app_or_insert(const AppLabel& label) {
 App& App::add_sub_app(const AppLabel& label) {
     auto&& [it, inserted] = _sub_apps.emplace(label, nullptr);
     if (inserted) {
-        it->second = std::make_unique<App>(label, _world_ids);
+        it->second = std::make_unique<App>(label);
     }
     return *this;
 }

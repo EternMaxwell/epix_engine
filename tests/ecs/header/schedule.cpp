@@ -78,7 +78,7 @@ void query_system2(Query<Item<Entity, EntityLocation, const Comp2&, const Comp4&
 }  // namespace
 
 TEST(ecs, schedule) {
-    World world(WorldId(1));
+    World world{};
     {
         Schedule sched(0);
 
@@ -151,7 +151,7 @@ TEST(ecs, schedule) {
 }
 
 TEST(ecs, scheduled_expected_error_is_forwarded_to_the_on_error_callback) {
-    World world(WorldId(2));
+    World world{};
     Schedule schedule(ScheduleLabel::from_type<Comp1>());
     schedule.add_systems(into([]() -> std::expected<void, SystemTestError> {
         return std::unexpected(SystemTestError("expected system failure"));
@@ -173,7 +173,7 @@ TEST(ecs, scheduled_expected_error_is_forwarded_to_the_on_error_callback) {
 }
 
 TEST(ecs, scheduled_system_error_stops_the_schedule) {
-    World world(WorldId(3));
+    World world{};
     Schedule schedule(ScheduleLabel::from_type<Comp1>());
     schedule.add_systems(into([]() -> std::expected<void, SystemTestError> {
         return std::unexpected(SystemTestError("expected system failure"));

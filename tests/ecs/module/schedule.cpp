@@ -75,7 +75,7 @@ void query_system2(Query<Item<Entity, EntityLocation, const Comp2&, const Comp4&
 }  // namespace
 
 TEST(ecs, schedule) {
-    World world(WorldId(1));
+    World world{};
     {
         Schedule sched(0);
 
