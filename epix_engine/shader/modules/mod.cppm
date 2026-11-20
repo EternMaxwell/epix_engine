@@ -1,5 +1,9 @@
 module;
+#include <epix/common.hpp>
 #ifndef EPIX_IMPORT_STD
+#include <algorithm>
+#include <array>
+#include <compare>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +14,7 @@ module;
 #include <functional>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -23,6 +28,7 @@ module;
 #include <variant>
 #include <vector>
 #endif
+#include <slang.h>
 #include <zpp_bits.h>
 
 #include <asio/awaitable.hpp>
