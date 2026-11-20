@@ -1107,7 +1107,7 @@ TEST(AssetProcessorMetadata, ReportsSerializationErrorsBeforeHashAndSidecarWrite
     auto ok_bytes = epix::task::IoTaskPool::get().spawn(reader.read_meta_bytes(ok_path)).block();
     ASSERT_TRUE(ok_bytes.has_value());
     ASSERT_TRUE(ok_bytes->has_value());
-    auto ok_meta = deserialize_asset_meta<RejectingMetadataSettings, EmptySettings>(**ok_bytes);
+    auto ok_meta = deserialize_asset_meta<RejectingMetadataSettings, EmptySettings>(**ok_bytes, env.processor().get_server());
     ASSERT_TRUE(ok_meta.has_value());
     EXPECT_EQ(ok_meta->action, AssetActionType::Load);
     EXPECT_FALSE(ok_meta->loader_settings_storage.value.reject);

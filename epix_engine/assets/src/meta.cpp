@@ -6,6 +6,29 @@
 
 namespace epix::assets {
 
+namespace detail {
+namespace {
+thread_local MetaHandleRetentionScope* current_meta_retention_scope = nullptr;
+}
+
+MetaHandleRetentionScope::MetaHandleRetentionScope(const AssetServer& server,
+                                                   std::vector<std::shared_ptr<void>>& handles) noexcept
+    : m_server_data(server.data ? server.data.get() : nullptr),
+      m_handles(&handles),
+      m_prev(current_meta_retention_scope) {
+    current_meta_retention_scope = this;
+}
+
+MetaHandleRetentionScope::~MetaHandleRetentionScope() { current_meta_retention_scope = m_prev; }
+
+void MetaHandleRetentionScope::record(const void* server_data, std::shared_ptr<void> strong_handle) {
+    if (current_meta_retention_scope && server_data != nullptr &&
+        current_meta_retention_scope->m_server_data == server_data) {
+        current_meta_retention_scope->m_handles->push_back(std::move(strong_handle));
+    }
+}
+}  // namespace detail
+
 // ---------------------------------------------------------------------------
 // AssetHasher (internal - not exported)
 // ---------------------------------------------------------------------------

@@ -68,6 +68,7 @@ EPIX_EXPORT struct EPIX_API AssetServer {
     std::shared_ptr<AssetServerData> data;
 
     friend struct AssetProcessor;
+    friend struct detail::MetaHandleRetentionScope;
     template <std::movable T>
     friend epix::app::App& app_register_asset(epix::app::App& app);
 
@@ -339,9 +340,8 @@ EPIX_EXPORT struct EPIX_API AssetServer {
      *  Matches bevy_asset's AssetServer::get_or_create_path_handle. */
     template <typename A>
     Handle<A> get_or_create_path_handle(const AssetPath& path, std::optional<MetaTransform> meta_transform) const {
-        return data->infos.write()
-            ->template get_or_create_handle<A>(path, HandleLoadingMode::NotLoading, std::move(meta_transform))
-            .first;
+        return get_or_create_path_handle_erased(path, meta::type_id<A>{}, std::move(meta_transform))
+            .template typed<A>();
     }
 
     /** @brief Retrieve or create a path handle by type_id without triggering a load.

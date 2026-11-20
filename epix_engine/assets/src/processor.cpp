@@ -521,7 +521,7 @@ STDEXEC::task<std::expected<ProcessResult, ProcessError>> AssetProcessor::proces
     {
         auto source_meta_bytes = co_await reader.read_meta_bytes(path);
         if (source_meta_bytes) {
-            auto decoded = processor->deserialize_meta(*source_meta_bytes);
+            auto decoded = processor->deserialize_meta(*source_meta_bytes, get_server());
             if (!decoded) {
                 co_return std::unexpected(ProcessError{process_errors::DeserializeMetaError{std::move(decoded.error())}});
             }

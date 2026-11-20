@@ -18,6 +18,7 @@ module;
 #include <functional>
 #include <future>
 #include <istream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>

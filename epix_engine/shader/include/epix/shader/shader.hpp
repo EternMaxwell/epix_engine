@@ -79,10 +79,30 @@ public:
     bool operator==(const ShaderSpecialization&) const = default;
 
 private:
+    friend zpp::bits::access;
+
     ShaderSpecialization(Kind kind, std::string text) : kind_(kind), text_(std::move(text)) {}
 
     template <std::integral T>
     static std::string integral_literal(T input);
+
+    template <typename Archive>
+        requires (std::remove_cvref_t<Archive>::kind() == zpp::bits::kind::out)
+    friend zpp::bits::errc serialize(Archive& archive, const ShaderSpecialization& self) {
+        return archive(static_cast<std::uint8_t>(self.kind_), self.text_);
+    }
+
+    template <typename Archive>
+        requires (std::remove_cvref_t<Archive>::kind() == zpp::bits::kind::in)
+    friend zpp::bits::errc serialize(Archive& archive, ShaderSpecialization& self) {
+        std::uint8_t raw_kind = 0;
+        std::string text;
+        if (auto err = archive(raw_kind, text); zpp::bits::failure(err)) return err;
+        if (raw_kind > static_cast<std::uint8_t>(Kind::Value)) return std::errc::invalid_argument;
+        self.kind_ = static_cast<Kind>(raw_kind);
+        self.text_ = std::move(text);
+        return {};
+    }
 
     Kind kind_ = Kind::Define;
     std::string text_ = "true";
@@ -378,6 +398,8 @@ EPIX_EXPORT struct ShaderSpecializations {
     bool operator==(const ShaderSpecializations&) const = default;
 
 private:
+    friend struct epix::assets::meta_access;
+
     // A weak handle is an asset id. Storing only the id cannot extend lifetime.
     using Owner = std::optional<assets::UntypedAssetId>;
     struct EntryContext {
@@ -392,6 +414,13 @@ private:
             return owner ^ (name + 0x9e3779b9u + (owner << 6) + (owner >> 2));
         }
     };
+
+    EPIX_API static zpp::bits::errc serialize(assets::MetaArchiveOut& archive,
+                                              const ShaderSpecializations& self,
+                                              const assets::AssetServer& asset_server);
+    EPIX_API static zpp::bits::errc serialize(assets::MetaArchiveIn& archive,
+                                              ShaderSpecializations& self,
+                                              const assets::AssetServer& asset_server);
 
     std::unordered_map<Owner, Parameters> modules_;
     std::unordered_map<EntryContext, Parameters, EntryContextHash> entries_;

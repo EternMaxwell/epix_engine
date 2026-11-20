@@ -603,7 +603,7 @@ EPIX_EXPORT struct ErasedAssetLoader {
      *  Returns an error string on failure; use default_meta() when bytes are unavailable.
      *  Matches bevy_asset's ErasedAssetLoader::deserialize_meta. */
     virtual std::expected<std::unique_ptr<AssetMetaDyn>, std::string> deserialize_meta(
-        std::span<const std::byte> bytes) const                                                                  = 0;
+        std::span<const std::byte> bytes, const AssetServer& asset_server) const                                  = 0;
     virtual STDEXEC::task<std::expected<ErasedLoadedAsset, std::exception_ptr>> load(Reader& reader,
                                                                                      const Settings& settings,
                                                                                      LoadContext& context) const = 0;
@@ -629,8 +629,8 @@ struct ErasedAssetLoaderImpl : T, ErasedAssetLoader {
         return m;
     }
     std::expected<std::unique_ptr<AssetMetaDyn>, std::string> deserialize_meta(
-        std::span<const std::byte> bytes) const override {
-        auto result = deserialize_asset_meta<typename T::Settings, EmptySettings>(bytes);
+        std::span<const std::byte> bytes, const AssetServer& asset_server) const override {
+        auto result = deserialize_asset_meta<typename T::Settings, EmptySettings>(bytes, asset_server);
         if (!result) {
             return std::unexpected(std::make_error_code(result.error()).message());
         }

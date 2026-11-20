@@ -9,6 +9,9 @@
 #include <string>
 #include <tuple>
 #include <typeinfo>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <variant>
 #include <vector>
 #endif
@@ -468,7 +471,7 @@ TEST(SerializeAssetMeta, RoundTrip_EmptySettings) {
     auto bytes = serialize_asset_meta(meta, metadata_server());
     ASSERT_TRUE(bytes.has_value());
 
-    auto result = deserialize_asset_meta<EmptySettings, EmptySettings>(*bytes);
+    auto result = deserialize_asset_meta<EmptySettings, EmptySettings>(*bytes, metadata_server());
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(result->loader, "TestLoader");
     EXPECT_EQ(result->action, AssetActionType::Load);
@@ -489,7 +492,7 @@ TEST(SerializeAssetMeta, RoundTrip_WithSettings) {
     auto bytes = serialize_asset_meta(meta, metadata_server());
     ASSERT_TRUE(bytes.has_value());
 
-    auto result = deserialize_asset_meta<SerLoadSettings, SerProcSettings>(*bytes);
+    auto result = deserialize_asset_meta<SerLoadSettings, SerProcSettings>(*bytes, metadata_server());
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(result->loader, "MyLoader");
     EXPECT_EQ(result->action, AssetActionType::Load);
@@ -521,7 +524,7 @@ TEST(SerializeAssetMeta, RoundTrip_WithProcessedInfo) {
     auto bytes = serialize_asset_meta(meta, metadata_server());
     ASSERT_TRUE(bytes.has_value());
 
-    auto result = deserialize_asset_meta<SerLoadSettings, SerProcSettings>(*bytes);
+    auto result = deserialize_asset_meta<SerLoadSettings, SerProcSettings>(*bytes, metadata_server());
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(result->action, AssetActionType::Process);
     EXPECT_EQ(result->processor, "MyProc");
@@ -698,7 +701,7 @@ TEST(AssetMetaDyn, SerializeBytes_RoundTrip_ThroughDynamic) {
     ASSERT_FALSE(bytes->empty());
 
     auto result = deserialize_asset_meta<SerLoadSettings, SerProcSettings>(
-        std::span<const std::byte>(*bytes));
+        std::span<const std::byte>(*bytes), metadata_server());
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(result->loader, "DynLoader");
     EXPECT_EQ(result->loader_settings_storage.value.quality, 33);
@@ -716,7 +719,7 @@ TEST(AssetMetaDyn, SerializeBytes_ProcessedInfoPreserved) {
     auto bytes = meta.serialize_bytes(metadata_server());
     ASSERT_TRUE(bytes.has_value());
     auto result = deserialize_asset_meta<TestLoaderSettings, TestProcessSettings>(
-        std::span<const std::byte>(*bytes));
+        std::span<const std::byte>(*bytes), metadata_server());
     ASSERT_TRUE(result.has_value());
     ASSERT_TRUE(result->processed.has_value());
     EXPECT_TRUE(result->processed->hash == h);
@@ -808,3 +811,243 @@ TEST(DeserializeProcessedInfo, EmptyBytes_Fails) {
 // These are pub(crate) equivalents; tested indirectly through the processor
 // pipeline in processor_embedded_tests. No direct unit tests here.
 // ===========================================================================
+
+namespace {
+
+struct ContextualPathRef {
+    std::optional<UntypedAssetId> id;
+    std::string note;
+    bool fail_on_write = false;
+
+    bool operator==(const ContextualPathRef&) const = default;
+
+    static zpp::bits::errc serialize(MetaArchiveOut& archive, const ContextualPathRef& self,
+                                     const AssetServer& server) {
+        if (self.fail_on_write) return std::errc::invalid_argument;
+        std::optional<std::string> path_str;
+        if (self.id.has_value()) {
+            auto path = server.get_path(*self.id);
+            if (!path.has_value() || path->path.empty()) return std::errc::invalid_argument;
+            path_str = path->string();
+        }
+        return archive(path_str, self.note);
+    }
+
+    static zpp::bits::errc serialize(MetaArchiveIn& archive, ContextualPathRef& self, const AssetServer& server) {
+        std::optional<std::string> path_str;
+        std::string note;
+        if (auto err = archive(path_str, note); zpp::bits::failure(err)) return err;
+        std::optional<UntypedAssetId> resolved;
+        if (path_str.has_value()) {
+            if (path_str->empty()) return std::errc::invalid_argument;
+            auto handle = server.get_or_create_path_handle<std::string>(AssetPath(*path_str), std::nullopt);
+            resolved    = UntypedAssetId(handle.id());
+        }
+        self.id            = resolved;
+        self.note          = std::move(note);
+        self.fail_on_write = false;
+        return {};
+    }
+};
+
+struct ContextualKey {
+    std::optional<UntypedAssetId> id;
+    bool operator==(const ContextualKey&) const = default;
+
+private:
+    friend struct epix::assets::meta_access;
+
+    static zpp::bits::errc serialize(MetaArchiveOut& archive, const ContextualKey& self, const AssetServer& server) {
+        std::optional<std::string> path_str;
+        if (self.id.has_value()) {
+            auto path = server.get_path(*self.id);
+            if (!path.has_value()) return std::errc::invalid_argument;
+            path_str = path->string();
+        }
+        return archive(path_str);
+    }
+
+    static zpp::bits::errc serialize(MetaArchiveIn& archive, ContextualKey& self, const AssetServer& server) {
+        std::optional<std::string> path_str;
+        if (auto err = archive(path_str); zpp::bits::failure(err)) return err;
+        if (!path_str.has_value()) {
+            self.id = std::nullopt;
+            return {};
+        }
+        auto handle = server.get_or_create_path_handle<std::string>(AssetPath(*path_str), std::nullopt);
+        self.id     = UntypedAssetId(handle.id());
+        return {};
+    }
+};
+
+struct ContextualKeyHash {
+    std::size_t operator()(const ContextualKey& key) const noexcept {
+        return std::hash<std::optional<UntypedAssetId>>{}(key.id);
+    }
+};
+
+struct ContextualMembersWrapper {
+private:
+    friend zpp::bits::access;
+    using serialize = zpp::bits::members<5>;
+
+public:
+    ContextualPathRef target;
+    std::array<ContextualPathRef, 2> fixed_pair{};
+    std::optional<ContextualPathRef> maybe_present;
+    std::optional<ContextualPathRef> maybe_empty;
+    int version = 1;
+    bool operator==(const ContextualMembersWrapper&) const = default;
+};
+
+struct ComplexContextualSettings {
+    std::vector<ContextualPathRef> list;
+    std::unordered_map<std::string, ContextualPathRef> named;
+    std::unordered_set<ContextualKey, ContextualKeyHash> keys;
+    std::pair<std::string, ContextualPathRef> tuple_pair;
+    std::variant<int, ContextualPathRef> choice = 0;
+    ContextualMembersWrapper members_wrapper;
+    EmptySettings tag{};
+
+    bool operator==(const ComplexContextualSettings& other) const {
+        return list == other.list && named == other.named && keys == other.keys &&
+               tuple_pair == other.tuple_pair && choice == other.choice &&
+               members_wrapper == other.members_wrapper;
+    }
+};
+
+struct UnserializableNoHook {
+    UnserializableNoHook() = delete;
+};
+struct AggregateWithRef {
+    int& ref;
+};
+struct AggregateWithPtr {
+    int* ptr = nullptr;
+};
+struct EmptyNonDefault {
+    EmptyNonDefault() = delete;
+};
+
+static_assert(is_settings<ContextualPathRef>);
+static_assert(is_settings<ContextualKey>);
+static_assert(is_settings<ContextualMembersWrapper>);
+static_assert(is_settings<ComplexContextualSettings>);
+static_assert(!is_settings<int*>);
+static_assert(!is_settings<UnserializableNoHook>);
+static_assert(!is_settings<AggregateWithRef>);
+static_assert(!is_settings<AggregateWithPtr>);
+static_assert(!is_settings<EmptyNonDefault>);
+
+}  // namespace
+
+TEST(ContextualAssetMeta, RoundTripsNestedAggregatesAndContainersAcrossServers) {
+    auto sources_a = std::make_shared<AssetSources>();
+    AssetServer server_a(sources_a);
+    Assets<std::string> assets_a;
+    server_a.register_asset(assets_a);
+
+    auto sources_b = std::make_shared<AssetSources>();
+    AssetServer server_b(sources_b);
+    Assets<std::string> assets_b;
+    server_b.register_asset(assets_b);
+
+    const auto h1_a = server_a.get_or_create_path_handle<std::string>(AssetPath("cfg/one.txt"), std::nullopt);
+    const auto h2_a = server_a.get_or_create_path_handle<std::string>(AssetPath("cfg/two.txt"), std::nullopt);
+    const auto h1_b = server_b.get_or_create_path_handle<std::string>(AssetPath("cfg/one.txt"), std::nullopt);
+    const auto h2_b = server_b.get_or_create_path_handle<std::string>(AssetPath("cfg/two.txt"), std::nullopt);
+
+    auto make_settings = [&](const Handle<std::string>& a, const Handle<std::string>& b) {
+        ComplexContextualSettings s;
+        s.list          = {ContextualPathRef{UntypedAssetId(a.id()), "v0"}, ContextualPathRef{std::nullopt, "v1"}};
+        s.named.emplace("alpha", ContextualPathRef{UntypedAssetId(a.id()), "m0"});
+        s.named.emplace("beta", ContextualPathRef{UntypedAssetId(b.id()), "m1"});
+        s.keys.insert(ContextualKey{UntypedAssetId(a.id())});
+        s.keys.insert(ContextualKey{std::nullopt});
+        s.tuple_pair                    = {"tup", ContextualPathRef{UntypedAssetId(b.id()), "t"}};
+        s.choice                        = ContextualPathRef{UntypedAssetId(a.id()), "var"};
+        s.members_wrapper.target        = ContextualPathRef{UntypedAssetId(b.id()), "mem"};
+        s.members_wrapper.fixed_pair    = {ContextualPathRef{UntypedAssetId(a.id()), "f0"},
+                                           ContextualPathRef{UntypedAssetId(b.id()), "f1"}};
+        s.members_wrapper.maybe_present = ContextualPathRef{UntypedAssetId(a.id()), "opt"};
+        s.members_wrapper.maybe_empty   = std::nullopt;
+        s.members_wrapper.version       = 9;
+        return s;
+    };
+
+    AssetMeta<ComplexContextualSettings, std::vector<ContextualPathRef>> meta_a;
+    meta_a.action                              = AssetActionType::Process;
+    meta_a.processor                           = "ContextualProc";
+    meta_a.loader_settings_storage.value       = make_settings(h1_a, h2_a);
+    meta_a.processor_settings_storage.value    = {ContextualPathRef{UntypedAssetId(h1_a.id()), "proc"}};
+
+    const auto bytes = serialize_asset_meta(meta_a, server_a);
+    ASSERT_TRUE(bytes.has_value());
+
+    const auto decoded_b =
+        deserialize_asset_meta<ComplexContextualSettings, std::vector<ContextualPathRef>>(*bytes, server_b);
+    ASSERT_TRUE(decoded_b.has_value());
+    EXPECT_EQ(decoded_b->action, AssetActionType::Process);
+    EXPECT_EQ(decoded_b->processor, "ContextualProc");
+    EXPECT_EQ(decoded_b->loader_settings_storage.value, make_settings(h1_b, h2_b));
+    EXPECT_EQ(decoded_b->processor_settings_storage.value,
+              (std::vector<ContextualPathRef>{ContextualPathRef{UntypedAssetId(h1_b.id()), "proc"}}));
+
+    // Also verify alternate variant branch (int) & invalid inputs.
+    meta_a.loader_settings_storage.value.choice = 42;
+    const auto int_alt_bytes = serialize_asset_meta(meta_a, server_a);
+    ASSERT_TRUE(int_alt_bytes.has_value());
+    const auto int_alt_decoded =
+        deserialize_asset_meta<ComplexContextualSettings, std::vector<ContextualPathRef>>(*int_alt_bytes, server_b);
+    ASSERT_TRUE(int_alt_decoded.has_value());
+    EXPECT_EQ(std::get<int>(int_alt_decoded->loader_settings_storage.value.choice), 42);
+
+    meta_a.loader_settings_storage.value.members_wrapper.maybe_present->fail_on_write = true;
+    const auto bad_encode = serialize_asset_meta(meta_a, server_a);
+    ASSERT_FALSE(bad_encode.has_value());
+    EXPECT_EQ(bad_encode.error(), std::errc::invalid_argument);
+
+    const auto truncated = std::span<const std::byte>(bytes->data(), bytes->size() / 2);
+    EXPECT_FALSE((deserialize_asset_meta<ComplexContextualSettings, std::vector<ContextualPathRef>>(truncated, server_b))
+                     .has_value());
+}
+
+TEST(ContextualAssetMeta, RetainsReservedHandlesAcrossMetaLifetime) {
+    auto sources = std::make_shared<AssetSources>();
+    AssetServer server(sources);
+    Assets<std::string> assets;
+    server.register_asset(assets);
+
+    std::vector<std::byte> encoded;
+    {
+        auto h = server.get_or_create_path_handle<std::string>(AssetPath("ctx/retained.txt"), std::nullopt);
+        AssetMeta<ContextualPathRef, EmptySettings> meta;
+        meta.action                        = AssetActionType::Load;
+        meta.loader                        = "TextLoader";
+        meta.loader_settings_storage.value = ContextualPathRef{UntypedAssetId(h.id()), "keep"};
+        auto bytes = serialize_asset_meta(meta, server);
+        ASSERT_TRUE(bytes.has_value());
+        encoded = std::move(*bytes);
+    }
+    // Initial reserving handle is dropped cleanly before decode.
+    assets.handle_events_manual(&server);
+    EXPECT_FALSE(server.get_path_id(AssetPath("ctx/retained.txt")).has_value());
+
+    std::optional<UntypedAssetId> retained_id;
+    {
+        auto decoded = deserialize_asset_meta<ContextualPathRef, EmptySettings>(encoded, server);
+        ASSERT_TRUE(decoded.has_value());
+        auto dyn = std::make_unique<AssetMeta<ContextualPathRef, EmptySettings>>(std::move(*decoded));
+        retained_id = dyn->loader_settings()->cast<ContextualPathRef>().id;
+        ASSERT_TRUE(retained_id.has_value());
+
+        // Even though ContextualPathRef holds only a weak UntypedAssetId, AssetMeta keeps the reservation alive.
+        assets.handle_events_manual(&server);
+        EXPECT_TRUE(server.get_path(*retained_id).has_value());
+        EXPECT_EQ(server.get_path_id(AssetPath("ctx/retained.txt")), retained_id);
+    }
+    // Dropping AssetMeta releases the retained handle so cleanup removes the unowned path reservation.
+    assets.handle_events_manual(&server);
+    EXPECT_FALSE(server.get_path(*retained_id).has_value());
+    EXPECT_FALSE(server.get_path_id(AssetPath("ctx/retained.txt")).has_value());
+}

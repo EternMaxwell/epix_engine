@@ -5,6 +5,7 @@
 #include <zpp_bits.h>
 
 #include <array>
+#include <concepts>
 #include <cstdint>
 #include <cstring>
 #include <epix/common.hpp>
@@ -12,13 +13,17 @@
 #include <expected>
 #include <functional>
 #include <istream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
 #include <stdexec/execution.hpp>
 #include <string>
 #include <string_view>
+#include <tuple>
+#include <type_traits>
 #include <unordered_set>
+#include <utility>
 #include <variant>
 #include <vector>
 #endif
@@ -146,21 +151,382 @@ EPIX_EXPORT struct Settings {
  *  zpp::bits natively handles empty types via its `empty` concept (std::is_empty_v). */
 EPIX_EXPORT struct EmptySettings {};
 
-/** @brief Concept satisfied by any type that zpp::bits can serialize:
- *  - types with an explicit serialize hook (has_serialize)
- *  - containers (std::vector, std::string, std::map, -
- *  - tuple-like types
- *  - std::variant, std::optional
- *  - empty types (std::is_empty_v - includes EmptySettings)
+EPIX_EXPORT class MetaArchiveOut;
+EPIX_EXPORT class MetaArchiveIn;
+
+/** @brief Access helper allowing settings types to declare a private contextual
+ *  `serialize(archive, value, asset_server)` hook without exposing internals. */
+EPIX_EXPORT struct meta_access {
+    template <typename T>
+    static consteval bool has_contextual_serialize() {
+        using U = std::remove_cvref_t<T>;
+        return requires(MetaArchiveOut& out, MetaArchiveIn& in, const U& cref, U& ref, const AssetServer& server) {
+            { U::serialize(out, cref, server) } -> std::convertible_to<zpp::bits::errc>;
+            { U::serialize(in, ref, server) } -> std::convertible_to<zpp::bits::errc>;
+        };
+    }
+
+    template <typename Archive, typename T>
+    static zpp::bits::errc serialize(Archive& archive, T&& value, const AssetServer& server) {
+        return std::remove_cvref_t<T>::serialize(archive, std::forward<T>(value), server);
+    }
+};
+
+namespace detail {
+
+struct EPIX_API MetaHandleRetentionScope {
+    MetaHandleRetentionScope(const AssetServer& server, std::vector<std::shared_ptr<void>>& handles) noexcept;
+    ~MetaHandleRetentionScope();
+    MetaHandleRetentionScope(const MetaHandleRetentionScope&)            = delete;
+    MetaHandleRetentionScope& operator=(const MetaHandleRetentionScope&) = delete;
+
+    static void record(const void* server_data, std::shared_ptr<void> strong_handle);
+
+   private:
+    const void* m_server_data                     = nullptr;
+    std::vector<std::shared_ptr<void>>* m_handles = nullptr;
+    MetaHandleRetentionScope* m_prev              = nullptr;
+};
+
+}  // namespace detail
+
+/** @brief Context-aware output archive used while encoding `.meta` settings. */
+EPIX_EXPORT class MetaArchiveOut {
+   public:
+    explicit MetaArchiveOut(zpp::bits::out<std::vector<std::byte>>& out, const AssetServer& server) noexcept
+        : m_out(&out), m_server(&server) {}
+
+    static constexpr auto kind() noexcept { return zpp::bits::kind::out; }
+
+    template <typename... Items>
+    zpp::bits::errc operator()(Items&&... items);
+
+   private:
+    template <typename T>
+    zpp::bits::errc write_one(const T& item);
+
+    template <typename Tuple, std::size_t... Is>
+    zpp::bits::errc write_tuple(const Tuple& tup, std::index_sequence<Is...>);
+
+    zpp::bits::out<std::vector<std::byte>>* m_out = nullptr;
+    const AssetServer* m_server                   = nullptr;
+};
+
+/** @brief Context-aware input archive used while decoding `.meta` settings. */
+EPIX_EXPORT class MetaArchiveIn {
+   public:
+    explicit MetaArchiveIn(zpp::bits::in<std::span<const std::byte>>& in, const AssetServer& server) noexcept
+        : m_in(&in), m_server(&server) {}
+
+    static constexpr auto kind() noexcept { return zpp::bits::kind::in; }
+
+    template <typename... Items>
+    zpp::bits::errc operator()(Items&... items);
+
+   private:
+    template <typename T>
+    zpp::bits::errc read_one(T& item);
+
+    template <typename Tuple, std::size_t... Is>
+    zpp::bits::errc read_tuple(Tuple& tup, std::index_sequence<Is...>);
+
+    template <typename Variant, std::size_t... Is>
+    zpp::bits::errc read_variant_alt(Variant& var, std::size_t index, std::index_sequence<Is...>);
+
+    zpp::bits::in<std::span<const std::byte>>* m_in = nullptr;
+    const AssetServer* m_server                     = nullptr;
+};
+
+namespace detail {
+
+template <typename T>
+consteval bool is_meta_serializable();
+
+template <typename T>
+consteval bool needs_meta_context();
+
+template <typename Tuple, std::size_t... Is>
+consteval bool tuple_is_meta_serializable(std::index_sequence<Is...>) {
+    return (is_meta_serializable<std::tuple_element_t<Is, Tuple>>() && ...);
+}
+
+template <typename Tuple, std::size_t... Is>
+consteval bool tuple_needs_meta_context(std::index_sequence<Is...>) {
+    return (needs_meta_context<std::tuple_element_t<Is, Tuple>>() || ...);
+}
+
+template <typename T>
+struct variant_meta_traits {
+    static constexpr bool serializable  = false;
+    static constexpr bool needs_context = false;
+};
+
+template <template <typename...> typename Variant, typename... Ts>
+struct variant_meta_traits<Variant<Ts...>> {
+    static constexpr bool serializable  = (is_meta_serializable<Ts>() && ...);
+    static constexpr bool needs_context = (needs_meta_context<Ts>() || ...);
+};
+
+template <typename T>
+consteval bool is_meta_serializable() {
+    using U = std::remove_cvref_t<T>;
+    if constexpr (std::is_reference_v<T> || std::is_pointer_v<U> || std::is_member_pointer_v<U> ||
+                  std::is_function_v<U> || std::is_void_v<U>) {
+        return false;
+    } else if constexpr (meta_access::has_contextual_serialize<U>()) {
+        return true;
+    } else if constexpr (zpp::bits::concepts::has_explicit_serialize<U> || zpp::bits::concepts::by_protocol<U>) {
+        return true;
+    } else if constexpr (zpp::bits::concepts::empty<U>) {
+        return true;
+    } else if constexpr (std::is_fundamental_v<U> || std::is_enum_v<U> || zpp::bits::concepts::byte_serializable<U>) {
+        return true;
+    } else if constexpr (zpp::bits::concepts::optional<U>) {
+        using Value = std::remove_cvref_t<decltype(*std::declval<U&>())>;
+        return is_meta_serializable<Value>();
+    } else if constexpr (zpp::bits::concepts::associative_container<U>) {
+        if constexpr (requires { typename U::mapped_type; }) {
+            return is_meta_serializable<typename U::key_type>() && is_meta_serializable<typename U::mapped_type>();
+        } else {
+            return is_meta_serializable<typename U::value_type>();
+        }
+    } else if constexpr (zpp::bits::concepts::container<U>) {
+        return is_meta_serializable<typename U::value_type>();
+    } else if constexpr (zpp::bits::concepts::tuple<U>) {
+        return tuple_is_meta_serializable<U>(std::make_index_sequence<std::tuple_size_v<U>>{});
+    } else if constexpr (zpp::bits::concepts::variant<U>) {
+        return variant_meta_traits<U>::serializable;
+    } else if constexpr (zpp::bits::concepts::has_serialize<U> ||
+                         (zpp::bits::concepts::unspecialized<U> && std::is_aggregate_v<U>)) {
+        if constexpr (requires {
+                          zpp::bits::access::visit_members_types<U>([]<typename... Ms>() {
+                              return std::bool_constant<(is_meta_serializable<Ms>() && ...)>{};
+                          });
+                      }) {
+            return decltype(zpp::bits::access::visit_members_types<U>([]<typename... Ms>() {
+                return std::bool_constant<(is_meta_serializable<Ms>() && ...)>{};
+            }))::value;
+        } else {
+            return zpp::bits::concepts::has_serialize<U>;
+        }
+    } else {
+        return false;
+    }
+}
+
+template <typename T>
+consteval bool needs_meta_context() {
+    using U = std::remove_cvref_t<T>;
+    if constexpr (meta_access::has_contextual_serialize<U>()) {
+        return true;
+    } else if constexpr (zpp::bits::concepts::has_explicit_serialize<U> || zpp::bits::concepts::by_protocol<U> ||
+                         zpp::bits::concepts::empty<U> || std::is_fundamental_v<U> || std::is_enum_v<U> ||
+                         zpp::bits::concepts::byte_serializable<U>) {
+        return false;
+    } else if constexpr (zpp::bits::concepts::optional<U>) {
+        using Value = std::remove_cvref_t<decltype(*std::declval<U&>())>;
+        return needs_meta_context<Value>();
+    } else if constexpr (zpp::bits::concepts::associative_container<U>) {
+        if constexpr (requires { typename U::mapped_type; }) {
+            return needs_meta_context<typename U::key_type>() || needs_meta_context<typename U::mapped_type>();
+        } else {
+            return needs_meta_context<typename U::value_type>();
+        }
+    } else if constexpr (zpp::bits::concepts::container<U>) {
+        return needs_meta_context<typename U::value_type>();
+    } else if constexpr (zpp::bits::concepts::tuple<U>) {
+        return tuple_needs_meta_context<U>(std::make_index_sequence<std::tuple_size_v<U>>{});
+    } else if constexpr (zpp::bits::concepts::variant<U>) {
+        return variant_meta_traits<U>::needs_context;
+    } else if constexpr (zpp::bits::concepts::has_serialize<U> ||
+                         (zpp::bits::concepts::unspecialized<U> && std::is_aggregate_v<U>)) {
+        if constexpr (requires {
+                          zpp::bits::access::visit_members_types<U>([]<typename... Ms>() {
+                              return std::bool_constant<(needs_meta_context<Ms>() || ...)>{};
+                          });
+                      }) {
+            return decltype(zpp::bits::access::visit_members_types<U>([]<typename... Ms>() {
+                return std::bool_constant<(needs_meta_context<Ms>() || ...)>{};
+            }))::value;
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+}
+
+}  // namespace detail
+
+template <typename... Items>
+zpp::bits::errc MetaArchiveOut::operator()(Items&&... items) {
+    zpp::bits::errc err{};
+    (void)((zpp::bits::failure(err = write_one(items))) || ...);
+    return err;
+}
+
+template <typename Tuple, std::size_t... Is>
+zpp::bits::errc MetaArchiveOut::write_tuple(const Tuple& tup, std::index_sequence<Is...>) {
+    return (*this)(std::get<Is>(tup)...);
+}
+
+template <typename T>
+zpp::bits::errc MetaArchiveOut::write_one(const T& item) {
+    using U = std::remove_cvref_t<T>;
+    if constexpr (!detail::needs_meta_context<U>()) {
+        return (*m_out)(item);
+    } else if constexpr (meta_access::has_contextual_serialize<U>()) {
+        return meta_access::serialize(*this, item, *m_server);
+    } else if constexpr (zpp::bits::concepts::optional<U>) {
+        if (!item.has_value()) return (*m_out)(std::byte{0});
+        return (*this)(std::byte{1}, *item);
+    } else if constexpr (zpp::bits::concepts::associative_container<U>) {
+        if (item.size() > (std::numeric_limits<zpp::bits::default_size_type>::max)()) {
+            return std::errc::value_too_large;
+        }
+        const auto count = static_cast<zpp::bits::default_size_type>(item.size());
+        if (auto err = (*m_out)(count); zpp::bits::failure(err)) return err;
+        for (const auto& entry : item) {
+            if constexpr (requires { typename U::mapped_type; }) {
+                if (auto err = (*this)(entry.first, entry.second); zpp::bits::failure(err)) return err;
+            } else {
+                if (auto err = (*this)(entry); zpp::bits::failure(err)) return err;
+            }
+        }
+        return {};
+    } else if constexpr (zpp::bits::concepts::container<U>) {
+        if constexpr (requires(U c) { c.resize(1); }) {
+            if (item.size() > (std::numeric_limits<zpp::bits::default_size_type>::max)()) {
+                return std::errc::value_too_large;
+            }
+            const auto count = static_cast<zpp::bits::default_size_type>(item.size());
+            if (auto err = (*m_out)(count); zpp::bits::failure(err)) return err;
+        }
+        for (const auto& elem : item) {
+            if (auto err = (*this)(elem); zpp::bits::failure(err)) return err;
+        }
+        return {};
+    } else if constexpr (zpp::bits::concepts::tuple<U>) {
+        return write_tuple(item, std::make_index_sequence<std::tuple_size_v<U>>{});
+    } else if constexpr (zpp::bits::concepts::variant<U>) {
+        const auto index = item.index();
+        if (index == std::variant_npos) return std::errc::invalid_argument;
+        if (auto err = (*m_out)(zpp::bits::traits::variant<U>::id(index)); zpp::bits::failure(err)) return err;
+        return std::visit([this](const auto& alt) { return (*this)(alt); }, item);
+    } else {
+        return zpp::bits::access::visit_members(
+            item, [this](const auto&... members) { return (*this)(members...); });
+    }
+}
+
+template <typename... Items>
+zpp::bits::errc MetaArchiveIn::operator()(Items&... items) {
+    zpp::bits::errc err{};
+    (void)((zpp::bits::failure(err = read_one(items))) || ...);
+    return err;
+}
+
+template <typename Tuple, std::size_t... Is>
+zpp::bits::errc MetaArchiveIn::read_tuple(Tuple& tup, std::index_sequence<Is...>) {
+    return (*this)(std::get<Is>(tup)...);
+}
+
+template <typename Variant, std::size_t... Is>
+zpp::bits::errc MetaArchiveIn::read_variant_alt(Variant& var, std::size_t index, std::index_sequence<Is...>) {
+    zpp::bits::errc err{};
+    auto try_alt = [&]<std::size_t I>() {
+        if (index != I) return false;
+        using Alt = std::variant_alternative_t<I, Variant>;
+        if (var.index() != I) var.template emplace<Alt>();
+        err = (*this)(*std::get_if<I>(&var));
+        return true;
+    };
+    (void)(try_alt.template operator()<Is>() || ...);
+    return err;
+}
+
+template <typename T>
+zpp::bits::errc MetaArchiveIn::read_one(T& item) {
+    using U = std::remove_cvref_t<T>;
+    if constexpr (!detail::needs_meta_context<U>()) {
+        return (*m_in)(item);
+    } else if constexpr (meta_access::has_contextual_serialize<U>()) {
+        return meta_access::serialize(*this, item, *m_server);
+    } else if constexpr (zpp::bits::concepts::optional<U>) {
+        using Value = std::remove_reference_t<decltype(*item)>;
+        std::byte has_value{};
+        if (auto err = (*m_in)(has_value); zpp::bits::failure(err)) return err;
+        if (!bool(has_value)) {
+            item = std::nullopt;
+            return {};
+        }
+        if constexpr (std::is_default_constructible_v<Value>) {
+            if (!item) item.emplace();
+            return (*this)(*item);
+        } else {
+            alignas(Value) std::byte storage[sizeof(Value)];
+            auto obj = zpp::bits::access::placement_new<Value>(std::addressof(storage));
+            zpp::bits::destructor_guard guard{*obj};
+            if (auto err = (*this)(*obj); zpp::bits::failure(err)) return err;
+            item = std::move(*obj);
+            return {};
+        }
+    } else if constexpr (zpp::bits::concepts::associative_container<U>) {
+        zpp::bits::default_size_type count = 0;
+        if (auto err = (*m_in)(count); zpp::bits::failure(err)) return err;
+        item.clear();
+        for (std::size_t i = 0; i < count; ++i) {
+            if constexpr (requires { typename U::mapped_type; }) {
+                std::pair<typename U::key_type, typename U::mapped_type> entry{};
+                if (auto err = (*this)(entry); zpp::bits::failure(err)) return err;
+                item.insert(std::move(entry));
+            } else {
+                typename U::value_type entry{};
+                if (auto err = (*this)(entry); zpp::bits::failure(err)) return err;
+                item.insert(std::move(entry));
+            }
+        }
+        return {};
+    } else if constexpr (zpp::bits::concepts::container<U>) {
+        if constexpr (requires(U c) { c.resize(1); }) {
+            zpp::bits::default_size_type count = 0;
+            if (auto err = (*m_in)(count); zpp::bits::failure(err)) return err;
+            item.clear();
+            for (std::size_t i = 0; i < count; ++i) {
+                typename U::value_type elem{};
+                if (auto err = (*this)(elem); zpp::bits::failure(err)) return err;
+                item.push_back(std::move(elem));
+            }
+            return {};
+        } else {
+            for (auto& elem : item) {
+                if (auto err = (*this)(elem); zpp::bits::failure(err)) return err;
+            }
+            return {};
+        }
+    } else if constexpr (zpp::bits::concepts::tuple<U>) {
+        return read_tuple(item, std::make_index_sequence<std::tuple_size_v<U>>{});
+    } else if constexpr (zpp::bits::concepts::variant<U>) {
+        typename zpp::bits::traits::variant<U>::id_type id{};
+        if (auto err = (*m_in)(id); zpp::bits::failure(err)) return err;
+        const auto index = zpp::bits::traits::variant<U>::index(id);
+        if (index >= std::variant_size_v<U>) return std::errc::bad_message;
+        return read_variant_alt(item, index, std::make_index_sequence<std::variant_size_v<U>>{});
+    } else {
+        return zpp::bits::access::visit_members(item, [this](auto&... members) { return (*this)(members...); });
+    }
+}
+
+/** @brief Concept satisfied by any type serializable into `.meta` bytes (either
+ *  directly via `zpp::bits` or contextually with `const AssetServer&` via `meta_access`):
+ *  - types with a contextual or `zpp::bits` serialize hook
+ *  - containers, tuple-like types, `std::variant`, `std::optional`, fixed arrays
+ *  - empty types (`std::is_empty_v`, including `EmptySettings`)
  *  - byte-serializable fundamentals/enums
- *  - unspecialized aggregates (struct with only serializable members)
+ *  - unspecialized aggregates / `members<N>` structs whose fields satisfy `is_settings`
  *  All must also be default-constructible. */
 EPIX_EXPORT template <typename T>
-concept is_settings =
-    std::is_default_constructible_v<T> &&
-    (zpp::bits::concepts::has_serialize<T> || zpp::bits::concepts::container<T> || zpp::bits::concepts::tuple<T> ||
-     zpp::bits::concepts::variant<T> || zpp::bits::concepts::optional<T> || zpp::bits::concepts::empty<T> ||
-     zpp::bits::concepts::byte_serializable<T> || (zpp::bits::concepts::unspecialized<T> && std::is_aggregate_v<T>));
+concept is_settings = std::is_default_constructible_v<T> && detail::is_meta_serializable<T>();
 
 /** @brief Engine-internal wrapper that makes any plain aggregate T a Settings subclass.
  *  Users define settings as plain aggregates (no inheritance required).
@@ -197,9 +563,29 @@ T& Settings::cast() {
     return result->get();
 }
 
+EPIX_EXPORT template <typename LoaderSettings, typename ProcessSettings = EmptySettings>
+struct AssetMeta;
+
+EPIX_EXPORT template <typename LS, typename PS>
+std::expected<AssetMeta<LS, PS>, std::errc> deserialize_asset_meta(std::span<const std::byte> bytes,
+                                                                   const AssetServer& asset_server);
+
 /** @brief Abstract base for type-erased asset metadata, analogous to bevy's AssetMetaDyn. */
 EPIX_EXPORT struct AssetMetaDyn {
-    virtual ~AssetMetaDyn() = default;
+   protected:
+    std::vector<std::shared_ptr<void>> m_retained_handles;
+
+    template <typename LS, typename PS>
+    friend std::expected<AssetMeta<LS, PS>, std::errc> deserialize_asset_meta(std::span<const std::byte> bytes,
+                                                                              const AssetServer& asset_server);
+
+   public:
+    AssetMetaDyn()                                   = default;
+    AssetMetaDyn(const AssetMetaDyn&)                = default;
+    AssetMetaDyn(AssetMetaDyn&&) noexcept            = default;
+    AssetMetaDyn& operator=(const AssetMetaDyn&)     = default;
+    AssetMetaDyn& operator=(AssetMetaDyn&&) noexcept = default;
+    virtual ~AssetMetaDyn()                          = default;
     /** @brief Get the loader name, if this meta specifies a Load action. */
     virtual std::optional<std::string_view> loader_name() const noexcept = 0;
     /** @brief Get the processor name, if this meta specifies a Process action. */
@@ -231,7 +617,7 @@ EPIX_EXPORT using MetaTransform = std::function<void(AssetMetaDyn&)>;
 /** @brief Concrete metadata for an asset, parameterised on loader and processor settings types.
  *  @tparam LoaderSettings  The aggregate settings type for the asset loader.
  *  @tparam ProcessSettings The aggregate settings type for the asset processor. */
-EPIX_EXPORT template <typename LoaderSettings, typename ProcessSettings = EmptySettings>
+EPIX_EXPORT template <typename LoaderSettings, typename ProcessSettings>
 struct AssetMeta : AssetMetaDyn {
     /** @brief Meta format version string. */
     std::string meta_format_version = std::string(META_FORMAT_VERSION);
@@ -338,31 +724,33 @@ EPIX_EXPORT inline std::expected<AssetMetaMinimal, std::errc> deserialize_meta_m
     return deserialize_meta_minimal(std::span<const std::byte>(bytes.data(), bytes.size()));
 }
 
-/** @brief Serialize a full AssetMeta<LS,PS> to a byte vector using zpp::bits.
- *  Fields are passed individually to avoid zpp_bits trying to reflect on
- *  AssetMeta (which has virtual methods - MSVC cannot handle that via pfr).
- *  Uses explicit vector+out construction to avoid the data_out() local-struct
- *  duplicate-COMDAT MSVC issue.
+/** @brief Serialize a full AssetMeta<LS,PS> to a byte vector.
  *  Pass the AssetServer that owns any asset references in the settings. */
 EPIX_EXPORT template <typename LS, typename PS>
 std::expected<std::vector<std::byte>, std::errc> serialize_asset_meta(const AssetMeta<LS, PS>& meta,
-                                                                     const AssetServer& /*asset_server*/) {
+                                                                     const AssetServer& asset_server) {
     std::vector<std::byte> data;
-    zpp::bits::out out{data};
+    zpp::bits::out<std::vector<std::byte>> raw_out{data};
+    MetaArchiveOut out{raw_out, asset_server};
     auto result = out(meta.meta_format_version, meta.processed, meta.action, meta.loader,
                       meta.loader_settings_storage.value, meta.processor, meta.processor_settings_storage.value);
-    if (zpp::bits::failure(result)) return std::unexpected(result);
+    if (zpp::bits::failure(result)) return std::unexpected(static_cast<std::errc>(result));
+    data.resize(raw_out.position());
     return data;
 }
 
-/** @brief Deserialize a full AssetMeta<LS,PS> from a byte span using zpp::bits. */
+/** @brief Deserialize a full AssetMeta<LS,PS> from a byte span.
+ *  Pass the AssetServer used to resolve persisted asset references in the settings. */
 EPIX_EXPORT template <typename LS, typename PS>
-std::expected<AssetMeta<LS, PS>, std::errc> deserialize_asset_meta(std::span<const std::byte> bytes) {
+std::expected<AssetMeta<LS, PS>, std::errc> deserialize_asset_meta(std::span<const std::byte> bytes,
+                                                                   const AssetServer& asset_server) {
     AssetMeta<LS, PS> meta;
-    zpp::bits::in in(bytes);
+    detail::MetaHandleRetentionScope retention_scope(asset_server, meta.m_retained_handles);
+    zpp::bits::in<std::span<const std::byte>> raw_in(bytes);
+    MetaArchiveIn in{raw_in, asset_server};
     auto result = in(meta.meta_format_version, meta.processed, meta.action, meta.loader,
                      meta.loader_settings_storage.value, meta.processor, meta.processor_settings_storage.value);
-    if (zpp::bits::failure(result)) return std::unexpected(result);
+    if (zpp::bits::failure(result)) return std::unexpected(static_cast<std::errc>(result));
     return meta;
 }
 

@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -152,6 +153,80 @@ bool validate_utf8_bytes(const std::vector<uint8_t>& bytes, std::size_t& invalid
         i += seq;
     }
     return true;
+}
+
+std::expected<std::optional<epix::assets::AssetPath>, std::errc> resolve_owner_path(
+    const std::optional<epix::assets::UntypedAssetId>& owner, const epix::assets::AssetServer& asset_server) {
+    if (!owner.has_value()) return std::optional<epix::assets::AssetPath>{};
+    auto resolved = asset_server.get_path(*owner);
+    if (!resolved.has_value() || resolved->path.empty()) return std::unexpected(std::errc::invalid_argument);
+    return resolved;
+}
+
+zpp::bits::errc write_parameters(epix::assets::MetaArchiveOut& archive, const ShaderSpecializations::Parameters& params) {
+    std::vector<std::pair<std::string_view, const ShaderSpecialization*>> sorted;
+    sorted.reserve(params.size());
+    for (const auto& [name, value] : params) sorted.emplace_back(name, &value);
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    const auto count = static_cast<std::uint32_t>(sorted.size());
+    if (auto err = archive(count); zpp::bits::failure(err)) return err;
+    for (const auto& [name, value] : sorted) {
+        if (auto err = archive(std::string(name), *value); zpp::bits::failure(err)) return err;
+    }
+    return {};
+}
+
+zpp::bits::errc read_parameters(epix::assets::MetaArchiveIn& archive, ShaderSpecializations::Parameters& out_params) {
+    std::uint32_t count = 0;
+    if (auto err = archive(count); zpp::bits::failure(err)) return err;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        std::string name;
+        ShaderSpecialization value;
+        if (auto err = archive(name, value); zpp::bits::failure(err)) return err;
+        if (!out_params.try_emplace(std::move(name), std::move(value)).second) return std::errc::invalid_argument;
+    }
+    return {};
+}
+
+std::string normalize_path_string(std::string path);
+
+zpp::bits::errc write_owner_path(epix::assets::MetaArchiveOut& archive,
+                                 const std::optional<epix::assets::AssetPath>& owner) {
+    const bool has_owner = owner.has_value();
+    if (auto err = archive(has_owner); zpp::bits::failure(err)) return err;
+    if (!has_owner) return {};
+    std::optional<std::string> source;
+    if (!owner->source.is_default()) source = std::string(*owner->source.as_str());
+    return archive(source, normalize_path_string(owner->path.generic_string()), owner->label);
+}
+
+zpp::bits::errc read_owner_shader_id(epix::assets::MetaArchiveIn& archive,
+                                     const epix::assets::AssetServer& asset_server,
+                                     std::optional<epix::assets::UntypedAssetId>& out_owner) {
+    bool has_owner = false;
+    if (auto err = archive(has_owner); zpp::bits::failure(err)) return err;
+    if (!has_owner) {
+        out_owner = std::nullopt;
+        return {};
+    }
+    std::optional<std::string> source;
+    std::string path_str;
+    std::optional<std::string> label;
+    if (auto err = archive(source, path_str, label); zpp::bits::failure(err)) return err;
+    if (path_str.empty()) return std::errc::invalid_argument;
+    epix::assets::AssetSourceId source_id;
+    if (source.has_value()) source_id = epix::assets::AssetSourceId(std::move(*source));
+    epix::assets::AssetPath asset_path(std::move(source_id), std::filesystem::path(std::move(path_str)),
+                                       std::move(label));
+    if (asset_path.path.empty()) return std::errc::invalid_argument;
+    try {
+        auto handle = asset_server.get_or_create_path_handle<Shader>(asset_path, std::nullopt);
+        out_owner   = epix::assets::UntypedAssetId(handle.id());
+        return {};
+    } catch (...) {
+        return std::errc::invalid_argument;
+    }
 }
 
 std::string normalize_path_string(std::string path) {
@@ -746,6 +821,101 @@ std::pair<ShaderImport, std::vector<ShaderImport>> Shader::preprocess_slang(std:
 
     ShaderImport ip = import_path.value_or(ShaderImport::asset_path(path));
     return {std::move(ip), std::move(imports)};
+}
+
+// ─── ShaderSpecializations persistence ────────────────────────────────────
+zpp::bits::errc ShaderSpecializations::serialize(assets::MetaArchiveOut& archive,
+                                                 const ShaderSpecializations& self,
+                                                 const assets::AssetServer& asset_server) {
+    if (auto err = write_parameters(archive, self.defines); zpp::bits::failure(err)) return err;
+    if (auto err = write_parameters(archive, self.links); zpp::bits::failure(err)) return err;
+
+    struct ModuleEntry {
+        std::optional<assets::AssetPath> owner;
+        const Parameters* params = nullptr;
+    };
+    std::vector<ModuleEntry> sorted_modules;
+    sorted_modules.reserve(self.modules_.size());
+    for (const auto& [owner, params] : self.modules_) {
+        auto path = resolve_owner_path(owner, asset_server);
+        if (!path) return path.error();
+        sorted_modules.push_back({std::move(*path), &params});
+    }
+    std::sort(sorted_modules.begin(), sorted_modules.end(),
+              [](const ModuleEntry& a, const ModuleEntry& b) { return a.owner < b.owner; });
+    for (std::size_t i = 1; i < sorted_modules.size(); ++i) {
+        if (sorted_modules[i - 1].owner == sorted_modules[i].owner) return std::errc::invalid_argument;
+    }
+    if (auto err = archive(static_cast<std::uint32_t>(sorted_modules.size())); zpp::bits::failure(err)) return err;
+    for (const auto& group : sorted_modules) {
+        if (auto err = write_owner_path(archive, group.owner); zpp::bits::failure(err)) return err;
+        if (auto err = write_parameters(archive, *group.params); zpp::bits::failure(err)) return err;
+    }
+
+    struct EntryGroup {
+        std::optional<assets::AssetPath> owner;
+        const std::optional<std::string>* name = nullptr;
+        const Parameters* params               = nullptr;
+    };
+    std::vector<EntryGroup> sorted_entries;
+    sorted_entries.reserve(self.entries_.size());
+    for (const auto& [ctx, params] : self.entries_) {
+        auto path = resolve_owner_path(ctx.owner, asset_server);
+        if (!path) return path.error();
+        sorted_entries.push_back({std::move(*path), &ctx.name, &params});
+    }
+    std::sort(sorted_entries.begin(), sorted_entries.end(), [](const EntryGroup& a, const EntryGroup& b) {
+        return std::tie(a.owner, *a.name) < std::tie(b.owner, *b.name);
+    });
+    for (std::size_t i = 1; i < sorted_entries.size(); ++i) {
+        if (sorted_entries[i - 1].owner == sorted_entries[i].owner &&
+            *sorted_entries[i - 1].name == *sorted_entries[i].name) {
+            return std::errc::invalid_argument;
+        }
+    }
+    if (auto err = archive(static_cast<std::uint32_t>(sorted_entries.size())); zpp::bits::failure(err)) return err;
+    for (const auto& group : sorted_entries) {
+        if (auto err = write_owner_path(archive, group.owner); zpp::bits::failure(err)) return err;
+        if (auto err = archive(*group.name); zpp::bits::failure(err)) return err;
+        if (auto err = write_parameters(archive, *group.params); zpp::bits::failure(err)) return err;
+    }
+    return {};
+}
+
+zpp::bits::errc ShaderSpecializations::serialize(assets::MetaArchiveIn& archive,
+                                                 ShaderSpecializations& self,
+                                                 const assets::AssetServer& asset_server) {
+    ShaderSpecializations next;
+    if (auto err = read_parameters(archive, next.defines); zpp::bits::failure(err)) return err;
+    if (auto err = read_parameters(archive, next.links); zpp::bits::failure(err)) return err;
+
+    std::uint32_t module_count = 0;
+    if (auto err = archive(module_count); zpp::bits::failure(err)) return err;
+    for (std::uint32_t i = 0; i < module_count; ++i) {
+        Owner owner;
+        Parameters params;
+        if (auto err = read_owner_shader_id(archive, asset_server, owner); zpp::bits::failure(err)) return err;
+        if (auto err = read_parameters(archive, params); zpp::bits::failure(err)) return err;
+        if (!next.modules_.try_emplace(std::move(owner), std::move(params)).second) {
+            return std::errc::invalid_argument;
+        }
+    }
+
+    std::uint32_t entry_count = 0;
+    if (auto err = archive(entry_count); zpp::bits::failure(err)) return err;
+    for (std::uint32_t i = 0; i < entry_count; ++i) {
+        EntryContext ctx;
+        Parameters params;
+        if (auto err = read_owner_shader_id(archive, asset_server, ctx.owner); zpp::bits::failure(err)) return err;
+        if (auto err = archive(ctx.name); zpp::bits::failure(err)) return err;
+        if (auto err = read_parameters(archive, params); zpp::bits::failure(err)) return err;
+        if (!next.entries_.try_emplace(std::move(ctx), std::move(params)).second) {
+            return std::errc::invalid_argument;
+        }
+    }
+
+    self = std::move(next);
+    return {};
 }
 
 // ─── Shader constructors ───────────────────────────────────────────────────

@@ -418,7 +418,7 @@ STDEXEC::task<std::expected<AssetServer::MetaLoaderReader, AssetLoadError>> Asse
     // 5. Build meta from the loader.
     auto meta = [&]() -> std::expected<std::unique_ptr<AssetMetaDyn>, AssetLoadError> {
         if (stored_meta_bytes) {
-            auto dm = loader->deserialize_meta(*stored_meta_bytes);
+            auto dm = loader->deserialize_meta(*stored_meta_bytes, *this);
             if (dm) return std::move(*dm);
             return std::unexpected(AssetLoadError{load_error::DeserializeMeta{asset_path, std::string(dm.error())}});
         }
