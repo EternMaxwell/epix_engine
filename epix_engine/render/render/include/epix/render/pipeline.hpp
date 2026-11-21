@@ -10,6 +10,7 @@
 #include <epix/common.hpp>
 #include <epix/mesh/vertex_buffer_layout.hpp>
 #include <epix/shader.hpp>
+#include <functional>
 #include <optional>
 #include <ranges>
 #include <string>
@@ -65,8 +66,8 @@ EPIX_EXPORT struct ComputePipeline {
 EPIX_EXPORT struct VertexState {
     /** @brief Handle to the vertex shader. */
     assets::Handle<shader::Shader> shader;
-    /** @brief Per-stage shader definitions (Bevy VertexState::shader_defs). */
-    std::vector<shader::ShaderDefVal> shader_defs;
+    /** @brief Per-stage shader specialization configuration. */
+    shader::ShaderSpecializations specialization;
     /** @brief Optional entry-point function name (defaults to "vs_main"). */
     std::optional<std::string> entry_point;
     /** @brief Vertex buffer layouts describing attribute bindings (Bevy
@@ -79,11 +80,22 @@ EPIX_EXPORT struct VertexState {
         self.shader = std::move(shader);
         return std::forward<decltype(self)>(self);
     }
-    /** @brief Set the per-stage shader definitions (Bevy shader_defs). */
-    auto&& set_shader_defs(this auto&& self, std::ranges::range auto&& defs)
-        requires std::convertible_to<std::ranges::range_value_t<decltype(defs)>, shader::ShaderDefVal>
-    {
-        self.shader_defs = std::ranges::to<std::vector<shader::ShaderDefVal>>(std::forward<decltype(defs)>(defs));
+    /** @brief Replace the shader specialization configuration. */
+    auto&& set_specialization(this auto&& self, shader::ShaderSpecializations specialization) {
+        self.specialization = std::move(specialization);
+        return std::forward<decltype(self)>(self);
+    }
+    /** @brief Modify the shader specialization configuration in place via a callable. */
+    template <typename Fn>
+        requires (!std::convertible_to<Fn, shader::ShaderSpecializations> &&
+                  std::invocable<Fn, shader::ShaderSpecializations&>)
+    auto&& set_specialization(this auto&& self, Fn&& fn) {
+        std::invoke(std::forward<Fn>(fn), self.specialization);
+        return std::forward<decltype(self)>(self);
+    }
+    /** @brief Merge additional shader specialization settings into the current configuration. */
+    auto&& add_specialization(this auto&& self, shader::ShaderSpecializations specialization) {
+        self.specialization.merge(std::move(specialization));
         return std::forward<decltype(self)>(self);
     }
     /** @brief Set the vertex shader entry-point name. */
@@ -114,8 +126,8 @@ EPIX_EXPORT struct NoFragmentStateError {};
 
 EPIX_EXPORT struct FragmentState {
     assets::Handle<shader::Shader> shader;
-    /** @brief Per-stage shader definitions (Bevy FragmentState::shader_defs). */
-    std::vector<shader::ShaderDefVal> shader_defs;
+    /** @brief Per-stage shader specialization configuration. */
+    shader::ShaderSpecializations specialization;
     std::optional<std::string> entry_point;
     std::vector<wgpu::ColorTargetState> targets;
     /** @brief Set the fragment shader handle. */
@@ -123,11 +135,22 @@ EPIX_EXPORT struct FragmentState {
         self.shader = std::move(shader);
         return std::forward<decltype(self)>(self);
     }
-    /** @brief Set the per-stage shader definitions (Bevy shader_defs). */
-    auto&& set_shader_defs(this auto&& self, std::ranges::range auto&& defs)
-        requires std::convertible_to<std::ranges::range_value_t<decltype(defs)>, shader::ShaderDefVal>
-    {
-        self.shader_defs = std::ranges::to<std::vector<shader::ShaderDefVal>>(std::forward<decltype(defs)>(defs));
+    /** @brief Replace the shader specialization configuration. */
+    auto&& set_specialization(this auto&& self, shader::ShaderSpecializations specialization) {
+        self.specialization = std::move(specialization);
+        return std::forward<decltype(self)>(self);
+    }
+    /** @brief Modify the shader specialization configuration in place via a callable. */
+    template <typename Fn>
+        requires (!std::convertible_to<Fn, shader::ShaderSpecializations> &&
+                  std::invocable<Fn, shader::ShaderSpecializations&>)
+    auto&& set_specialization(this auto&& self, Fn&& fn) {
+        std::invoke(std::forward<Fn>(fn), self.specialization);
+        return std::forward<decltype(self)>(self);
+    }
+    /** @brief Merge additional shader specialization settings into the current configuration. */
+    auto&& add_specialization(this auto&& self, shader::ShaderSpecializations specialization) {
+        self.specialization.merge(std::move(specialization));
         return std::forward<decltype(self)>(self);
     }
     /** @brief Set the fragment shader entry-point name. */
@@ -228,9 +251,8 @@ EPIX_EXPORT struct ComputePipelineDescriptor {
     /** @brief Push constant ranges (Bevy ComputePipelineDescriptor::push_constant_ranges). */
     std::vector<PushConstantRange> push_constant_ranges;
     assets::Handle<shader::Shader> shader;
-    /** @brief Shader definitions for this pipeline (Bevy
-     * ComputePipelineDescriptor::shader_defs). */
-    std::vector<shader::ShaderDefVal> shader_defs;
+    /** @brief Shader specialization configuration for this pipeline. */
+    shader::ShaderSpecializations specialization;
     std::optional<std::string> entry_point;
 
     auto&& set_label(this auto&& self, std::string label) {
@@ -258,11 +280,22 @@ EPIX_EXPORT struct ComputePipelineDescriptor {
         self.shader = std::move(shader);
         return std::forward<decltype(self)>(self);
     }
-    /** @brief Set the shader definitions (Bevy shader_defs). */
-    auto&& set_shader_defs(this auto&& self, std::ranges::range auto&& defs)
-        requires std::convertible_to<std::ranges::range_value_t<decltype(defs)>, shader::ShaderDefVal>
-    {
-        self.shader_defs = std::ranges::to<std::vector<shader::ShaderDefVal>>(std::forward<decltype(defs)>(defs));
+    /** @brief Replace the shader specialization configuration. */
+    auto&& set_specialization(this auto&& self, shader::ShaderSpecializations specialization) {
+        self.specialization = std::move(specialization);
+        return std::forward<decltype(self)>(self);
+    }
+    /** @brief Modify the shader specialization configuration in place via a callable. */
+    template <typename Fn>
+        requires (!std::convertible_to<Fn, shader::ShaderSpecializations> &&
+                  std::invocable<Fn, shader::ShaderSpecializations&>)
+    auto&& set_specialization(this auto&& self, Fn&& fn) {
+        std::invoke(std::forward<Fn>(fn), self.specialization);
+        return std::forward<decltype(self)>(self);
+    }
+    /** @brief Merge additional shader specialization settings into the current configuration. */
+    auto&& add_specialization(this auto&& self, shader::ShaderSpecializations specialization) {
+        self.specialization.merge(std::move(specialization));
         return std::forward<decltype(self)>(self);
     }
     auto&& set_entry_point(this auto&& self, std::string entry_point) {

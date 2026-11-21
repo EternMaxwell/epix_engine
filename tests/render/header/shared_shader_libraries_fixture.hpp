@@ -59,7 +59,7 @@ class Graphics : public testing::Test {
 
     void draw(shader::Shader source, std::vector<render::BindGroupLayoutDescriptor> layouts,
               std::span<const wgpu::BindGroup> groups, std::uint32_t width, std::uint32_t height,
-              std::vector<shader::ShaderDefVal> defs = {}) {
+              shader::ShaderSpecializations specialization = {}) {
         pixels.clear();
         ASSERT_TRUE(device);
         const auto handle = app.resource_mut<assets::Assets<shader::Shader>>().emplace(std::move(source));
@@ -67,9 +67,10 @@ class Graphics : public testing::Test {
         const auto id = server.queue_render_pipeline(render::RenderPipelineDescriptor{
             .label = "shared render shader consumer",
             .layouts = std::move(layouts),
-            .vertex = render::VertexState{.shader = handle, .shader_defs = defs, .entry_point = std::string("vertex")},
+            .vertex = render::VertexState{.shader = handle, .specialization = specialization,
+                                          .entry_point = std::string("vertex")},
             .primitive = wgpu::PrimitiveState{}.setTopology(wgpu::PrimitiveTopology::eTriangleList),
-            .fragment = render::FragmentState{.shader = handle, .shader_defs = std::move(defs),
+            .fragment = render::FragmentState{.shader = handle, .specialization = std::move(specialization),
                 .entry_point = std::string("fragment"),
                 .targets = {wgpu::ColorTargetState{}.setFormat(wgpu::TextureFormat::eRGBA32Float)}}});
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);

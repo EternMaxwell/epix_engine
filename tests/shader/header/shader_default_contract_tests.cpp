@@ -1,12 +1,15 @@
 #include <gtest/gtest.h>
 
 #include <epix/shader.hpp>
+#include <webgpu/webgpu.hpp>
 
 #include <algorithm>
 #include <array>
 #include <concepts>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -33,8 +36,10 @@ TEST(ShaderSpecializationPayload, OwnsTextAndComparesKindAndExactSpelling) {
         return std::pair{std::move(type), std::move(value)};
     }();
     EXPECT_EQ(owned.first.kind(), S::Kind::Type);
+    EXPECT_EQ(owned.first.text(), type_name);
     EXPECT_EQ(owned.first, S::type(type_name));
     EXPECT_EQ(owned.second.kind(), S::Kind::Value);
+    EXPECT_EQ(owned.second.text(), expression);
     EXPECT_EQ(owned.second, S::value(expression));
     EXPECT_NE(S::type(type_name), S::value(type_name));
     EXPECT_NE(S::value("2 + 3"), S::value("2+3"));
@@ -90,8 +95,8 @@ TEST(ShaderSpecializations, SeparatesScopeOwnerAndEntryGroups) {
     const epix::assets::Handle<Shader> explicit_default;
     ShaderSpecializations spec;
 
-    spec.defines["Count"] = S::define(8u);
-    spec.links["Count"] = S::value(10u);
+    spec.add_define("Count", S::define(8u))
+        .add_link("Count", S::value(10u));
     spec.module()["Count"] = S::type("Relative");
     spec.module(explicit_default)["Count"] = S::type("ExplicitDefault");
     spec.module(root)["Count"] = S::type("Root");
@@ -104,8 +109,10 @@ TEST(ShaderSpecializations, SeparatesScopeOwnerAndEntryGroups) {
     spec.entry(library, "Lighting::fill")["Count"] = S::value(512u);
     spec.entry(explicit_default, "Lighting::fill")["Count"] = S::value(1024u);
 
-    EXPECT_EQ(spec.defines.at("Count"), S::define(8u));
-    EXPECT_EQ(spec.links.at("Count"), S::value("10u"));
+    static_assert(std::same_as<decltype(spec.defines()), const ShaderSpecializations::Parameters&>);
+    static_assert(std::same_as<decltype(spec.links()), const ShaderSpecializations::Parameters&>);
+    EXPECT_EQ(spec.defines().at("Count"), S::define(8u));
+    EXPECT_EQ(spec.links().at("Count"), S::value("10u"));
     EXPECT_EQ(spec.module().at("Count"), S::type("Relative"));
     EXPECT_EQ(spec.module(explicit_default).at("Count"), S::type("ExplicitDefault"));
     EXPECT_EQ(spec.module(root).at("Count"), S::type("Root"));
@@ -121,10 +128,10 @@ TEST(ShaderSpecializations, SeparatesScopeOwnerAndEntryGroups) {
 
     auto copy = spec;
     EXPECT_EQ(copy, spec);
-    copy.defines["Count"] = S::define(9u);
+    copy.add_define("Count", S::define(9u));
     EXPECT_NE(copy, spec);
     copy = spec;
-    copy.links["Count"] = S::value(11u);
+    copy.add_link("Count", S::value(11u));
     EXPECT_NE(copy, spec);
     copy = spec;
     copy.entry(root, "Lighting::fill")["Count"] = S::value(257u);
@@ -174,8 +181,8 @@ TEST(ShaderSpecializations, OwnsEntryAndParameterNames) {
         std::fill(parameter.begin(), parameter.end(), 'p');
     }
     EXPECT_EQ(spec.entry("Lighting::VeryLongEntryPoint").at("VeryLongWorkgroupCountParameter"), S::value("16u"));
-    EXPECT_EQ(spec.defines.at("VeryLongWorkgroupCountParameter"), S::define(true));
-    EXPECT_EQ(spec.links.at("VeryLongWorkgroupCountParameter"), S::value("32u"));
+    EXPECT_EQ(spec.defines().at("VeryLongWorkgroupCountParameter"), S::define(true));
+    EXPECT_EQ(spec.links().at("VeryLongWorkgroupCountParameter"), S::value("32u"));
 }
 
 TEST(ShaderSpecializations, AddersWriteTheSameMapsAndForwardTheObject) {
@@ -183,9 +190,11 @@ TEST(ShaderSpecializations, AddersWriteTheSameMapsAndForwardTheObject) {
     using Config = ShaderSpecializations;
     const epix::assets::Handle<Shader> owner;
     Config spec;
-    const auto& defaulted = spec.defines["TRACE"];
+    const auto& defaulted = spec.module()["DefaultCheck"];
     EXPECT_EQ(defaulted, S::define());
-    spec.links["Lighting::Scale"] = S::value(1u);
+    spec.module().clear();
+    spec.add_define("TRACE", S::define());
+    spec.add_link("Lighting::Scale", S::value(1u));
     spec.module()["Kernel"] = S::type("Old");
     spec.module(owner)["Kernel"] = S::type("OldOwned");
     spec.entry()["Count"] = S::value(1u);
@@ -201,10 +210,10 @@ TEST(ShaderSpecializations, AddersWriteTheSameMapsAndForwardTheObject) {
                          .add_entry(owner, "Lighting::fill", "Count", S::value(32u));
     static_assert(std::same_as<decltype(updated), Config&>);
     EXPECT_EQ(&updated, &spec);
-    EXPECT_EQ(spec.defines.size(), 1u);
-    EXPECT_EQ(spec.defines.at("TRACE"), S::define(1u));
-    EXPECT_EQ(spec.links.size(), 1u);
-    EXPECT_EQ(spec.links.at("Lighting::Scale"), S::value("0.5f"));
+    EXPECT_EQ(spec.defines().size(), 1u);
+    EXPECT_EQ(spec.defines().at("TRACE"), S::define(1u));
+    EXPECT_EQ(spec.links().size(), 1u);
+    EXPECT_EQ(spec.links().at("Lighting::Scale"), S::value("0.5f"));
     EXPECT_EQ(spec.module().size(), 1u);
     EXPECT_EQ(spec.module().at("Kernel"), S::type("New"));
     EXPECT_EQ(spec.module(owner).size(), 1u);
@@ -225,13 +234,73 @@ TEST(ShaderSpecializations, AddersWriteTheSameMapsAndForwardTheObject) {
                            .add_entry("Lighting::fill", "Count", S::value(8u))
                            .add_entry(owner, "Lighting::fill", "OwnedCount", S::value(16u))
                            .add_link("Lighting::Scale", S::value("0.5f"));
-    EXPECT_EQ(request.defines.at("TRACE"), S::define(false));
+    EXPECT_EQ(request.defines().at("TRACE"), S::define(false));
     EXPECT_EQ(request.module().at("Kernel"), S::type("Kernels::Fast"));
     EXPECT_EQ(request.module(owner).at("OwnedKernel"), S::type("Kernels::Owned"));
     EXPECT_EQ(request.entry().at("SelectedCount"), S::value("4u"));
     EXPECT_EQ(request.entry("Lighting::fill").at("Count"), S::value("8u"));
     EXPECT_EQ(request.entry(owner, "Lighting::fill").at("OwnedCount"), S::value("16u"));
-    EXPECT_EQ(request.links.at("Lighting::Scale"), S::value("0.5f"));
+    EXPECT_EQ(request.links().at("Lighting::Scale"), S::value("0.5f"));
+
+    // Read-only accessors do not insert missing groups, and merge overwrites matching keys cleanly.
+    const Config& const_req = request;
+    EXPECT_EQ(const_req.modules().size(), 2u);
+    EXPECT_EQ(const_req.entries().size(), 3u);
+    ASSERT_NE(const_req.find_module(), nullptr);
+    EXPECT_EQ(const_req.find_module()->at("Kernel").text(), "Kernels::Fast");
+    ASSERT_NE(const_req.find_module(owner), nullptr);
+    EXPECT_EQ(const_req.find_module(owner)->at("OwnedKernel").text(), "Kernels::Owned");
+    EXPECT_EQ(const_req.find_module(epix::assets::Handle<Shader>{
+                  epix::assets::AssetId<Shader>(uuids::uuid::from_string("00000000-0000-0000-0000-000000009999").value())}),
+              nullptr);
+    ASSERT_NE(const_req.find_entry(), nullptr);
+    ASSERT_NE(const_req.find_entry("Lighting::fill"), nullptr);
+    EXPECT_EQ(const_req.find_entry("MissingEntry"), nullptr);
+    ASSERT_NE(const_req.find_entry(owner, "Lighting::fill"), nullptr);
+    EXPECT_EQ(const_req.find_entry(owner, "MissingEntry"), nullptr);
+
+    Config merged;
+    merged.add_define("TRACE", S::define(true))
+          .add_define("BASE_ONLY", S::define(3u))
+          .add_module("Kernel", S::type("Kernels::Base"))
+          .add_entry("Lighting::fill", "Count", S::value(1u))
+          .add_entry("Lighting::fill", "Keep", S::value(99u))
+          .add_link("Lighting::Scale", S::value("0.1f"));
+    Config empty_groups;
+    (void)empty_groups.module();
+    (void)empty_groups.entry("Unused");
+    merged.merge(empty_groups);
+    EXPECT_EQ(merged.entries().size(), 1u);
+
+    merged.merge(const_req);
+    merged.merge(merged);
+    EXPECT_EQ(merged.defines().at("TRACE"), S::define(false));
+    EXPECT_EQ(merged.defines().at("BASE_ONLY"), S::define(3u));
+    EXPECT_EQ(merged.links().at("Lighting::Scale"), S::value("0.5f"));
+    EXPECT_EQ(merged.find_module()->at("Kernel"), S::type("Kernels::Fast"));
+    EXPECT_EQ(merged.find_entry("Lighting::fill")->at("Count"), S::value("8u"));
+    EXPECT_EQ(merged.find_entry("Lighting::fill")->at("Keep"), S::value("99u"));
+
+    Config rvalue_merged = Config{}.merge(
+        Config{}.add_define("TRACE", S::define(true)).add_module(owner, "OwnedKernel", S::type("Kernels::Moved")));
+    EXPECT_EQ(rvalue_merged.defines().at("TRACE"), S::define(true));
+    EXPECT_EQ(rvalue_merged.find_module(owner)->at("OwnedKernel"), S::type("Kernels::Moved"));
+
+    const auto wgsl_spec = Shader::from_wgsl_with_spec(
+        "#define_import_path test::with_spec\n#import common::util\n@compute @workgroup_size(1) fn main() {}\n",
+        "shaders/with_spec.wgsl", merged);
+    EXPECT_TRUE(wgsl_spec.source.is_wgsl());
+    EXPECT_EQ(wgsl_spec.import_path, ShaderImport::custom("test/with_spec"));
+    ASSERT_EQ(wgsl_spec.imports.size(), 1u);
+    EXPECT_EQ(wgsl_spec.specialization, merged);
+
+    const auto slang_spec = Shader::from_slang_with_spec(
+        "module slang.with_spec;\nimport lighting.core;\n[shader(\"compute\")][numthreads(1,1,1)] void main() {}\n",
+        "shaders/with_spec.slang", rvalue_merged);
+    EXPECT_TRUE(slang_spec.source.is_slang());
+    EXPECT_EQ(slang_spec.import_path, ShaderImport::custom("slang/with_spec"));
+    ASSERT_EQ(slang_spec.imports.size(), 1u);
+    EXPECT_EQ(slang_spec.specialization, rvalue_merged);
 }
 
 TEST(ShaderErrorDiagnostic, WrongKindKeepsTheRawTargetAndRequiredKinds) {
@@ -389,8 +458,6 @@ TEST(ShaderErrorDiagnostic, FormatsOtherTargetCausesWithoutChangingTheirMeaning)
              " [asset library.slang]: specialization 'entry <empty>::Count': unknown target"},
         Case{E::AmbiguousTarget{E::ModuleAt{.parameter = "Kernel"}, library, "multiple matching slots"},
              " [asset library.slang]: specialization 'module Kernel': ambiguous target: multiple matching slots"},
-        Case{E::InactiveTarget{E::EntryAt{.entry = "Lighting::fill", .parameter = "Count"}},
-             " [pipeline]: specialization 'entry Lighting::fill::Count': target does not belong to the selected entry"},
         Case{E::ConflictingDefaults{E::LinkAt{"Lighting::Scale"}, "a.slang and b.slang"},
              ": specialization 'link Lighting::Scale': conflicting asset defaults: a.slang and b.slang"},
     };
@@ -398,7 +465,7 @@ TEST(ShaderErrorDiagnostic, FormatsOtherTargetCausesWithoutChangingTheirMeaning)
     ASSERT_TRUE(empty.entry);
     EXPECT_TRUE(empty.entry->empty());
     EXPECT_EQ(std::get<E::ModuleAt>(std::get<E::AmbiguousTarget>(cases[1].cause).target).parameter, "Kernel");
-    EXPECT_EQ(std::get<E::LinkAt>(std::get<E::ConflictingDefaults>(cases[3].cause).target).name,
+    EXPECT_EQ(std::get<E::LinkAt>(std::get<E::ConflictingDefaults>(cases[2].cause).target).name,
               "Lighting::Scale");
     for (const auto& item : cases) {
         const ShaderCacheError error{E{.shader = "dispatch.slang", .entry = "Lighting::clear", .cause = item.cause}};
@@ -533,7 +600,7 @@ class ShaderDefaultContract : public testing::Test {
 module defaults.leaf;
 public float leaf_value() { return 1.0; }
 )slang", "defaults/leaf.slang");
-        result.shader_defs = {ShaderDefVal::from_uint("LIBRARY_SETTING", value)};
+        result.specialization.add_define("LIBRARY_SETTING", ShaderSpecialization::define(value));
         return result;
     }
 
@@ -554,7 +621,7 @@ module defaults.sibling;
 #endif
 public float sibling_value() { return 2.0; }
 )slang", "defaults/sibling.slang");
-    sibling.shader_defs = {ShaderDefVal::from_int("SIBLING_SETTING", -7)};
+    sibling.specialization.add_define("SIBLING_SETTING", ShaderSpecialization::define(-7));
     cache.set_shader(bridge, std::move(sibling));
     set_root("import defaults.leaf;\nimport defaults.sibling;\n", R"slang(
 #ifndef LIBRARY_SETTING
@@ -596,24 +663,22 @@ TEST_F(ShaderDefaultContract, UnimportedLibrarySettingsDoNotLeak) {
     EXPECT_EQ(loads, 1);
 }
 
-TEST_F(ShaderDefaultContract, ConflictingDescriptorAndImportedSettingsAreRejected) {
+TEST_F(ShaderDefaultContract, DescriptorSettingsOverrideImportedDefaults) {
     cache.set_shader(leaf, library(13));
-    set_root("import defaults.leaf;\n", {}, "leaf_value()");
-    const std::array defs{ShaderDefVal::from_uint("LIBRARY_SETTING", 19)};
-    const auto result = cache.get(CachedPipelineId{1}, root, defs);
-    EXPECT_FALSE(result) << "Bevy rejects inconsistent imported ShaderSettings, not silently overriding them";
-    if (!result) {
-        EXPECT_FALSE(result.error().is_recoverable());
-        EXPECT_NE(result.error().message().find("LIBRARY_SETTING"), std::string::npos);
-    }
-    EXPECT_EQ(loads, 0);
+    set_root("import defaults.leaf;\n",
+             "static float check_override[(LIBRARY_SETTING == 19) ? 1 : -1];\n",
+             "leaf_value()");
+    const auto spec   = ShaderSpecializations{}.add_define("LIBRARY_SETTING", ShaderSpecialization::define(19u));
+    const auto result = cache.get(CachedPipelineId{1}, root, spec);
+    ASSERT_TRUE(result) << result.error().message();
+    EXPECT_EQ(loads, 1);
 }
 
 TEST_F(ShaderDefaultContract, ConsistentDescriptorAndImportedSettingsAreAccepted) {
     cache.set_shader(leaf, library(13));
     set_root("import defaults.leaf;\n", {}, "leaf_value()");
-    const std::array defs{ShaderDefVal::from_uint("LIBRARY_SETTING", 13)};
-    const auto result = cache.get(CachedPipelineId{1}, root, defs);
+    const auto spec   = ShaderSpecializations{}.add_define("LIBRARY_SETTING", ShaderSpecialization::define(13u));
+    const auto result = cache.get(CachedPipelineId{1}, root, spec);
     ASSERT_TRUE(result) << result.error().message();
     EXPECT_EQ(loads, 1);
 }
@@ -643,8 +708,8 @@ static float expected_setting[(LIBRARY_SETTING == 13) ? 1 : -1];
 TEST_F(ShaderDefaultContract, InactiveImportsDoNotContributeSettings) {
     cache.set_shader(leaf, library(13));
     set_root("#if defined(DISABLED) && DISABLED != 0\nimport defaults.leaf;\n#endif\n");
-    const std::array defs{ShaderDefVal::from_uint("LIBRARY_SETTING", 19)};
-    const auto result = cache.get(CachedPipelineId{1}, root, defs);
+    const auto spec   = ShaderSpecializations{}.add_define("LIBRARY_SETTING", ShaderSpecialization::define(19u));
+    const auto result = cache.get(CachedPipelineId{1}, root, spec);
     ASSERT_TRUE(result) << result.error().message();
     EXPECT_EQ(loads, 1);
 }
@@ -667,7 +732,7 @@ TEST_F(ShaderDefaultContract, ConflictingSiblingLibrarySettingsAreRejected) {
 module defaults.sibling;
 public float sibling_value() { return 2.0; }
 )slang", "defaults/sibling.slang");
-    sibling.shader_defs = {ShaderDefVal::from_uint("LIBRARY_SETTING", 19)};
+    sibling.specialization.add_define("LIBRARY_SETTING", ShaderSpecialization::define(19u));
     cache.set_shader(bridge, std::move(sibling));
     set_root("import defaults.leaf;\nimport defaults.sibling;\n", {}, "leaf_value() + sibling_value()");
     const auto result = cache.get(CachedPipelineId{1}, root, {});
@@ -675,6 +740,10 @@ public float sibling_value() { return 2.0; }
     if (!result) {
         EXPECT_FALSE(result.error().is_recoverable());
         EXPECT_NE(result.error().message().find("LIBRARY_SETTING"), std::string::npos);
+        ASSERT_TRUE(std::holds_alternative<ShaderCacheError::SpecializationConfigError>(result.error().data));
+        const auto& cfg_err = std::get<ShaderCacheError::SpecializationConfigError>(result.error().data);
+        EXPECT_TRUE(std::holds_alternative<ShaderCacheError::SpecializationConfigError::ConflictingDefaults>(
+            cfg_err.cause));
     }
     EXPECT_EQ(loads, 0);
 }
@@ -734,7 +803,7 @@ import "quoted folder/with;semicolon.slang"; import actual . sibling;
 
 TEST_F(ShaderDefaultContract, FalseBooleanLibrarySettingRemainsDefinedAndFalse) {
     auto asset = library(13);
-    asset.shader_defs = {ShaderDefVal::from_bool("LIBRARY_FLAG", false)};
+    asset.specialization.add_define("LIBRARY_FLAG", ShaderSpecialization::define(false));
     cache.set_shader(leaf, std::move(asset));
     set_root("import defaults.leaf;\n", R"slang(
 #ifndef LIBRARY_FLAG
@@ -749,7 +818,7 @@ static float check_false[LIBRARY_FLAG ? -1 : 1];
 
 TEST_F(ShaderDefaultContract, SourceBooleanConflictIsRejected) {
     auto asset = library(13);
-    asset.shader_defs = {ShaderDefVal::from_bool("LIBRARY_FLAG", false)};
+    asset.specialization.add_define("LIBRARY_FLAG", ShaderSpecialization::define(false));
     cache.set_shader(leaf, std::move(asset));
     set_root("import defaults.leaf;\n", "#define LIBRARY_FLAG true\n", "leaf_value()");
     const auto result = cache.get(CachedPipelineId{1}, root, {});
@@ -763,7 +832,7 @@ TEST_F(ShaderDefaultContract, SourceBooleanConflictIsRejected) {
 
 TEST_F(ShaderDefaultContract, UnrelatedInvalidMacroNamesDoNotAffectRootCompilation) {
     auto asset = library(13);
-    asset.shader_defs = {ShaderDefVal::from_uint("NOT A MACRO NAME", 1)};
+    asset.specialization.add_define("NOT A MACRO NAME", ShaderSpecialization::define(1u));
     cache.set_shader(leaf, std::move(asset));
     set_root({});
     const auto result = cache.get(CachedPipelineId{1}, root, {});
@@ -773,7 +842,7 @@ TEST_F(ShaderDefaultContract, UnrelatedInvalidMacroNamesDoNotAffectRootCompilati
 
 TEST_F(ShaderDefaultContract, DisabledInvalidMacroNamesDoNotAffectRootCompilation) {
     auto asset = library(13);
-    asset.shader_defs = {ShaderDefVal::from_uint("NOT A MACRO NAME", 1)};
+    asset.specialization.add_define("NOT A MACRO NAME", ShaderSpecialization::define(1u));
     cache.set_shader(leaf, std::move(asset));
     set_root("#ifdef DISABLED\nimport defaults.leaf;\n#endif\n");
     const auto result = cache.get(CachedPipelineId{1}, root, {});
@@ -781,3 +850,262 @@ TEST_F(ShaderDefaultContract, DisabledInvalidMacroNamesDoNotAffectRootCompilatio
     EXPECT_EQ(loads, 1);
 }
 }  // namespace
+
+TEST_F(ShaderDefaultContract, UnspecializedRequestsShareOneMultiEntryModule) {
+    cache.set_shader(root, Shader::from_slang(R"slang(
+RWStructuredBuffer<uint> output;
+[shader("compute")] [numthreads(2, 1, 1)]
+void first(uint3 tid : SV_DispatchThreadID) { output[tid.x] = 1; }
+[shader("compute")] [numthreads(4, 1, 1)]
+void second(uint3 tid : SV_DispatchThreadID) { output[tid.x] = 2; }
+)slang", "defaults/root.slang"));
+    auto one = cache.get(CachedPipelineId{1}, root, {}, "first");
+    ASSERT_TRUE(one) << one.error().message();
+    const auto two = cache.get(CachedPipelineId{2}, root, {}, "second");
+    ASSERT_TRUE(two) << two.error().message();
+    using Result = std::remove_cvref_t<decltype(one)>;
+    static_assert(std::same_as<Result::value_type, CompiledShader>);
+    ASSERT_TRUE(one->interface);
+    ASSERT_TRUE(two->interface);
+    EXPECT_EQ(&one->interface->get(), &two->interface->get());
+    const auto entries = two->interface->get().entries();
+    one->interface.reset();  // Independent wrapper, not a mutation of the cache record.
+    const auto again = cache.get(CachedPipelineId{3}, root, {}, "first");
+    ASSERT_TRUE(again) << again.error().message();
+    ASSERT_TRUE(again->interface);
+    EXPECT_EQ(&again->interface->get(), &two->interface->get());
+    ASSERT_EQ(entries.size(), 2u);
+    for (const auto& [name, width] : std::array{std::pair{"first", 2u}, std::pair{"second", 4u}}) {
+        const auto match = std::ranges::find_if(entries, [&](const auto& entry) { return entry.name() == name; });
+        ASSERT_NE(match, entries.end());
+        EXPECT_EQ((*match).workgroup_size(), (std::array<std::uint32_t, 3>{width, 1, 1}));
+    }
+    EXPECT_EQ(loads, 1);
+}
+
+TEST_F(ShaderDefaultContract, OrderedSpecializationIsCachedAndInvalidatedWithItsImport) {
+    auto provider = [](float output, unsigned tile_width) {
+        auto shader = Shader::from_slang("module defaults.leaf;\n"
+            "public interface IGenerator { float intensity(); }\n"
+            "namespace Provider { public struct Concrete : IGenerator { "
+            "public float intensity() { return " + std::to_string(output) + "; } }; }", "defaults/leaf.slang");
+        shader.specialization.add_define("TILE_WIDTH", ShaderSpecialization::define(tile_width));
+        return shader;
+    };
+    cache.set_shader(leaf, provider(0.5f, 2));
+    cache.set_shader(root, Shader::from_slang(R"slang(
+import defaults.leaf;
+RWStructuredBuffer<float> result;
+[shader("compute")] [numthreads(TILE_WIDTH, 1, 1)]
+void generate<T : IGenerator, let N : int>(uint3 tid : SV_DispatchThreadID) {
+    T source;
+    result[tid.x] = source.intensity() * N;
+}
+[shader("compute")] [numthreads(4, 1, 1)]
+void alternate<T : IGenerator, let N : int>(uint3 tid : SV_DispatchThreadID) {
+    T source;
+    result[tid.x] = source.intensity() + N;
+}
+)slang", "defaults/root.slang"));
+    auto make_spec = [](std::string_view type_name, int n_val) {
+        return ShaderSpecializations{}
+            .add_entry("T", ShaderSpecialization::type(type_name))
+            .add_entry("N", ShaderSpecialization::value(n_val));
+    };
+    auto compile = [&](const ShaderSpecializations& values, std::string_view entry = "generate") {
+        return cache.get(CachedPipelineId{9}, root, values, entry);
+    };
+    const auto spec2 = make_spec("Provider::Concrete", 2);
+    auto one = compile(spec2);
+    ASSERT_TRUE(one) << one.error().message();
+    ASSERT_TRUE(one->interface);
+    ASSERT_EQ(one->interface->get().entry_count(), 1u);
+    EXPECT_EQ(one->interface->get().entries()[0].workgroup_size(), (std::array<std::uint32_t, 3>{2, 1, 1}));
+    ASSERT_TRUE(compile(spec2));
+    EXPECT_EQ(loads, 1);
+    const auto spec3 = make_spec("Provider::Concrete", 3);
+    auto other = compile(spec3);
+    ASSERT_TRUE(other) << other.error().message();
+    ASSERT_TRUE(other->interface);
+    EXPECT_NE(&one->interface->get(), &other->interface->get());
+    EXPECT_EQ(loads, 2);
+    auto alternate = compile(spec3, "alternate");
+    ASSERT_TRUE(alternate) << alternate.error().message();
+    ASSERT_TRUE(other->interface);
+    ASSERT_TRUE(alternate->interface);
+    EXPECT_NE(&other->interface->get(), &alternate->interface->get());
+    ASSERT_EQ(alternate->interface->get().entry_count(), 1u);
+    EXPECT_EQ(alternate->interface->get().entries()[0].name(), "alternate");
+    EXPECT_EQ(loads, 3);
+
+    const ShaderInterface old_interface = other->interface->get();
+    auto dirty = cache.set_shader(leaf, provider(1.0f, 8));
+    EXPECT_TRUE(std::ranges::contains(dirty, CachedPipelineId{9}));
+    auto reloaded = compile(spec3);
+    ASSERT_TRUE(reloaded) << reloaded.error().message();
+    ASSERT_TRUE(reloaded->interface);
+    ASSERT_EQ(reloaded->interface->get().entry_count(), 1u);
+    EXPECT_EQ(reloaded->interface->get().entries()[0].workgroup_size(), (std::array<std::uint32_t, 3>{8, 1, 1}));
+    EXPECT_EQ(old_interface.entries()[0].workgroup_size(), (std::array<std::uint32_t, 3>{2, 1, 1}));
+    EXPECT_EQ(loads, 4);
+    auto invalid = compile(make_spec("Provider::Unknown", 3));
+    ASSERT_FALSE(invalid);
+    EXPECT_NE(invalid.error().message().find("Provider::Unknown"), std::string::npos);
+}
+
+TEST(ShaderCacheNative, ReturnedModuleIsARetainedHandleAndReflectionIsOptional) {
+    const auto instance = wgpu::createInstance();
+    ASSERT_TRUE(instance);
+    const auto adapter = instance.requestAdapter(wgpu::RequestAdapterOptions{});
+    if (!adapter) GTEST_SKIP() << "No native WebGPU adapter";
+    const auto device = adapter.requestDevice(wgpu::DeviceDescriptor{});
+    ASSERT_TRUE(device);
+
+    int loads = 0;
+    ShaderCache cache(device, [&](const wgpu::Device& dev, const ShaderCacheSource& source,
+                                  ValidateShader) -> std::expected<wgpu::ShaderModule, ShaderCacheError> {
+        const auto* wgsl = std::get_if<ShaderCacheSource::Wgsl>(&source.data);
+        if (!wgsl) return std::unexpected(ShaderCacheError::create_module_failed("expected WGSL"));
+        ++loads;
+        return dev.createShaderModule(wgpu::ShaderModuleDescriptor{}.setNextInChain(
+            wgpu::ShaderSourceWGSL{}.setCode(std::string_view(wgsl->source))));
+    });
+    const epix::assets::AssetId<Shader> root{uuids::uuid::from_string("00000000-0000-0000-0000-00000defa014").value()};
+    auto source = [](int size) {
+        return Shader::from_wgsl("@compute @workgroup_size(1) fn first() {}\n"
+            "@compute @workgroup_size(" + std::to_string(size) + ") fn second() {}", "multientry.wgsl");
+    };
+    cache.set_shader(root, source(2));
+    auto first = cache.get(CachedPipelineId{1}, root, {}, "first");
+    auto second = cache.get(CachedPipelineId{2}, root, {}, "second");
+    ASSERT_TRUE(first) << first.error().message();
+    ASSERT_TRUE(second) << second.error().message();
+    ASSERT_TRUE(first->module);
+    ASSERT_EQ(first->module, second->module);
+    EXPECT_FALSE(first->interface);
+    EXPECT_FALSE(second->interface);
+    EXPECT_EQ(loads, 1);
+
+    first->module = nullptr;
+    first->interface.reset();
+    const auto again = cache.get(CachedPipelineId{1}, root, {}, "first");
+    ASSERT_TRUE(again) << again.error().message();
+    EXPECT_EQ(again->module, second->module);
+    EXPECT_EQ(loads, 1);
+    const auto dirty = cache.set_shader(root, source(8));
+    EXPECT_TRUE(std::ranges::contains(dirty, CachedPipelineId{1}));
+    EXPECT_TRUE(std::ranges::contains(dirty, CachedPipelineId{2}));
+    const auto rebuilt = cache.get(CachedPipelineId{2}, root, {}, "second");
+    ASSERT_TRUE(rebuilt) << rebuilt.error().message();
+    EXPECT_NE(rebuilt->module, second->module);
+    EXPECT_EQ(loads, 2);
+
+    // The old native handle still builds pipelines from both entry points
+    // after the cache invalidated its copy. No old reflection is dereferenced.
+    for (auto entry : {"first", "second"}) {
+        const auto pipeline = device.createComputePipeline(wgpu::ComputePipelineDescriptor{}.setCompute(
+            wgpu::ComputeState{}.setModule(second->module).setEntryPoint(entry)));
+        EXPECT_TRUE(pipeline) << entry;
+    }
+}
+
+TEST(ShaderCacheNative, QualifiedEntriesWithTheSameShortNameDispatchIndependently) {
+    const auto instance = wgpu::createInstance();
+    ASSERT_TRUE(instance);
+    const auto adapter = instance.requestAdapter(wgpu::RequestAdapterOptions{});
+    if (!adapter) GTEST_SKIP() << "No native WebGPU adapter";
+    const auto device = adapter.requestDevice(wgpu::DeviceDescriptor{});
+    ASSERT_TRUE(device);
+    const auto queue = device.getQueue();
+    int loads = 0;
+    ShaderCache cache(device, [&](const wgpu::Device& dev, const ShaderCacheSource& source,
+                                  ValidateShader) -> std::expected<wgpu::ShaderModule, ShaderCacheError> {
+        const auto* spirv = std::get_if<ShaderCacheSource::SpirV>(&source.data);
+        if (!spirv) return std::unexpected(ShaderCacheError::create_module_failed("expected SPIR-V"));
+        ++loads;
+        return dev.createShaderModule(wgpu::ShaderModuleDescriptor{}.setNextInChain(wgpu::ShaderSourceSPIRV{}
+            .setCode(reinterpret_cast<const std::uint32_t*>(spirv->bytes.data()))
+            .setCodeSize(static_cast<std::uint32_t>(spirv->bytes.size() / sizeof(std::uint32_t)))));
+    });
+    const epix::assets::AssetId<Shader> root;
+    cache.set_shader(root, Shader::from_slang(R"slang(
+[[vk::binding(0, 0)]] RWStructuredBuffer<uint> output;
+namespace A {
+    [shader("compute")] [numthreads(Count, 1, 1)]
+    void fill<let Count:uint>(uint tid : SV_GroupIndex) { output[tid] = 100 + Count + tid; }
+}
+namespace B {
+    [shader("compute")] [numthreads(Count, 1, 1)]
+    void fill<let Count:uint>(uint tid : SV_GroupIndex) { output[tid] = 200 + Count + tid; }
+    [shader("compute")] [numthreads(1, 1, 1)]
+    void clear() { output[0] = 42; }
+}
+[shader("compute")] [numthreads(1, 1, 1)]
+void fill() { output[0] = 7; }
+)slang", "qualified.slang"));
+    const auto args = ShaderSpecializations{}.add_entry("Count", ShaderSpecialization::value(2u));
+    const auto short_alias = cache.get(CachedPipelineId{1}, root, {}, "clear");
+    ASSERT_FALSE(short_alias);
+    EXPECT_NE(short_alias.error().message().find("requires a qualified name: clear"), std::string::npos);
+    EXPECT_EQ(loads, 0);
+
+    using Output = std::array<std::uint32_t, 2>;
+    struct Case {
+        std::string_view entry;
+        ShaderSpecializations spec;
+        Output expected;
+        std::uint32_t workgroup_x;
+    };
+    for (const auto& test : {Case{"A::fill", args, {102, 103}, 2}, Case{"B::fill", args, {202, 203}, 2},
+                             Case{"B::clear", {}, {42, 0}, 1}, Case{"fill", {}, {7, 0}, 1}}) {
+        SCOPED_TRACE(test.entry);
+        const auto compiled = cache.get(CachedPipelineId{1}, root, test.spec, test.entry);
+        ASSERT_TRUE(compiled) << compiled.error().message();
+        ASSERT_TRUE(compiled->interface);
+        const auto& iface = compiled->interface->get();
+        ASSERT_EQ(iface.entry_count(), 1u);
+        const auto entry = *iface.entries().begin();
+        EXPECT_EQ(entry.name(), test.entry);
+        EXPECT_EQ(entry.workgroup_size(), (std::array<std::uint32_t, 3>{test.workgroup_x, 1, 1}));
+        const auto pipeline = device.createComputePipeline(wgpu::ComputePipelineDescriptor{}.setCompute(
+            wgpu::ComputeState{}.setModule(compiled->module).setEntryPoint(test.entry)));
+        ASSERT_TRUE(pipeline);
+        const auto output = device.createBuffer(wgpu::BufferDescriptor{}.setSize(sizeof(Output))
+            .setUsage(wgpu::BufferUsage::eStorage | wgpu::BufferUsage::eCopySrc));
+        const auto readback = device.createBuffer(wgpu::BufferDescriptor{}.setSize(sizeof(Output))
+            .setUsage(wgpu::BufferUsage::eCopyDst | wgpu::BufferUsage::eMapRead));
+        const auto group = device.createBindGroup(wgpu::BindGroupDescriptor{}.setLayout(pipeline.getBindGroupLayout(0))
+            .setEntries(std::array{wgpu::BindGroupEntry{}.setBinding(0).setBuffer(output).setSize(sizeof(Output))}));
+        ASSERT_TRUE(group);
+        const auto encoder = device.createCommandEncoder();
+        const auto pass = encoder.beginComputePass();
+        pass.setPipeline(pipeline);
+        pass.setBindGroup(0, group, std::span<const std::uint32_t>{});
+        pass.dispatchWorkgroups(1, 1, 1);
+        pass.end();
+        encoder.copyBufferToBuffer(output, 0, readback, 0, sizeof(Output));
+        queue.submit(encoder.finish());
+        struct Readback { bool complete = false; std::optional<Output> values; };
+        const auto result = std::make_shared<Readback>();
+        readback.mapAsync(wgpu::MapMode::eRead, 0, sizeof(Output), wgpu::BufferMapCallbackInfo{}
+            .setMode(wgpu::CallbackMode::eAllowProcessEvents)
+            .setCallback(wgpu::BufferMapCallback([result, readback](wgpu::MapAsyncStatus status, wgpu::StringView) {
+                if (status == wgpu::MapAsyncStatus::eSuccess) {
+                    auto& values = result->values.emplace();
+                    std::memcpy(values.data(), readback.getConstMappedRange(0, sizeof(Output)), sizeof(Output));
+                    readback.unmap();
+                }
+                result->complete = true;
+            })));
+        for (int attempt = 0; attempt < 1000 && !result->complete; ++attempt) device.poll(wgpu::Bool(true));
+        ASSERT_TRUE(result->values);
+        EXPECT_EQ(*result->values, test.expected);
+        const auto again = cache.get(CachedPipelineId{2}, root, test.spec, test.entry);
+        ASSERT_TRUE(again) << again.error().message();
+        EXPECT_EQ(again->module, compiled->module);
+    }
+    EXPECT_EQ(loads, 4);
+    // Compiling the qualified name does not introduce a short-name cache alias.
+    EXPECT_FALSE(cache.get(CachedPipelineId{3}, root, {}, "clear"));
+    EXPECT_EQ(loads, 4);
+}

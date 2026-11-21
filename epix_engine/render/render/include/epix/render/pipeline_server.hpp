@@ -269,8 +269,8 @@ EPIX_EXPORT struct EPIX_API PipelineServer {
     std::shared_ptr<utils::Mutex<shader::ShaderCache>> shader_cache;
     std::shared_ptr<utils::Mutex<BindGroupLayoutCache>> bind_group_layout_cache;
     wgpu::Device device;
-    /** Device-wide defaults appended to cached shader copies, as in Bevy's extraction. */
-    std::vector<shader::ShaderDefVal> global_shader_defs_;
+    /** Device-wide ambient default defines applied to source shaders when not overridden. */
+    shader::ShaderSpecializations::Parameters global_defines_;
     std::vector<CachedPipeline> pipelines;
     std::unordered_set<shader::CachedPipelineId> waiting_pipelines_;
     utils::Mutex<std::vector<CachedPipeline>> new_pipelines;

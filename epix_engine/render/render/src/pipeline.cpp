@@ -52,12 +52,12 @@ bool multisample_equal(const wgpu::MultisampleState& lhs, const wgpu::Multisampl
 }
 
 bool vertex_equal(const VertexState& lhs, const VertexState& rhs) {
-    return lhs.shader == rhs.shader && lhs.shader_defs == rhs.shader_defs && lhs.entry_point == rhs.entry_point &&
+    return lhs.shader == rhs.shader && lhs.specialization == rhs.specialization && lhs.entry_point == rhs.entry_point &&
            lhs.buffers == rhs.buffers;
 }
 
 bool fragment_equal(const FragmentState& lhs, const FragmentState& rhs) {
-    if (lhs.shader != rhs.shader || lhs.shader_defs != rhs.shader_defs || lhs.entry_point != rhs.entry_point ||
+    if (lhs.shader != rhs.shader || lhs.specialization != rhs.specialization || lhs.entry_point != rhs.entry_point ||
         lhs.targets.size() != rhs.targets.size()) {
         return false;
     }

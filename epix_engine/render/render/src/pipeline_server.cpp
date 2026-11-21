@@ -120,8 +120,10 @@ PipelineServer::PipelineServer(wgpu::Device device, bool synchronous_pipeline_co
     if (this->device) {
         wgpu::Limits limits{};
         this->device.getLimits(&limits);
-        global_shader_defs_.push_back(ShaderDefVal::from_uint("AVAILABLE_STORAGE_BUFFER_BINDINGS",
-                                                           limits.maxStorageBuffersPerShaderStage));
+        global_defines_.insert_or_assign(
+            "AVAILABLE_STORAGE_BUFFER_BINDINGS",
+            ShaderSpecialization::define(limits.maxStorageBuffersPerShaderStage));
+        this->shader_cache->lock()->set_global_defines(global_defines_);
     }
 }
 
@@ -236,9 +238,6 @@ void PipelineServer::block_on_render_pipeline(CachedRenderPipelineId id) {
     }
 }
 void PipelineServer::set_shader(assets::AssetId<Shader> id, Shader shader) {
-    // Bevy extends the owned shader copy, not each pipeline descriptor. This
-    // reaches imports and every stage without mutating the source asset.
-    shader.shader_defs.insert(shader.shader_defs.end(), global_shader_defs_.begin(), global_shader_defs_.end());
     // TODO: MSVC partial specialization workaround - cast AssetId<T> to UntypedAssetId
     spdlog::debug("[render.pipeline] Setting shader '{}' (path: {}).", assets::UntypedAssetId(id),
                   shader.path.string());
@@ -297,16 +296,19 @@ void PipelineServer::process_pipeline(CachedPipeline& cached_pipeline, shader::C
             std::optional<wgpu::ShaderModule> fragment_module;
             wgpu::PipelineLayout layout;
             {
-                auto layout_cache = layout_cache_ptr->lock();
-                auto shader_cache = shader_cache_ptr->lock();
-                auto vertex_opt   = shader_cache->get(id, descriptor.vertex.shader, descriptor.vertex.shader_defs);
+                auto layout_cache  = layout_cache_ptr->lock();
+                auto shader_cache  = shader_cache_ptr->lock();
+                const auto vs_name = descriptor.vertex.entry_point.value_or("main");
+                auto vertex_opt    = shader_cache->get(id, descriptor.vertex.shader,
+                                                       descriptor.vertex.specialization, vs_name);
                 if (!vertex_opt) return std::unexpected(vertex_opt.error());
-                vertex_module = *vertex_opt.value();
+                vertex_module = std::move(vertex_opt->module);
                 if (descriptor.fragment) {
-                    auto fragment_opt =
-                        shader_cache->get(id, descriptor.fragment->shader, descriptor.fragment->shader_defs);
+                    const auto fs_name = descriptor.fragment->entry_point.value_or("main");
+                    auto fragment_opt  = shader_cache->get(id, descriptor.fragment->shader,
+                                                          descriptor.fragment->specialization, fs_name);
                     if (!fragment_opt) return std::unexpected(fragment_opt.error());
-                    fragment_module = *fragment_opt.value();
+                    fragment_module = std::move(fragment_opt->module);
                 }
                 // Bevy pipeline_cache.rs:519-523: a layout is created when
                 // there are bind-group layouts OR push-constant ranges. The
@@ -380,11 +382,12 @@ void PipelineServer::process_pipeline(CachedPipeline& cached_pipeline, shader::C
             wgpu::PipelineLayout layout;
             wgpu::ShaderModule module;
             {
-                auto layout_cache = layout_cache_ptr->lock();
-                auto shader_cache = shader_cache_ptr->lock();
-                auto shader_opt   = shader_cache->get(id, descriptor.shader, descriptor.shader_defs);
+                auto layout_cache  = layout_cache_ptr->lock();
+                auto shader_cache  = shader_cache_ptr->lock();
+                const auto ep_name = descriptor.entry_point.value_or("main");
+                auto shader_opt    = shader_cache->get(id, descriptor.shader, descriptor.specialization, ep_name);
                 if (!shader_opt) return std::unexpected(shader_opt.error());
-                module = *shader_opt.value();
+                module = std::move(shader_opt->module);
                 // Bevy pipeline_cache.rs:519-523: a layout is created when
                 // there are bind-group layouts OR push-constant ranges. The
                 // descriptors are interned first, and the pipeline-layout cache

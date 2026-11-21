@@ -567,7 +567,7 @@ void computeMain() {}
     ASSERT_TRUE(first.has_value()) << first.error().message();
     EXPECT_EQ(load_count, 1);
 
-    std::array<ShaderDefVal, 1> bad_defs{ShaderDefVal::from_bool("ENABLE_BAD")};
+    const auto bad_defs = ShaderSpecializations{}.add_define("ENABLE_BAD", ShaderSpecialization::define());
     auto second = cache.get(CachedPipelineId{2}, main_id, bad_defs);
     ASSERT_FALSE(second.has_value());
     EXPECT_TRUE(std::holds_alternative<ShaderCacheError::SlangCompileError>(second.error().data));
@@ -609,7 +609,7 @@ void computeMain() {
     ASSERT_TRUE(first.has_value()) << first.error().message();
     EXPECT_EQ(load_count, 1);
 
-    std::array<ShaderDefVal, 1> bad_defs{ShaderDefVal::from_bool("ENABLE_BAD")};
+    const auto bad_defs = ShaderSpecializations{}.add_define("ENABLE_BAD", ShaderSpecialization::define());
     auto second = cache.get(CachedPipelineId{2}, main_id, bad_defs);
     ASSERT_FALSE(second.has_value());
     EXPECT_TRUE(std::holds_alternative<ShaderCacheError::SlangCompileError>(second.error().data));

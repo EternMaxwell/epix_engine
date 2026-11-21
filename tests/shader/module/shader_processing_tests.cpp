@@ -791,3 +791,329 @@ TEST(ShaderProcessingSlangModule, ManualCustomProviderImportPathRemovalReloadsDe
     ASSERT_TRUE(result.has_value()) << result.error().message();
     EXPECT_GE(load_count, 1);
 }
+
+TEST(ShaderProcessingSlangModule, SpecializesAGenericEntryFromProcessedRootIr) {
+    auto source = memory::Directory::create({});
+    (void)source.insert_file("generic.slang", memory::Value::from_shared(make_bytes(R"slang(
+struct Element { uint value; };
+RWStructuredBuffer<uint> result;
+[shader("compute")] [numthreads(4, 2, 1)]
+void generate<T>(uint3 tid : SV_DispatchThreadID) {
+    result[tid.x] = sizeof(T);
+}
+)slang")));
+    (void)source.insert_file("generic.slang.meta", memory::Value::from_shared(make_slang_ir_process_meta_bytes()));
+    auto env = make_processed_shader_env(source);
+    int loads = 0;
+    env.app.world_mut().insert_resource(ShaderCache{wgpu::Device{}, [&loads](
+        const wgpu::Device&, const ShaderCacheSource& source, ValidateShader)
+        -> std::expected<wgpu::ShaderModule, ShaderCacheError> {
+        EXPECT_TRUE(std::holds_alternative<ShaderCacheSource::SpirV>(source.data));
+        ++loads;
+        return wgpu::ShaderModule{};
+    }});
+    env.app.run_schedule(Startup);
+    auto& server = env.app.resource<AssetServer>();
+    auto handle = server.load<Shader>(AssetPath("generic.slang"));
+    ASSERT_TRUE(wait_for_loaded(env.app, server, handle.id()));
+    auto shader = env.app.resource<Assets<Shader>>().get(handle.id());
+    ASSERT_TRUE(shader.has_value());
+    ASSERT_TRUE(shader->get().source.is_slang_ir());
+    const auto spec = ShaderSpecializations{}.add_entry("T", ShaderSpecialization::type("Element"));
+    auto& cache = env.app.resource_mut<ShaderCache>();
+    auto result = cache.get(CachedPipelineId{1}, handle.id(), spec, "generate");
+    ASSERT_TRUE(result.has_value()) << result.error().message();
+    ASSERT_TRUE(result->interface);
+    const auto& iface = result->interface->get();
+    ASSERT_EQ(iface.entry_count(), 1u);
+    EXPECT_EQ(iface.entries()[0].workgroup_size(), (std::array<std::uint32_t, 3>{4, 2, 1}));
+    EXPECT_EQ(loads, 1);
+}
+
+TEST(ShaderProcessingSlangModule, SelectsQualifiedEntriesFromProcessedRootIr) {
+    auto source = memory::Directory::create({});
+    (void)source.insert_file("qualified.slang", memory::Value::from_shared(make_bytes(R"slang(
+RWStructuredBuffer<uint> result;
+namespace A {
+    [shader("compute")] [numthreads(Count, 1, 1)]
+    void fill<let Count:uint>(uint3 tid : SV_DispatchThreadID) { result[tid.x] = Count; }
+}
+namespace B {
+    [shader("compute")] [numthreads(1, Count, 1)]
+    void fill<let Count:uint>(uint3 tid : SV_DispatchThreadID) { result[tid.y] = Count + 10; }
+    [shader("compute")] [numthreads(1, 1, 1)]
+    void clear() { result[0] = 0; }
+}
+)slang")));
+    (void)source.insert_file("qualified.slang.meta", memory::Value::from_shared(make_slang_ir_process_meta_bytes()));
+    auto env = make_processed_shader_env(source);
+    int loads = 0;
+    env.app.world_mut().insert_resource(ShaderCache{wgpu::Device{}, [&loads](
+        const wgpu::Device&, const ShaderCacheSource& source, ValidateShader)
+        -> std::expected<wgpu::ShaderModule, ShaderCacheError> {
+        const auto* spirv = std::get_if<ShaderCacheSource::SpirV>(&source.data);
+        EXPECT_TRUE(spirv && !spirv->bytes.empty());
+        ++loads;
+        return wgpu::ShaderModule{};
+    }});
+    env.app.run_schedule(Startup);
+    auto& server = env.app.resource<AssetServer>();
+    const auto handle = server.load<Shader>(AssetPath("qualified.slang"));
+    ASSERT_TRUE(wait_for_loaded(env.app, server, handle.id()));
+    const auto shader = env.app.resource<Assets<Shader>>().get(handle.id());
+    ASSERT_TRUE(shader);
+    ASSERT_TRUE(shader->get().source.is_slang_ir()) << "processor must not fall back to Slang text";
+
+    auto& cache = env.app.resource_mut<ShaderCache>();
+    const auto count_spec = ShaderSpecializations{}.add_entry("Count", ShaderSpecialization::value(4u));
+    const auto rejects_short_names = [&] {
+        const auto fill = cache.get(CachedPipelineId{1}, handle.id(), count_spec, "fill");
+        ASSERT_FALSE(fill);
+        EXPECT_NE(fill.error().message().find("ambiguous Slang entry point: fill"), std::string::npos);
+        const auto clear = cache.get(CachedPipelineId{1}, handle.id(), {}, "clear");
+        ASSERT_FALSE(clear);
+        EXPECT_NE(clear.error().message().find("requires a qualified name: clear"), std::string::npos);
+    };
+    ASSERT_NO_FATAL_FAILURE(rejects_short_names());
+    EXPECT_EQ(loads, 0);
+
+    struct EntryCase {
+        std::string_view name;
+        ShaderSpecializations spec;
+        std::array<std::uint32_t, 3> workgroup;
+    };
+    for (const auto& entry : {EntryCase{"A::fill", count_spec, {4, 1, 1}}, EntryCase{"B::fill", count_spec, {1, 4, 1}},
+                              EntryCase{"B::clear", {}, {1, 1, 1}}}) {
+        SCOPED_TRACE(entry.name);
+        const auto first = cache.get(CachedPipelineId{1}, handle.id(), entry.spec, entry.name);
+        ASSERT_TRUE(first) << first.error().message();
+        ASSERT_TRUE(first->interface);
+        const auto& iface = first->interface->get();
+        ASSERT_EQ(iface.entry_count(), 1u);
+        EXPECT_EQ(iface.entries()[0].name(), entry.name);
+        EXPECT_EQ(iface.entries()[0].workgroup_size(), entry.workgroup);
+
+        const auto again = cache.get(CachedPipelineId{2}, handle.id(), entry.spec, entry.name);
+        ASSERT_TRUE(again) << again.error().message();
+        ASSERT_TRUE(again->interface);
+        EXPECT_EQ(&again->interface->get(), &first->interface->get());
+    }
+    EXPECT_EQ(loads, 3);
+    ASSERT_NO_FATAL_FAILURE(rejects_short_names());
+    EXPECT_EQ(loads, 3);
+}
+
+TEST(ShaderProcessingSlangModule, BakesLoaderDefinesIntoProcessedSlangIrAndRejectsMismatchedDefines) {
+    auto source = memory::Directory::create({});
+    (void)source.insert_file("baked.slang", memory::Value::from_shared(make_bytes(R"slang(
+RWStructuredBuffer<uint> output;
+#ifndef BAKED_WIDTH
+#error missing_baked_define
+#endif
+[shader("compute")] [numthreads(BAKED_WIDTH, 1, 1)]
+void computeMain(uint3 tid : SV_DispatchThreadID) {
+    output[tid.x] = BAKED_VALUE;
+}
+)slang")));
+
+    AssetMeta<ShaderLoader::Settings, ShaderProcessorSettings> meta_file;
+    meta_file.action    = AssetActionType::Process;
+    meta_file.processor = std::string(meta::type_id<ShaderProcessor>{}.name());
+    meta_file.processor_settings_storage.value.preprocess_slang_to_ir = true;
+    meta_file.processor_settings_storage.value.loader_settings.specialization
+        .add_define("BAKED_VALUE", ShaderSpecialization::define(7u))
+        .add_define("BAKED_WIDTH", ShaderSpecialization::define(4u));
+    auto meta_bytes = serialize_asset_meta(meta_file, AssetServer(std::make_shared<AssetSources>()));
+    ASSERT_TRUE(meta_bytes.has_value());
+    (void)source.insert_file("baked.slang.meta",
+                             memory::Value::from_shared(std::make_shared<std::vector<std::byte>>(*meta_bytes)));
+
+    auto env = make_processed_shader_env(source);
+    int loads = 0;
+    install_test_shader_cache(env.app, loads);
+    env.app.run_schedule(Startup);
+
+    auto& server = env.app.resource<AssetServer>();
+    auto handle  = server.load<Shader>(AssetPath("baked.slang"));
+    ASSERT_TRUE(wait_for_loaded(env.app, server, handle.id()));
+    auto shader = env.app.resource<Assets<Shader>>().get(handle.id());
+    ASSERT_TRUE(shader.has_value());
+    ASSERT_TRUE(shader->get().source.is_slang_ir());
+    const auto& ir = std::get<Source::SlangIr>(shader->get().source.data);
+    ASSERT_EQ(ir.baked_defines.size(), 2u);
+    EXPECT_EQ(ir.baked_defines[0].first, "BAKED_VALUE");
+    EXPECT_EQ(ir.baked_defines[1].first, "BAKED_WIDTH");
+
+    auto& cache = env.app.resource_mut<ShaderCache>();
+    // Matching asset defaults (empty pipeline overrides) compile against the baked IR cleanly.
+    auto matched = cache.get(CachedPipelineId{1}, handle.id(), {}, "computeMain");
+    ASSERT_TRUE(matched.has_value()) << matched.error().message();
+    ASSERT_TRUE(matched->interface);
+    EXPECT_EQ(matched->interface->get().entries()[0].workgroup_size(), (std::array<std::uint32_t, 3>{4, 1, 1}));
+    EXPECT_EQ(loads, 1);
+
+    // Explicitly passing the identical define on the pipeline matches baked_defines too.
+    auto same_pipe = cache.get(
+        CachedPipelineId{2}, handle.id(),
+        ShaderSpecializations{}.add_define("BAKED_WIDTH", ShaderSpecialization::define(4u)), "computeMain");
+    ASSERT_TRUE(same_pipe.has_value()) << same_pipe.error().message();
+    EXPECT_EQ(loads, 1);
+
+    // Overriding or adding a define so effective defines != baked_defines must fail with UnsupportedConfiguration.
+    auto override_err = cache.get(
+        CachedPipelineId{3}, handle.id(),
+        ShaderSpecializations{}.add_define("BAKED_WIDTH", ShaderSpecialization::define(8u)), "computeMain");
+    ASSERT_FALSE(override_err.has_value());
+    ASSERT_TRUE(std::holds_alternative<ShaderCacheError::SpecializationConfigError>(override_err.error().data));
+    const auto& cfg_err = std::get<ShaderCacheError::SpecializationConfigError>(override_err.error().data);
+    EXPECT_TRUE(std::holds_alternative<ShaderCacheError::SpecializationConfigError::UnsupportedConfiguration>(
+        cfg_err.cause));
+
+    auto extra_err = cache.get(
+        CachedPipelineId{4}, handle.id(),
+        ShaderSpecializations{}.add_define("EXTRA_MACRO", ShaderSpecialization::define(1)), "computeMain");
+    ASSERT_FALSE(extra_err.has_value());
+    ASSERT_TRUE(std::holds_alternative<ShaderCacheError::SpecializationConfigError>(extra_err.error().data));
+    EXPECT_EQ(loads, 1);
+
+    // Imported Slang dependency defining an extra macro triggers AssetOrigin baked_defines mismatch.
+    const auto dep_id = AssetId<Shader>(uuids::uuid::from_string("00000000-0000-0000-0000-000000ba5ed1").value());
+    auto dep_shader   = Shader::from_slang("module baked.extra_dep;\npublic uint depFn() { return 1u; }\n",
+                                           "baked/extra_dep.slang");
+    dep_shader.specialization.add_define("DEP_ADDED_DEFINE", ShaderSpecialization::define(1u));
+    cache.set_shader(dep_id, std::move(dep_shader));
+
+    auto baked_with_dep = Shader::from_slang_ir(ir.bytes, AssetPath("baked/with_dep.slang"));
+    baked_with_dep.imports.push_back(ShaderImport::custom("baked/extra_dep"));
+    baked_with_dep.specialization.merge(shader->get().specialization);
+    const auto baked_dep_root =
+        AssetId<Shader>(uuids::uuid::from_string("00000000-0000-0000-0000-000000ba5ed2").value());
+    cache.set_shader(baked_dep_root, std::move(baked_with_dep));
+    auto dep_mismatch = cache.get(CachedPipelineId{5}, baked_dep_root, {}, "computeMain");
+    ASSERT_FALSE(dep_mismatch.has_value());
+    ASSERT_TRUE(std::holds_alternative<ShaderCacheError::SpecializationConfigError>(dep_mismatch.error().data));
+
+    // Missing baked define in effective active defines (e.g. baked_defines has BAKED_ONLY, active defines empty).
+    auto stale_baked_id =
+        AssetId<Shader>(uuids::uuid::from_string("00000000-0000-0000-0000-000000ba5ed3").value());
+    cache.set_shader(stale_baked_id,
+                     Shader{
+                         .path   = AssetPath("baked/stale.slang"),
+                         .source = Source::slang_ir(ir.bytes, {{"BAKED_ONLY", "1"}}),
+                     });
+    auto stale_err = cache.get(CachedPipelineId{6}, stale_baked_id, {}, "computeMain");
+    ASSERT_FALSE(stale_err.has_value());
+    ASSERT_TRUE(std::holds_alternative<ShaderCacheError::SpecializationConfigError>(stale_err.error().data));
+}
+
+TEST(ShaderProcessingLoader, FallsBackToSlangTextWhenBakedDefineHasNonDefineKindAndLoadsWgslSpv) {
+    auto source = memory::Directory::create({});
+    (void)source.insert_file("fallback.slang", memory::Value::from_shared(make_bytes(R"slang(
+[shader("compute")] [numthreads(1, 1, 1)]
+void computeMain() {}
+)slang")));
+    AssetMeta<ShaderLoader::Settings, ShaderProcessorSettings> slang_meta;
+    slang_meta.action    = AssetActionType::Process;
+    slang_meta.processor = std::string(meta::type_id<ShaderProcessor>{}.name());
+    slang_meta.processor_settings_storage.value.preprocess_slang_to_ir = true;
+    slang_meta.processor_settings_storage.value.loader_settings.specialization.add_define(
+        "NOT_A_DEFINE", ShaderSpecialization::value(3u));
+    auto slang_meta_bytes = serialize_asset_meta(slang_meta, AssetServer(std::make_shared<AssetSources>()));
+    ASSERT_TRUE(slang_meta_bytes.has_value());
+    (void)source.insert_file("fallback.slang.meta",
+                             memory::Value::from_shared(std::make_shared<std::vector<std::byte>>(*slang_meta_bytes)));
+
+    (void)source.insert_file("cond.wgsl", memory::Value::from_shared(make_bytes("@compute @workgroup_size(1) fn main() {}")));
+    AssetMeta<ShaderLoader::Settings, ShaderProcessorSettings> wgsl_meta;
+    wgsl_meta.action    = AssetActionType::Process;
+    wgsl_meta.processor = std::string(meta::type_id<ShaderProcessor>{}.name());
+    wgsl_meta.processor_settings_storage.value.loader_settings.specialization.add_define(
+        "WGSL_DEF", ShaderSpecialization::define(2u));
+    auto wgsl_meta_bytes = serialize_asset_meta(wgsl_meta, AssetServer(std::make_shared<AssetSources>()));
+    ASSERT_TRUE(wgsl_meta_bytes.has_value());
+    (void)source.insert_file("cond.wgsl.meta",
+                             memory::Value::from_shared(std::make_shared<std::vector<std::byte>>(*wgsl_meta_bytes)));
+
+    (void)source.insert_file("dummy.spv", memory::Value::from_shared(make_bytes("SPV0")));
+
+    auto env = make_processed_shader_env(source);
+    ASSERT_TRUE(preprocess_shader_assets(env, {"fallback.slang", "cond.wgsl", "dummy.spv"}));
+
+    auto& server = env.app.resource<AssetServer>();
+    auto& assets = env.app.resource<Assets<Shader>>();
+    auto h_slang = server.load<Shader>(AssetPath("fallback.slang"));
+    auto h_wgsl  = server.load<Shader>(AssetPath("cond.wgsl"));
+    auto h_spv   = server.load<Shader>(AssetPath("dummy.spv"));
+    ASSERT_TRUE(wait_for_loaded(env.app, server, h_slang.id()));
+    ASSERT_TRUE(wait_for_loaded(env.app, server, h_wgsl.id()));
+    ASSERT_TRUE(wait_for_loaded(env.app, server, h_spv.id()));
+    EXPECT_TRUE(assets.get(h_slang.id())->get().source.is_slang());
+    EXPECT_TRUE(assets.get(h_wgsl.id())->get().source.is_wgsl());
+    EXPECT_TRUE(assets.get(h_spv.id())->get().source.is_spirv());
+}
+
+TEST(ShaderProcessingLoader, ShaderLoaderTracksExplicitOwnerDependenciesWithoutSelfCycle) {
+    auto source = memory::Directory::create({});
+    (void)source.insert_file("lib.slang", memory::Value::from_shared(make_bytes(R"slang(
+module shared.lib;
+public interface IOp { uint eval(); }
+public struct Impl : IOp { public uint eval() { return 11u; } };
+)slang")));
+    (void)source.insert_file("main.slang", memory::Value::from_shared(make_bytes(R"slang(
+import shared.lib;
+extern struct RootOp : IOp = Impl;
+[shader("compute")] [numthreads(1, 1, 1)]
+void computeMain<let N : uint>() {}
+)slang")));
+
+    AssetServer codec_server(std::make_shared<AssetSources>());
+    Assets<Shader> codec_shaders;
+    codec_server.register_asset(codec_shaders);
+    const auto lib_owner  = codec_server.get_or_create_path_handle<Shader>(AssetPath("lib.slang"), std::nullopt);
+    const auto self_owner = codec_server.get_or_create_path_handle<Shader>(AssetPath("main.slang"), std::nullopt);
+
+    AssetMeta<ShaderLoader::Settings, ShaderProcessorSettings> main_meta;
+    main_meta.action = AssetActionType::Load;
+    main_meta.loader = std::string(meta::type_id<ShaderLoader>{}.name());
+    main_meta.loader_settings_storage.value.specialization
+        .add_module(lib_owner, "UnusedLibSlot", ShaderSpecialization::type("Impl"))
+        .add_entry(self_owner, "computeMain", "N", ShaderSpecialization::value(2u));
+    auto main_meta_bytes = serialize_asset_meta(main_meta, codec_server);
+    ASSERT_TRUE(main_meta_bytes.has_value());
+    (void)source.insert_file("main.slang.meta",
+                             memory::Value::from_shared(std::make_shared<std::vector<std::byte>>(*main_meta_bytes)));
+
+    App app = App::create();
+    AssetPlugin plugin;
+    plugin.mode = AssetServerMode::Unprocessed;
+    plugin.register_asset_source(
+        AssetSourceId{},
+        AssetSourceBuilder::create([source]() -> std::unique_ptr<AssetReader> {
+            return std::make_unique<MemoryAssetReader>(source);
+        }));
+    app.add_plugins(plugin);
+    ShaderPlugin shader_plugin;
+    app.add_plugins(shader_plugin);
+    app.run_schedule(Startup);
+
+    auto& server = app.resource<AssetServer>();
+    auto handle  = server.load<Shader>(AssetPath("main.slang"));
+    ASSERT_TRUE(wait_for_loaded(app, server, handle.id()));
+    const auto deps_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!server.is_loaded_with_dependencies(handle.id()) && std::chrono::steady_clock::now() < deps_deadline) {
+        app.run_schedule(PreUpdate);
+        app.run_schedule(PostUpdate);
+        app.run_schedule(Last);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_TRUE(server.is_loaded_with_dependencies(handle.id()));
+
+    auto& shaders   = app.resource<Assets<Shader>>();
+    auto main_asset = shaders.get(handle.id());
+    ASSERT_TRUE(main_asset.has_value());
+    // Explicit owner lib.slang must appear once as a file_dependency, while self_owner must be skipped cleanly.
+    ASSERT_EQ(main_asset->get().file_dependencies.size(), 1u);
+    EXPECT_EQ(main_asset->get().file_dependencies[0].path().value(), AssetPath("lib.slang"));
+    const auto lib_loaded = shaders.get(main_asset->get().file_dependencies[0].id());
+    EXPECT_TRUE(lib_loaded.has_value());
+}

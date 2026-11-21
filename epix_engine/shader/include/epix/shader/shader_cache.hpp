@@ -22,6 +22,7 @@
 #endif
 #include <epix/shader/shader.hpp>
 #include <epix/shader/shader_composer.hpp>
+#include <epix/shader/reflection.hpp>
 
 namespace epix::shader {
 
@@ -41,6 +42,51 @@ struct std::hash<epix::shader::CachedPipelineId> {
 
 namespace epix::shader {
 
+EPIX_EXPORT class EPIX_API VariantKey {
+public:
+    using Arg       = std::pair<ShaderSpecialization::Kind, std::string>;
+    using NamedText = std::pair<std::string, std::string>;
+    struct ModuleVariant {
+        assets::AssetId<Shader> owner;
+        std::vector<Arg> args;
+        bool operator==(const ModuleVariant&) const = default;
+    };
+    struct EntryVariant {
+        std::string name;
+        std::vector<Arg> args;
+        bool operator==(const EntryVariant&) const = default;
+    };
+
+    VariantKey() = default;
+    explicit VariantKey(std::vector<NamedText> defines,
+                        std::vector<ModuleVariant> modules = {},
+                        std::vector<EntryVariant> active_entries = {},
+                        std::vector<NamedText> links = {});
+
+    const std::vector<NamedText>& defines() const noexcept { return defines_; }
+    const std::vector<ModuleVariant>& modules() const noexcept { return modules_; }
+    const std::vector<EntryVariant>& active_entries() const noexcept { return active_entries_; }
+    const std::vector<NamedText>& links() const noexcept { return links_; }
+
+    bool operator==(const VariantKey&) const = default;
+
+private:
+    std::vector<NamedText> defines_;
+    std::vector<ModuleVariant> modules_;
+    std::vector<EntryVariant> active_entries_;
+    std::vector<NamedText> links_;
+};
+
+EPIX_EXPORT struct EPIX_API VariantHash {
+    std::size_t operator()(const VariantKey& key) const noexcept;
+};
+
+/// A retained native handle and optional, read-only reflection borrowed from the cache.
+EPIX_EXPORT struct CompiledShader {
+    wgpu::ShaderModule module;
+    std::optional<std::reference_wrapper<const ShaderInterface>> interface;
+};
+
 /** @brief Cache state stored for one shader asset.
  *
  * This type is exported, but it mainly exists so `ShaderCache` can track which
@@ -50,8 +96,16 @@ namespace epix::shader {
 EPIX_EXPORT struct ShaderData {
     /** @brief Pipelines currently using this shader. */
     std::unordered_set<CachedPipelineId> pipelines;
-    /** @brief Cached compiled modules keyed by definition set. */
-    std::unordered_map<std::vector<ShaderDefVal>, std::shared_ptr<wgpu::ShaderModule>> processed_shaders;
+    struct CachedVariant {
+        wgpu::ShaderModule module;
+        std::optional<ShaderInterface> interface;
+
+        CompiledShader borrow() const {
+            return {module, interface ? std::optional{std::cref(*interface)} : std::nullopt};
+        }
+    };
+    /** @brief Compiled modules keyed by definitions and any entry-point specialization. */
+    std::unordered_map<VariantKey, CachedVariant, VariantHash> processed_shaders;
     /** @brief Imports already matched to concrete shader assets. */
     std::unordered_map<ShaderImport, assets::AssetId<Shader>> resolved_imports;
     /** @brief Shaders that depend on this shader. */
@@ -153,9 +207,6 @@ EPIX_EXPORT struct EPIX_API ShaderCacheError {
             Origin origin;
             std::string detail;
         };
-        struct InactiveTarget {
-            Target target;  // Only a pipeline assignment.
-        };
         struct DuplicateTarget {
             Target target;  // Resolved target, not either alias.
             Origin origin;                     // One configuration supplied both.
@@ -183,8 +234,8 @@ EPIX_EXPORT struct EPIX_API ShaderCacheError {
             std::string detail;                 // No proven target to report.
         };
         using Cause = std::variant<InvalidEntryContext, UnknownTarget, AmbiguousTarget,
-                                   InactiveTarget, DuplicateTarget, MissingParameter,
-                                   WrongKind, ConflictingDefaults, UnsupportedConfiguration,
+                                   DuplicateTarget, MissingParameter, WrongKind,
+                                   ConflictingDefaults, UnsupportedConfiguration,
                                    ReflectionUnavailable>;
         assets::AssetPath shader;
         std::optional<std::string> entry;
@@ -248,17 +299,36 @@ EPIX_EXPORT struct EPIX_API ShaderCache {
 
     /** @brief Get or build one compiled shader variant.
      *
-     * `pipeline` tells the cache which pipeline is using the result.
-     * `id` is the root shader asset.
-     * `shader_defs` are extra definitions for this specific variant.
+     * Registers `requester` as a user and may populate the cache, so `get`
+     * requires mutable, protected access even though reflection is read-only.
+     * In ECS systems, declare that access so the scheduler coordinates it
+     * with systems that update shader assets.
+     * `shader` is the root shader asset.
+     * `specialization` supplies defines, module/entry generic parameters, and
+     * link-time scalar constants for this request.
+     * Ordinary, unspecialized modules can be shared by multiple entry points.
+     * A namespaced Slang entry must use its qualified name (e.g. `Lighting::fill`),
+     * which is also the backend export name. Selecting a single entry specializes
+     * only that entry; omitting `entry` specializes all defined root entries.
+     *
+     * The result's module value retains the native handle. Its optional
+     * reflection is borrowed: read or copy it before cache access ends and
+     * before the variant is invalidated (e.g. by updating an imported shader).
      *
      * If imports are still missing, this returns
      * `ShaderCacheError::import_not_available()` instead of forcing a hard
      * failure.
      */
-    std::expected<std::shared_ptr<wgpu::ShaderModule>, ShaderCacheError> get(CachedPipelineId pipeline,
-                                                                             assets::AssetId<Shader> id,
-                                                                             std::span<const ShaderDefVal> shader_defs);
+    std::expected<CompiledShader, ShaderCacheError> get(
+        CachedPipelineId requester,
+        assets::AssetId<Shader> shader,
+        const ShaderSpecializations& specialization = {},
+        std::string_view entry = {});
+
+    /** @brief Set ambient defines applied to source shaders when not overridden. */
+    void set_global_defines(ShaderSpecializations::Parameters defines);
+    /** @brief Read the current ambient global defines. */
+    const ShaderSpecializations::Parameters& global_defines() const noexcept { return global_defines_; }
 
     /** @brief Insert or replace one shader in the cache.
      *
@@ -287,6 +357,7 @@ EPIX_EXPORT struct EPIX_API ShaderCache {
     std::unordered_map<ShaderImport, assets::AssetId<Shader>> import_path_shaders_;
     std::unordered_map<ShaderImport, std::unordered_set<assets::AssetId<Shader>>> waiting_on_import_;
     ShaderComposer composer_;
+    ShaderSpecializations::Parameters global_defines_;
 
     struct SlangCompiler;
     std::shared_ptr<SlangCompiler> slang_;

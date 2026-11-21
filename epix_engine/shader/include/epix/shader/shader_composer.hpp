@@ -3,7 +3,6 @@
 #ifndef EPIX_CXX_MODULE
 #include <epix/common.hpp>
 #include <expected>
-#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -54,7 +53,7 @@ EPIX_EXPORT struct EPIX_API ShaderComposer {
      */
     std::expected<void, ComposeError> add_module(const std::string& module_name,
                                                  std::string_view source,
-                                                 std::span<const ShaderDefVal> defs);
+                                                 const ShaderSpecializations::Parameters& defs = {});
 
     /** @brief Remove one registered module.
      *
@@ -77,32 +76,32 @@ EPIX_EXPORT struct EPIX_API ShaderComposer {
      */
     std::expected<std::string, ComposeError> compose(std::string_view source,
                                                      std::string_view file_path,
-                                                     std::span<const ShaderDefVal> additional_defs);
+                                                     const ShaderSpecializations::Parameters& additional_defs = {});
 
    private:
     struct ModuleEntry {
-        std::string source;                   // original source (with directives)
-        std::vector<ShaderDefVal> base_defs;  // the module's own always-active defs
+        std::string source;                             // original source (with directives)
+        ShaderSpecializations::Parameters base_defs;    // the module's own always-active defs
     };
 
     std::unordered_map<std::string, ModuleEntry> modules_;
 
     // Build a name→value lookup for quick evaluation of #ifdef conditions.
-    static std::unordered_map<std::string, const ShaderDefVal*> build_def_map(std::span<const ShaderDefVal> a,
-                                                                              std::span<const ShaderDefVal> b = {});
+    static std::unordered_map<std::string, const ShaderSpecialization*> build_def_map(
+        const ShaderSpecializations::Parameters& a, const ShaderSpecializations::Parameters& b = {});
 
     // Evaluate a single #if / #ifdef / #ifndef condition against defs.
     // Native preprocessing evaluates comparisons even inside inactive scopes.
     static std::expected<bool, std::string> eval_condition(
         std::string_view directive, std::string_view expr,
-        const std::unordered_map<std::string, const ShaderDefVal*>& defs);
+        const std::unordered_map<std::string, const ShaderSpecialization*>& defs);
 
     // Internal recursive compose.
     // visiting: set of module names currently being inlined (cycle detection).
     std::expected<std::string, ComposeError> compose_internal(
         std::string_view source,
         std::string_view context_name,
-        const std::unordered_map<std::string, const ShaderDefVal*>& defs,
+        const std::unordered_map<std::string, const ShaderSpecialization*>& defs,
         std::vector<std::string>& visiting);
 };
 

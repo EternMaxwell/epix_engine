@@ -12,7 +12,7 @@ using namespace epix::shader;
 
 TEST(ShaderComposerWgsl, IfdefElseSelectsBranchFromDefinitions) {
     ShaderComposer composer;
-    const std::array fast_defs = {ShaderDefVal::from_bool("USE_FAST")};
+    const ShaderSpecializations::Parameters fast_defs{{"USE_FAST", ShaderSpecialization::define(true)}};
     const char* source =
         "#ifdef USE_FAST\n"
         "fn selected() -> i32 { return 1; }\n"
@@ -33,7 +33,7 @@ TEST(ShaderComposerWgsl, IfdefElseSelectsBranchFromDefinitions) {
 
 TEST(ShaderComposerWgsl, ImportsInsideActiveConditionalAreInlined) {
     ShaderComposer composer;
-    const std::array optional_defs = {ShaderDefVal::from_bool("USE_OPTIONAL")};
+    const ShaderSpecializations::Parameters optional_defs{{"USE_OPTIONAL", ShaderSpecialization::define(true)}};
     ASSERT_TRUE(composer.add_module("math::optional", "fn optional_value() -> i32 { return 7; }\n", {}).has_value());
 
     const char* source =

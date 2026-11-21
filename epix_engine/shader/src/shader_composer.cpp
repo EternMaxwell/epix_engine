@@ -139,12 +139,34 @@ static std::string canonicalize_import_name(std::string_view context_name, std::
     return epix::shader::ShaderImport::asset_path(std::move(resolved)).module_name();
 }
 
+using ParsedDefineValue = std::variant<bool, std::int32_t, std::uint32_t>;
+
+static std::expected<ParsedDefineValue, std::string> parse_define_literal(std::string_view name, std::string_view text) {
+    if (text == "true") return true;
+    if (text == "false") return false;
+    if (text.size() >= 2 && (text.back() == 'u' || text.back() == 'U') && !text.starts_with('-')) {
+        const auto digits = text.substr(0, text.size() - 1);
+        std::uint32_t u = 0;
+        const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), u);
+        if (parsed.ec == std::errc{} && parsed.ptr == digits.data() + digits.size()) return u;
+        return std::unexpected("invalid shader definition value for " + std::string(name) + ": " + std::string(text));
+    }
+    auto digits = text;
+    if (digits.size() >= 2 && (digits.back() == 'i' || digits.back() == 'I')) {
+        digits.remove_suffix(1);
+    }
+    std::int32_t i = 0;
+    const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), i);
+    if (parsed.ec == std::errc{} && parsed.ptr == digits.data() + digits.size()) return i;
+    return std::unexpected("invalid shader definition value for " + std::string(name) + ": " + std::string(text));
+}
+
 // ─── substitute_defs ───────────────────────────────────────────────────────
 // Replace #{NAME} and #NAME occurrences in a line with their def values.
 // #{NAME} is always matched (braced form); #NAME is matched only when the
 // character(s) after the name are non-alphanumeric/non-underscore (word boundary).
 static std::string substitute_defs(std::string_view line,
-                                   const std::unordered_map<std::string, const ShaderDefVal*>& defs) {
+                                   const std::unordered_map<std::string, const ShaderSpecialization*>& defs) {
     std::string out;
     out.reserve(line.size());
     std::size_t i = 0;
@@ -160,7 +182,7 @@ static std::string substitute_defs(std::string_view line,
                 std::string name(line.substr(i + 2, close - i - 2));
                 auto it = defs.find(name);
                 if (it != defs.end()) {
-                    out += it->second->value_as_string();
+                    out += it->second->text();
                     i = close + 1;
                     continue;
                 }
@@ -174,7 +196,7 @@ static std::string substitute_defs(std::string_view line,
             // Only substitute if the name is a known def (avoids clobbering #ifdef etc.)
             auto it = defs.find(name);
             if (it != defs.end()) {
-                out += it->second->value_as_string();
+                out += it->second->text();
                 i = j;
                 continue;
             }
@@ -188,7 +210,7 @@ static std::string substitute_defs(std::string_view line,
 
 std::expected<void, ComposeError> ShaderComposer::add_module(const std::string& module_name,
                                                              std::string_view source,
-                                                             std::span<const ShaderDefVal> defs) {
+                                                             const ShaderSpecializations::Parameters& defs) {
     auto normalized_name = module_name;
     if (!looks_like_asset_context(normalized_name) &&
         !(normalized_name.size() >= 2 && normalized_name.front() == '"' && normalized_name.back() == '"')) {
@@ -198,10 +220,13 @@ std::expected<void, ComposeError> ShaderComposer::add_module(const std::string& 
     if (normalized_name.empty()) {
         return std::unexpected(ComposeError{ComposeError::ParseError{module_name, "empty module name"}});
     }
-    modules_[normalized_name] = ModuleEntry{
-        std::string(source),
-        std::vector<ShaderDefVal>(defs.begin(), defs.end()),
-    };
+    for (const auto& [name, spec] : defs) {
+        if (spec.kind() != ShaderSpecialization::Kind::Define) {
+            return std::unexpected(
+                ComposeError{ComposeError::ParseError{normalized_name, "invalid shader definition kind for " + name}});
+        }
+    }
+    modules_[normalized_name] = ModuleEntry{std::string(source), defs};
     spdlog::trace("[shader.composer] Registered module '{}'.", normalized_name);
     return {};
 }
@@ -224,11 +249,11 @@ bool ShaderComposer::contains_module(const std::string& module_name) const {
 }
 
 // ─── build_def_map ─────────────────────────────────────────────────────────
-std::unordered_map<std::string, const ShaderDefVal*> ShaderComposer::build_def_map(std::span<const ShaderDefVal> a,
-                                                                                   std::span<const ShaderDefVal> b) {
-    std::unordered_map<std::string, const ShaderDefVal*> map;
-    for (const auto& d : a) map[d.name] = &d;
-    for (const auto& d : b) map[d.name] = &d;  // b wins on collision
+std::unordered_map<std::string, const ShaderSpecialization*> ShaderComposer::build_def_map(
+    const ShaderSpecializations::Parameters& a, const ShaderSpecializations::Parameters& b) {
+    std::unordered_map<std::string, const ShaderSpecialization*> map;
+    for (const auto& [name, val] : a) map[name] = &val;
+    for (const auto& [name, val] : b) map[name] = &val;  // b wins on collision
     return map;
 }
 
@@ -237,7 +262,7 @@ std::unordered_map<std::string, const ShaderDefVal*> ShaderComposer::build_def_m
 // expr: the rest of the line after the directive keyword
 std::expected<bool, std::string> ShaderComposer::eval_condition(
     std::string_view directive, std::string_view expr,
-    const std::unordered_map<std::string, const ShaderDefVal*>& defs) {
+    const std::unordered_map<std::string, const ShaderSpecialization*>& defs) {
     const auto name = condition_word(expr);
     if (name.empty()) return std::unexpected("expected shader definition name");
     const auto found = defs.find(std::string(name));
@@ -252,6 +277,11 @@ std::expected<bool, std::string> ShaderComposer::eval_condition(
     const auto value = condition_word(expr, true);
     if (op.empty() || value.empty()) return std::unexpected("expected typed shader definition comparison");
     if (found == defs.end()) return std::unexpected("unknown shader definition: " + std::string(name));
+    if (found->second->kind() != ShaderSpecialization::Kind::Define)
+        return std::unexpected("invalid shader definition kind for " + std::string(name));
+
+    const auto parsed_actual = parse_define_literal(name, found->second->text());
+    if (!parsed_actual) return std::unexpected(parsed_actual.error());
 
     return std::visit([&](const auto& actual) -> std::expected<bool, std::string> {
         using T = std::remove_cvref_t<decltype(actual)>;
@@ -260,10 +290,26 @@ std::expected<bool, std::string> ShaderComposer::eval_condition(
             if (value == "true") expected = true;
             else if (value == "false") expected = false;
             else return std::unexpected("invalid shader definition value for bool: " + std::string(value));
+        } else if constexpr (std::is_same_v<T, std::uint32_t>) {
+            auto digits = value;
+            if (digits.size() >= 2 && (digits.back() == 'u' || digits.back() == 'U')) digits.remove_suffix(1);
+            if (digits.starts_with('-')) {
+                return std::unexpected("invalid shader definition value for " + std::string(name) + ": " +
+                                       std::string(value));
+            }
+            const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), expected);
+            if (parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size()) {
+                return std::unexpected("invalid shader definition value for " + std::string(name) + ": " +
+                                       std::string(value));
+            }
         } else {
-            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), expected);
-            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size())
-                return std::unexpected("invalid shader definition value for " + std::string(name) + ": " + std::string(value));
+            auto digits = value;
+            if (digits.size() >= 2 && (digits.back() == 'i' || digits.back() == 'I')) digits.remove_suffix(1);
+            const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), expected);
+            if (parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size()) {
+                return std::unexpected("invalid shader definition value for " + std::string(name) + ": " +
+                                       std::string(value));
+            }
         }
         if (op == "==") return actual == expected;
         if (op == "!=") return actual != expected;
@@ -272,14 +318,14 @@ std::expected<bool, std::string> ShaderComposer::eval_condition(
         if (op == ">") return actual > expected;
         if (op == ">=") return actual >= expected;
         return std::unexpected("unknown shader definition operator: " + std::string(op));
-    }, found->second->value);
+    }, *parsed_actual);
 }
 
 // ─── compose_internal ──────────────────────────────────────────────────────
 std::expected<std::string, ComposeError> ShaderComposer::compose_internal(
     std::string_view source,
     std::string_view context_name,
-    const std::unordered_map<std::string, const ShaderDefVal*>& defs,
+    const std::unordered_map<std::string, const ShaderSpecialization*>& defs,
     std::vector<std::string>& visiting) {
     std::string output;
     output.reserve(source.size());
@@ -383,7 +429,7 @@ std::expected<std::string, ComposeError> ShaderComposer::compose_internal(
 
                 // Merge base defs of the imported module with current defs
                 auto merged = defs;
-                for (const auto& d : it->second.base_defs) merged.emplace(d.name, &d);
+                for (const auto& [def_name, def_val] : it->second.base_defs) merged.emplace(def_name, &def_val);
 
                 visiting.push_back(import_name);
                 auto inlined = compose_internal(it->second.source, import_name, merged, visiting);
@@ -415,7 +461,13 @@ std::expected<std::string, ComposeError> ShaderComposer::compose_internal(
 // ─── compose (public) ──────────────────────────────────────────────────────
 std::expected<std::string, ComposeError> ShaderComposer::compose(std::string_view source,
                                                                  std::string_view file_path,
-                                                                 std::span<const ShaderDefVal> additional_defs) {
+                                                                 const ShaderSpecializations::Parameters& additional_defs) {
+    for (const auto& [name, spec] : additional_defs) {
+        if (spec.kind() != ShaderSpecialization::Kind::Define) {
+            return std::unexpected(
+                ComposeError{ComposeError::ParseError{std::string(file_path), "invalid shader definition kind for " + name}});
+        }
+    }
     auto defs = build_def_map(additional_defs);
     std::vector<std::string> visiting;
     visiting.push_back(std::string(file_path));
