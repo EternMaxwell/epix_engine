@@ -67,4 +67,5 @@ wgpu::BindGroupLayout BindGroupLayoutCache::get(const wgpu::Device& device,
     m_layouts.emplace(descriptor, layout);
     return layout;
 }
+
 }  // namespace epix::render

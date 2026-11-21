@@ -20,8 +20,9 @@ epix_add_tests(camera)
 epix_add_tests(color)
 epix_add_tests(sprite)
 epix_add_tests(extract)
-# Disabled until Step 1-3 land or dependent extensions are updated:
-# epix_add_tests(render_f)
+# Enable Step 1 render_f core tests (excluding view_relations until Step 2 views land):
+epix_add_tests(render_f SERIAL EXCLUDE_REGEX "/view_relations\\.cpp$")
+# Disabled until Step 2-3 land or dependent extensions are updated:
 # epix_add_tests(render)
 # epix_add_tests(core_graph)
 # epix_add_tests(sprite_render)

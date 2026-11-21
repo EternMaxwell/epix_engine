@@ -1,4 +1,4 @@
-#include <epix/render.hpp>
+#include <epix/render/pipeline.hpp>
 
 namespace epix::render {
 
@@ -70,13 +70,20 @@ bool fragment_equal(const FragmentState& lhs, const FragmentState& rhs) {
 
 bool operator==(const RenderPipelineDescriptor& lhs, const RenderPipelineDescriptor& rhs) {
     if (lhs.label != rhs.label || lhs.layouts != rhs.layouts || lhs.push_constant_ranges != rhs.push_constant_ranges ||
-        !vertex_equal(lhs.vertex, rhs.vertex) || !primitive_equal(lhs.primitive, rhs.primitive) ||
+        lhs.layout_policy != rhs.layout_policy || !vertex_equal(lhs.vertex, rhs.vertex) ||
+        !primitive_equal(lhs.primitive, rhs.primitive) ||
         lhs.depth_stencil.has_value() != rhs.depth_stencil.has_value() ||
         !multisample_equal(lhs.multisample, rhs.multisample) || lhs.fragment.has_value() != rhs.fragment.has_value()) {
         return false;
     }
     if (lhs.depth_stencil && !depth_stencil_equal(*lhs.depth_stencil, *rhs.depth_stencil)) return false;
     return !lhs.fragment || fragment_equal(*lhs.fragment, *rhs.fragment);
+}
+
+bool operator==(const ComputePipelineDescriptor& lhs, const ComputePipelineDescriptor& rhs) {
+    return lhs.label == rhs.label && lhs.layouts == rhs.layouts && lhs.layout_policy == rhs.layout_policy &&
+           lhs.push_constant_ranges == rhs.push_constant_ranges && lhs.shader == rhs.shader &&
+           lhs.specialization == rhs.specialization && lhs.entry_point == rhs.entry_point;
 }
 
 // One counter per id type, owned by the engine so that every image counting

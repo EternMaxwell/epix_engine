@@ -38,7 +38,7 @@ class Graphics : public testing::Test {
         app.add_events<epix::window::WindowClosed>();
         app.add_plugins(epix::time::TimePlugin{}, epix::transform::TransformPlugin{},
                         epix::camera::CameraPlugin{}, assets::AssetPlugin{}, epix::image::ImagePlugin{},
-                        epix::mesh::MeshPlugin{}, shader::ShaderPlugin{}, render::FrameCountPlugin{});
+                        epix::mesh::MeshPlugin{}, shader::ShaderPlugin{});
         render::WgpuSettings settings;
         settings.backends = backend;
         if (!partially_bound) settings.disabled_features.emplace(
@@ -57,7 +57,7 @@ class Graphics : public testing::Test {
         app.run_schedule(epix::app::Last);
     }
 
-    void draw(shader::Shader source, std::vector<render::BindGroupLayoutDescriptor> layouts,
+    void draw(shader::Shader source, std::vector<std::optional<render::BindGroupLayoutDescriptor>> layouts,
               std::span<const wgpu::BindGroup> groups, std::uint32_t width, std::uint32_t height,
               shader::ShaderSpecializations specialization = {}) {
         pixels.clear();

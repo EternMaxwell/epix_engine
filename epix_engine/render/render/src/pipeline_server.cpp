@@ -1,7 +1,7 @@
 
 #include <spdlog/spdlog.h>
 
-#include <epix/render.hpp>
+#include <epix/app.hpp>
 #include <epix/render/pipeline_server.hpp>
 
 using namespace epix::shader;
@@ -53,6 +53,102 @@ PipelineStateRecoverableShaderError make_recoverable_shader_error_state(
     }
 
     return state;
+}
+
+struct ResolvedPipelineLayout {
+    wgpu::PipelineLayout layout;
+    std::vector<wgpu::BindGroupLayout> bind_group_layouts;
+};
+
+std::expected<ResolvedPipelineLayout, PipelineError> resolve_pipeline_layout(
+    const wgpu::Device& device,
+    BindGroupLayoutCache& bind_group_layout_cache,
+    LayoutCache& layout_cache,
+    PipelineLayoutPolicy policy,
+    std::span<const std::optional<BindGroupLayoutDescriptor>> layout_overrides,
+    std::span<const PushConstantRange> push_constant_ranges,
+    const std::shared_ptr<const ShaderInterface>& interface,
+    std::span<const shader::EntryPointId> active_entries) {
+    ResolvedPipelineLayout resolved;
+
+    if (policy == PipelineLayoutPolicy::Native) {
+        if (!layout_overrides.empty()) {
+            resolved.bind_group_layouts.reserve(layout_overrides.size());
+            for (const auto& opt_desc : layout_overrides) {
+                resolved.bind_group_layouts.push_back(
+                    bind_group_layout_cache.get(device, opt_desc ? *opt_desc : BindGroupLayoutDescriptor{}));
+            }
+        }
+        if (!resolved.bind_group_layouts.empty() || !push_constant_ranges.empty()) {
+            resolved.layout = layout_cache.get(device, resolved.bind_group_layouts, push_constant_ranges);
+        }
+        return resolved;
+    }
+
+    if (!interface || active_entries.empty()) {
+        return std::unexpected(PipelineError::IncompatibleReflectedLayout);
+    }
+
+    struct ReflectedBinding {
+        shader::BindingView view;
+        wgpu::ShaderStage stages = wgpu::ShaderStage::eNone;
+    };
+    std::vector<ReflectedBinding> active_bindings;
+    for (const auto ep_id : active_entries) {
+        if (ep_id.index >= interface->entry_count()) {
+            return std::unexpected(PipelineError::IncompatibleReflectedLayout);
+        }
+        const auto ep         = (*interface)[ep_id];
+        const auto stage_flag = ep.stage();
+        for (const auto bv : ep.active_bindings()) {
+            auto it = std::ranges::find_if(active_bindings,
+                                           [&](const ReflectedBinding& item) { return item.view.id() == bv.id(); });
+            if (it != active_bindings.end()) {
+                it->stages |= stage_flag;
+            } else {
+                active_bindings.push_back(ReflectedBinding{bv, stage_flag});
+            }
+        }
+    }
+    std::ranges::sort(active_bindings,
+                      [](const ReflectedBinding& lhs, const ReflectedBinding& rhs) { return lhs.view.id() < rhs.view.id(); });
+
+    std::size_t num_sets = 0;
+    for (const auto& rb : active_bindings) {
+        num_sets = std::max(num_sets, static_cast<std::size_t>(rb.view.set()) + 1);
+    }
+    for (std::size_t s = 0; s < layout_overrides.size(); ++s) {
+        if (layout_overrides[s].has_value()) {
+            num_sets = std::max(num_sets, s + 1);
+        }
+    }
+
+    resolved.bind_group_layouts.reserve(num_sets);
+    std::size_t cursor = 0;
+    for (std::uint32_t s = 0; s < num_sets; ++s) {
+        std::size_t end = cursor;
+        while (end < active_bindings.size() && active_bindings[end].view.set() == s) {
+            ++end;
+        }
+        if (s < layout_overrides.size() && layout_overrides[s].has_value()) {
+            resolved.bind_group_layouts.push_back(bind_group_layout_cache.get(device, *layout_overrides[s]));
+        } else {
+            BindGroupLayoutDescriptor synth_desc;
+            synth_desc.entries.reserve(end - cursor);
+            for (std::size_t i = cursor; i < end; ++i) {
+                auto entry = active_bindings[i].view.to_layout_entry(active_bindings[i].stages);
+                if (!entry) {
+                    return std::unexpected(PipelineError::IncompatibleReflectedLayout);
+                }
+                synth_desc.entries.push_back(*entry);
+            }
+            resolved.bind_group_layouts.push_back(bind_group_layout_cache.get(device, synth_desc));
+        }
+        cursor = end;
+    }
+
+    resolved.layout = layout_cache.get(device, resolved.bind_group_layouts, push_constant_ranges);
+    return resolved;
 }
 
 }  // namespace
@@ -221,22 +317,27 @@ CachedComputePipelineId PipelineServer::queue_compute_pipeline(ComputePipelineDe
     queued_pipelines->push_back(CachedPipeline{std::move(descriptor), PipelineStateQueued{}});
     return id;
 }
-void PipelineServer::block_on_render_pipeline(CachedRenderPipelineId id) {
-    // Match PipelineCache: only an id that has not yet entered the processed
-    // vector requires a queue pass; only a creating task is synchronously
-    // joined. This is safe because this resource has one owning world.
-    if (pipelines.size() <= id.get()) {
+void PipelineServer::block_on_pipeline(std::uint64_t raw_id) {
+    // Only an id that has not yet entered the processed vector requires a queue
+    // pass; only a creating task is synchronously joined. This is safe because
+    // this resource has one owning world.
+    if (pipelines.size() <= raw_id) {
         process_queue();
     }
-    if (pipelines.size() <= id.get()) {
+    if (pipelines.size() <= raw_id) {
         return;
     }
-    auto& state = pipelines[id.get()].state;
+    auto& state = pipelines[raw_id].state;
     if (auto* creating = std::get_if<PipelineStateCreating>(&state)) {
         auto result = creating->get();
         state       = result ? CachedPipelineState{std::move(*result)} : CachedPipelineState{std::move(result.error())};
+        if (std::holds_alternative<Pipeline>(state)) {
+            waiting_pipelines_.erase(raw_id);
+        }
     }
 }
+void PipelineServer::block_on_render_pipeline(CachedRenderPipelineId id) { block_on_pipeline(id.get()); }
+void PipelineServer::block_on_compute_pipeline(CachedComputePipelineId id) { block_on_pipeline(id.get()); }
 void PipelineServer::set_shader(assets::AssetId<Shader> id, Shader shader) {
     // TODO: MSVC partial specialization workaround - cast AssetId<T> to UntypedAssetId
     spdlog::debug("[render.pipeline] Setting shader '{}' (path: {}).", assets::UntypedAssetId(id),
@@ -294,43 +395,65 @@ void PipelineServer::process_pipeline(CachedPipeline& cached_pipeline, shader::C
             wgpu::RenderPipelineDescriptor pipelineDesc;
             wgpu::ShaderModule vertex_module;
             std::optional<wgpu::ShaderModule> fragment_module;
-            wgpu::PipelineLayout layout;
+            std::shared_ptr<const ShaderInterface> interface;
+            std::optional<shader::EntryPointId> vertex_entry;
+            std::optional<shader::EntryPointId> fragment_entry;
             {
-                auto layout_cache  = layout_cache_ptr->lock();
                 auto shader_cache  = shader_cache_ptr->lock();
                 const auto vs_name = descriptor.vertex.entry_point.value_or("main");
                 auto vertex_opt    = shader_cache->get(id, descriptor.vertex.shader,
                                                        descriptor.vertex.specialization, vs_name);
                 if (!vertex_opt) return std::unexpected(vertex_opt.error());
-                vertex_module = std::move(vertex_opt->module);
+                vertex_module                 = std::move(vertex_opt->module);
+                const ShaderInterface* common = vertex_opt->interface ? &vertex_opt->interface->get() : nullptr;
                 if (descriptor.fragment) {
                     const auto fs_name = descriptor.fragment->entry_point.value_or("main");
                     auto fragment_opt  = shader_cache->get(id, descriptor.fragment->shader,
-                                                          descriptor.fragment->specialization, fs_name);
+                                                           descriptor.fragment->specialization, fs_name);
                     if (!fragment_opt) return std::unexpected(fragment_opt.error());
                     fragment_module = std::move(fragment_opt->module);
-                }
-                // Bevy pipeline_cache.rs:519-523: a layout is created when
-                // there are bind-group layouts OR push-constant ranges. The
-                // descriptors are interned first, and the pipeline-layout cache
-                // keys on the resulting native layout ids.
-                if (!descriptor.layouts.empty() || !descriptor.push_constant_ranges.empty()) {
-                    std::vector<wgpu::BindGroupLayout> bind_group_layouts;
-                    bind_group_layouts.reserve(descriptor.layouts.size());
-                    {
-                        auto bind_group_layout_cache = bind_group_layout_cache_ptr->lock();
-                        for (const auto& layout_descriptor : descriptor.layouts) {
-                            bind_group_layouts.push_back(bind_group_layout_cache->get(device, layout_descriptor));
+                    const ShaderInterface* fragment =
+                        fragment_opt->interface ? &fragment_opt->interface->get() : nullptr;
+                    if (common != fragment) {
+                        if (descriptor.layout_policy == PipelineLayoutPolicy::Reflected && common && fragment) {
+                            if (auto merged = ShaderInterface::merge_disjoint(*common, vs_name, *fragment, fs_name)) {
+                                interface = std::make_shared<const ShaderInterface>(std::move(*merged));
+                            }
                         }
+                        common = nullptr;
                     }
-                    layout = layout_cache->get(device, bind_group_layouts, descriptor.push_constant_ranges);
+                }
+                // Copy under the cache lock so neither the GPU task nor ShaderArguments borrows cache storage.
+                if (common) interface = std::make_shared<const ShaderInterface>(*common);
+                if (interface) {
+                    if (auto found = interface->entry(vs_name)) vertex_entry = found->id();
+                    if (descriptor.fragment) {
+                        const auto fs_name = descriptor.fragment->entry_point.value_or("main");
+                        if (auto found = interface->entry(fs_name)) fragment_entry = found->id();
+                    }
                 }
             }
+            if (descriptor.layout_policy == PipelineLayoutPolicy::Reflected &&
+                (!interface || !vertex_entry || (descriptor.fragment && !fragment_entry))) {
+                return std::unexpected(PipelineError::IncompatibleReflectedLayout);
+            }
+            std::vector<shader::EntryPointId> active_entries;
+            if (vertex_entry) active_entries.push_back(*vertex_entry);
+            if (fragment_entry) active_entries.push_back(*fragment_entry);
+
+            ResolvedPipelineLayout resolved_layout;
+            {
+                auto bind_group_layout_cache = bind_group_layout_cache_ptr->lock();
+                auto layout_cache            = layout_cache_ptr->lock();
+                auto resolved                = resolve_pipeline_layout(
+                    device, *bind_group_layout_cache, *layout_cache, descriptor.layout_policy, descriptor.layouts,
+                    descriptor.push_constant_ranges, interface, active_entries);
+                if (!resolved) return std::unexpected(resolved.error());
+                resolved_layout = std::move(*resolved);
+            }
             pipelineDesc.setLabel(std::string_view(descriptor.label));
-            pipelineDesc.setLayout(layout);
-            // The descriptor carries `bevy_mesh::VertexBufferLayout` values, as
-            // Bevy's `VertexState` does; wgpu needs its own layout type, so each
-            // one is converted here with its attribute list.
+            pipelineDesc.setLayout(resolved_layout.layout);
+            // Convert engine VertexBufferLayout entries into native wgpu descriptors.
             std::vector<wgpu::VertexBufferLayout> wgpu_vertex_buffers;
             wgpu_vertex_buffers.reserve(descriptor.vertex.buffers.size());
             for (const auto& buffer : descriptor.vertex.buffers) {
@@ -370,7 +493,8 @@ void PipelineServer::process_pipeline(CachedPipeline& cached_pipeline, shader::C
                     descriptor.label.empty() ? std::string_view("<unnamed>") : std::string_view(descriptor.label));
                 return std::unexpected(PipelineError::CreationFailure);
             }
-            return Pipeline{RenderPipeline(std::move(pipeline))};
+            return Pipeline{RenderPipeline(std::move(pipeline), std::move(interface),
+                                           std::move(resolved_layout.bind_group_layouts), vertex_entry, fragment_entry)};
         };
         schedule_creation(std::move(task));
     };
@@ -379,39 +503,45 @@ void PipelineServer::process_pipeline(CachedPipeline& cached_pipeline, shader::C
                      bind_group_layout_cache_ptr = bind_group_layout_cache, shader_cache_ptr = shader_cache,
                      id]() -> std::expected<Pipeline, PipelineServerError> {
             wgpu::ComputePipelineDescriptor desc;
-            wgpu::PipelineLayout layout;
+            std::shared_ptr<const ShaderInterface> interface;
+            std::optional<shader::EntryPointId> entry_id;
             wgpu::ShaderModule module;
             {
-                auto layout_cache  = layout_cache_ptr->lock();
                 auto shader_cache  = shader_cache_ptr->lock();
                 const auto ep_name = descriptor.entry_point.value_or("main");
                 auto shader_opt    = shader_cache->get(id, descriptor.shader, descriptor.specialization, ep_name);
                 if (!shader_opt) return std::unexpected(shader_opt.error());
                 module = std::move(shader_opt->module);
-                // Bevy pipeline_cache.rs:519-523: a layout is created when
-                // there are bind-group layouts OR push-constant ranges. The
-                // descriptors are interned first, and the pipeline-layout cache
-                // keys on the resulting native layout ids.
-                if (!descriptor.layouts.empty() || !descriptor.push_constant_ranges.empty()) {
-                    std::vector<wgpu::BindGroupLayout> bind_group_layouts;
-                    bind_group_layouts.reserve(descriptor.layouts.size());
-                    {
-                        auto bind_group_layout_cache = bind_group_layout_cache_ptr->lock();
-                        for (const auto& layout_descriptor : descriptor.layouts) {
-                            bind_group_layouts.push_back(bind_group_layout_cache->get(device, layout_descriptor));
-                        }
-                    }
-                    layout = layout_cache->get(device, bind_group_layouts, descriptor.push_constant_ranges);
+                if (shader_opt->interface) {
+                    interface = std::make_shared<const ShaderInterface>(shader_opt->interface->get());
+                    if (auto found = interface->entry(ep_name)) entry_id = found->id();
                 }
             }
+            if (descriptor.layout_policy == PipelineLayoutPolicy::Reflected && (!interface || !entry_id)) {
+                return std::unexpected(PipelineError::IncompatibleReflectedLayout);
+            }
+            std::vector<shader::EntryPointId> active_entries;
+            if (entry_id) active_entries.push_back(*entry_id);
+
+            ResolvedPipelineLayout resolved_layout;
+            {
+                auto bind_group_layout_cache = bind_group_layout_cache_ptr->lock();
+                auto layout_cache            = layout_cache_ptr->lock();
+                auto resolved                = resolve_pipeline_layout(
+                    device, *bind_group_layout_cache, *layout_cache, descriptor.layout_policy, descriptor.layouts,
+                    descriptor.push_constant_ranges, interface, active_entries);
+                if (!resolved) return std::unexpected(resolved.error());
+                resolved_layout = std::move(*resolved);
+            }
             desc.setLabel(std::string_view(descriptor.label))
-                .setLayout(layout)
+                .setLayout(resolved_layout.layout)
                 .setCompute(wgpu::ComputeState().setModule(module).setEntryPoint(
                     descriptor.entry_point.transform([](auto&& s) { return std::string_view(s); })
                         .value_or(std::string_view("main"))));
             auto pipeline = device.createComputePipeline(desc);
             if (!pipeline) return std::unexpected(PipelineError::CreationFailure);
-            return Pipeline{ComputePipeline(std::move(pipeline))};
+            return Pipeline{ComputePipeline(std::move(pipeline), std::move(interface),
+                                            std::move(resolved_layout.bind_group_layouts), entry_id)};
         };
         schedule_creation(std::move(task));
     };
@@ -446,6 +576,9 @@ void PipelineServer::process_pipeline(CachedPipeline& cached_pipeline, shader::C
     if (auto* error = std::get_if<PipelineServerError>(&cached_pipeline.state)) {
         if (auto pipeline_error = std::get_if<PipelineError>(error)) {
             switch (*pipeline_error) {
+                case PipelineError::IncompatibleReflectedLayout:
+                    spdlog::error("[render.pipeline] '{}' has no compatible reflected entry points or layout bindings", pipeline_name);
+                    break;
                 case PipelineError::CreationFailure: {
                     // Bevy treats creation failure as non-retryable (errors
                     // surface through the wgpu error scope); a null pipeline is

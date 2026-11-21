@@ -3,7 +3,6 @@
 #ifndef EPIX_CXX_MODULE
 #include <cstddef>
 #include <epix/common.hpp>
-#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -78,4 +77,5 @@ EPIX_EXPORT struct EPIX_API BindGroupLayoutCache {
    private:
     std::unordered_map<BindGroupLayoutDescriptor, wgpu::BindGroupLayout, BindGroupLayoutDescriptorHash> m_layouts;
 };
+
 }  // namespace epix::render

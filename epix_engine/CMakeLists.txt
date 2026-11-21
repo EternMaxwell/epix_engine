@@ -39,7 +39,7 @@ epix_add_module(sprite)
 # Core F renderer only. Other modules are disabled on disk until Step 2+
 # reactivates them or they are rebuilt as extensions.
 epix_add_module(render/render
-  EXCLUDE_SOURCE_REGEX "/(shader_arguments|view|views_f|window)\\.cpp$")
+  EXCLUDE_SOURCE_REGEX "/(view|views_f|window)\\.cpp$")
 # Disabled higher-level and extension modules:
 # epix_add_module(render/sdl3_render)
 # epix_add_module(render/core_graph)

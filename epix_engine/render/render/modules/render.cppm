@@ -2,18 +2,25 @@ module;
 #include <epix/common.hpp>
 #ifndef EPIX_IMPORT_STD
 #include <algorithm>
+#include <array>
+#include <compare>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
 #include <future>
+#include <iterator>
+#include <map>
 #include <memory>
+#include <optional>
 #include <ranges>
 #include <shared_mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -34,7 +41,6 @@ import epix.app;
 import epix.extract;
 import epix.assets;
 import epix.shader;
-import epix.mesh;
 import BS.thread_pool;
 import webgpu;
 extern "C++" {

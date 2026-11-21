@@ -153,6 +153,7 @@ EPIX_EXPORT using Pipeline = std::variant<RenderPipeline, ComputePipeline>;
 /** @brief Error code for pipeline creation failure. */
 EPIX_EXPORT enum PipelineError {
     CreationFailure,
+    IncompatibleReflectedLayout,
 };
 /** @brief Variant of errors that can occur during pipeline server
  * operations. */
@@ -241,6 +242,9 @@ EPIX_EXPORT struct EPIX_API PipelineServer {
     /** @brief Process a newly queued render pipeline and wait for its
      * in-flight creation task (Bevy `PipelineCache::block_on_render_pipeline`). */
     void block_on_render_pipeline(CachedRenderPipelineId id);
+    /** @brief Process a newly queued compute pipeline and wait for its
+     * in-flight creation task. */
+    void block_on_compute_pipeline(CachedComputePipelineId id);
     /** @brief Get the interned bind group layout for a descriptor (Bevy
      * `PipelineCache::get_bind_group_layout`). Const because the cache is behind
      * the server's mutex, as Bevy's is reachable through `Res<PipelineCache>`. */
@@ -248,6 +252,8 @@ EPIX_EXPORT struct EPIX_API PipelineServer {
 
    private:
     friend struct RenderPlugin;
+
+    void block_on_pipeline(std::uint64_t raw_id);
 
     void set_shader(assets::AssetId<shader::Shader> id, shader::Shader shader);
     void remove_shader(assets::AssetId<shader::Shader> id);

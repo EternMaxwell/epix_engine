@@ -19,6 +19,7 @@
 #include <epix/render/assets.hpp>
 #include <epix/render/pipeline_server.hpp>
 #include <epix/render/schedule.hpp>
+#include <epix/render/shader_arguments.hpp>
 #include <epix/render/specialized_pipeline.hpp>
 #include <epix/render/specializer.hpp>
 
