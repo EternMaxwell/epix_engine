@@ -113,6 +113,7 @@ endfunction()
 # Appends one logical module (a directory holding include/, src/ and/or
 # modules/) to the single engine target.
 function(epix_add_module MODULE_DIR)
+  cmake_parse_arguments(PARSE_ARGV 1 _M "" "EXCLUDE_SOURCE_REGEX;EXCLUDE_MODULE_REGEX" "")
   if(NOT TARGET ${EPIX_ENGINE_TARGET})
     message(FATAL_ERROR "epix_add_module(${MODULE_DIR}) called before ${EPIX_ENGINE_TARGET} was created")
   endif()
@@ -122,7 +123,13 @@ function(epix_add_module MODULE_DIR)
   endif()
 
   file(GLOB_RECURSE _MODULES CONFIGURE_DEPENDS "${_dir}/modules/*.ixx" "${_dir}/modules/*.cppm")
+  if(_M_EXCLUDE_MODULE_REGEX)
+    list(FILTER _MODULES EXCLUDE REGEX "${_M_EXCLUDE_MODULE_REGEX}")
+  endif()
   file(GLOB_RECURSE _SOURCES CONFIGURE_DEPENDS "${_dir}/src/*.c" "${_dir}/src/*.cpp")
+  if(_M_EXCLUDE_SOURCE_REGEX)
+    list(FILTER _SOURCES EXCLUDE REGEX "${_M_EXCLUDE_SOURCE_REGEX}")
+  endif()
   file(GLOB_RECURSE _HEADERS CONFIGURE_DEPENDS "${_dir}/include/**/*.hpp" "${_dir}/include/**/*.h")
 
   if(IS_DIRECTORY "${_dir}/include")

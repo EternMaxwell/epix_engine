@@ -9,18 +9,23 @@ epix_add_tests(ecs)
 epix_add_tests(app)
 epix_add_tests(assets)
 epix_add_tests(time)
-# These tests use the render target introduced by the F shell.
-if(EPIX_ENABLE_TEST)
-  _epix_add_group_executables(image TEST EXCLUDE_REGEX "/sampler_border_gpu_tests[.]cpp$"
-    LINK_LIBS GTest::gtest_main ${EPIX_ENGINE_TARGET})
-  _epix_add_group_executables(shader TEST SERIAL EXCLUDE_REGEX "/shader_specialization_tests[.]cpp$"
-    LINK_LIBS GTest::gtest_main ${EPIX_ENGINE_TARGET})
-  _epix_add_group_executables(mesh TEST EXCLUDE_REGEX "/module/module_test[.]cpp$"
-    LINK_LIBS GTest::gtest_main ${EPIX_ENGINE_TARGET})
-endif()
+epix_add_tests(image)
 epix_add_tests(window)
 epix_add_tests(transform)
+# The shader tests pump schedules from helper threads while waiting on asset loads, so
+# they cannot share the machine with other GPU tests (see cmake/utils.cmake).
+epix_add_tests(shader SERIAL)
+epix_add_tests(mesh)
 epix_add_tests(camera)
 epix_add_tests(color)
 epix_add_tests(sprite)
 epix_add_tests(extract)
+# Disabled until Step 1-3 land or dependent extensions are updated:
+# epix_add_tests(render_f)
+# epix_add_tests(render)
+# epix_add_tests(core_graph)
+# epix_add_tests(sprite_render)
+# epix_add_tests(pbr SERIAL_FILES material_extract_tests.cpp)
+# epix_add_tests(text INCLUDE_DIRS "${EPIX_ENGINE_SOURCE_DIR}/epix_engine/text/src")
+# epix_add_tests(grid)
+# epix_add_tests(grid_gpu)

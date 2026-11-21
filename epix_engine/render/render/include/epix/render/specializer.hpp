@@ -22,11 +22,11 @@ namespace epix::render {
  * through the pipeline server.
  * @tparam T The pipeline/resource type (e.g. RenderPipeline).
  */
-template <typename T>
+EPIX_EXPORT template <typename T>
 struct Specializable;
 
 /** @brief Concept satisfied by valid Specializable specializations. */
-template <typename T>
+EPIX_EXPORT template <typename T>
 concept SpecializableImpl = requires(Specializable<T> s, PipelineServer& server) {
     typename Specializable<T>::Descriptor;
     typename Specializable<T>::CachedId;
@@ -41,7 +41,7 @@ concept SpecializableImpl = requires(Specializable<T> s, PipelineServer& server)
 /** @brief Concept for a type usable as a specializer key (Bevy
  * `SpecializerKey`, specializer.rs:212-219: Clone + Hash + Eq). C++ requires
  * equality-comparable + std::hash-able. */
-template <typename K>
+EPIX_EXPORT template <typename K>
 concept SpecializerKey = requires(const K& key) {
     { std::hash<K>{}(key) } -> std::convertible_to<std::size_t>;
     requires std::equality_comparable<K>;
@@ -53,7 +53,7 @@ concept SpecializerKey = requires(const K& key) {
  * hashable `Key` and a `specialize(key, descriptor)` method that mutates the
  * base descriptor and returns the canonical key used for duplicate detection.
  */
-template <typename T, typename S>
+EPIX_EXPORT template <typename T, typename S>
 concept SpecializerImpl =
     SpecializableImpl<T> && requires(S specializer, typename Specializable<T>::Descriptor& descriptor) {
         typename S::Key;
@@ -69,7 +69,7 @@ concept SpecializerImpl =
  * @tparam T The Specializable resource type.
  * @tparam S The specializer struct.
  */
-template <typename T, typename S>
+EPIX_EXPORT template <typename T, typename S>
     requires SpecializableImpl<T> && SpecializerImpl<T, S>
 struct Variants {
     using Descriptor = typename Specializable<T>::Descriptor;

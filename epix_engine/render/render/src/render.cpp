@@ -6,14 +6,13 @@
 #include <array>
 #include <cctype>
 #include <cstring>
+#include <epix/extract.hpp>
 #include <epix/render.hpp>
 #include <format>
 #include <memory>
 #include <stacktrace>
 #include <vector>
 #include <webgpu/webgpu.hpp>
-
-#include "shared_shader_libraries.hpp"
 
 using namespace epix::render;
 using namespace epix::ecs;
@@ -369,91 +368,26 @@ std::optional<std::uint32_t> epix::render::get_mali_driver_version(const RenderA
 #endif
 }
 
-void epix::render::render_system(World& world) {
-    auto&& graph  = world.resource_mut<graph::RenderGraph>();
-    auto&& device = world.resource<wgpu::Device>();
-    auto&& queue  = world.resource<wgpu::Queue>();
-    graph.update(world);
-    // Bevy render_system (renderer/mod.rs:82-89): after the graph runs, record
-    // the readback copy commands into the same encoder before submitting.
-    const auto result =
-        graph::RenderGraphRunner::run(graph, device, queue, world, [&world](wgpu::CommandEncoder& encoder) {
-            // Optional render extensions append their work after graph output is
-            // complete.  Readback copies deliberately run last, so extensions can
-            // enqueue shared GpuReadbacks for this same submission.
-            if (auto finalizers = world.get_resource<graph::RenderGraphFinalizers>()) {
-                for (auto& callback : finalizers->get().callbacks) callback(world, encoder);
-            }
-            submit_readback_commands(world, encoder);
-        });
-    if (!result) {
-        // Bevy `render_system` (renderer/mod.rs:60-79): on `Err` it logs the
-        // failure headline, then walks the error's `source()` chain link by link
-        // before failing hard. Epix's runner error is a variant rather than a
-        // `std::error::Error`, so the chain is walked explicitly: the top-level
-        // message, then the failing node when the variant carries one.
-        spdlog::error("Error running render graph:");
-        spdlog::error("> {}", result.error().to_string());
-        if (const auto* node_error = std::get_if<graph::RunnerNodeRunError>(std::addressof(result.error()))) {
-            spdlog::error("> failed node: {}", node_error->node.type_index().short_name());
-        }
-        // The encoder is not submitted and this typed failure reaches the
-        // application's terminate handler rather than being silently converted
-        // into a stale frame, matching Bevy's `panic!` here.
-        throw std::runtime_error(std::format("Error running render graph: {}", result.error().to_string()));
-    }
-    // Bevy renderer::render_system presents immediately after graph submission,
-    // while temporary extracted views still exist to drive ViewTarget::needs_present.
-    window::present_windows(world);
+namespace {
+void apply_extract_deferred(World& world) {
+    // Scope Schedules out of World so deferred extract commands never alias resource storage.
+    (void)world.resource_scope([](Schedules& schedules, World& inner_world) {
+        schedules.schedule_mut(epix::extract::ExtractSchedule).apply_deferred(inner_world);
+    });
 }
+}  // namespace
 
 void RenderPlugin::attach(App& app) {
-    spdlog::debug("[render] Attaching RenderPlugin.");
-    // Bevy lib.rs:382: RenderAssetBytesPerFrame lives in the main world; the
-    // limiter + extract/reset systems live in the render app (lib.rs:383-390).
     app.world_mut().init_resource<RenderAssetBytesPerFrame>();
     app.add_sub_app(Render);
-    app.sub_app_mut(Render).then([](App& render_app) {
-        // Bevy's extract closure (lib.rs:506-523): run RenderStartup once,
-        // then entity_sync_system, then ExtractSchedule. The flag is captured
-        // through a shared_ptr so it survives across extract calls.
-        auto should_run_startup = std::make_shared<bool>(true);
-        // AssetExtractionSystems must be registered in the ExtractSchedule for
-        // the extract_*_asset systems' in_set hierarchy (Bevy configure_sets).
-        auto extract_schedule = Schedule(render::ExtractSchedule)
-                                    .with_schedule_config(ecs::ScheduleConfig{
-                                        .executor_config = {.deferred = ecs::DeferredApply::Ignore},
-                                    });
-        extract_schedule.configure_sets(ecs::sets(AssetExtractionSystems{}));
-        render_app
-            .add_schedule(std::move(extract_schedule))
-            // `RenderStartup` runs the render world's one-time setup, where a
-            // system may read a resource an earlier system in the same schedule
-            // created through `Commands` (Bevy's
-            // `init_material_2d_pipeline.after(init_mesh_2d_pipeline)`). Bevy makes
-            // that work by auto-inserting `apply_deferred` sync points between
-            // systems whose commands a later system observes; Epix has no automatic
-            // insertion, so this startup schedule asks for `ApplyDirect`, which
-            // applies each deferred system's commands as soon as it returns — a
-            // superset of the sync points Bevy would insert, scoped to this one
-            // schedule. Replacing it with true auto-insertion is tracked as the
-            // faithful fix.
-            .add_schedule(Schedule(render::RenderStartup)
-                              .with_schedule_config(ecs::ScheduleConfig{
-                                  .executor_config = {.deferred = ecs::DeferredApply::ApplyDirect},
-                              }))
-            .add_schedule(render::Render.render_schedule())
-            .set_extract_fn([should_run_startup](App& render_app, World& main_world) {
-                if (*should_run_startup) {
-                    render_app.run_schedule(RenderStartup);
-                    *should_run_startup = false;
-                }
-                sync_world::entity_sync_system(main_world, render_app.world_mut());
-                render_app.run_schedule(ExtractSchedule);
-            });
-        render_app.schedule_order().insert_begin(render::Render);
-        render_app.world_mut().emplace_resource<graph::RenderGraph>();
-    });
+    auto& target = app.sub_app_mut(Render);
+    target.add_plugins(extract::ExtractPlugin{});
+    auto& extract_config = target.schedules().schedule_mut(extract::ExtractSchedule).default_schedule_config();
+    extract_config.auto_insert_apply_deferred = false;
+    extract_config.apply_final_deferred = false;
+    target.add_schedule(RenderT::render_schedule());
+    target.schedule_order().insert_begin(Render);
+    target.configure_sets(extract::ExtractSchedule, ecs::sets(AssetExtractionSystems{}));
 
     wgpu::Instance instance;
     wgpu::Adapter adapter;
@@ -722,43 +656,19 @@ void RenderPlugin::attach(App& app) {
         render_app.world_mut().insert_resource(device.clone());
         render_app.world_mut().insert_resource(queue.clone());
         render_app.world_mut().insert_resource(limits);
-        render_app.world_mut().init_resource<graph::RenderGraphFinalizers>();
-        // Bevy lib.rs:384: RenderAssetBytesPerFrameLimiter is a render-app
-        // resource (required by prepare_assets / extract/reset systems).
         render_app.world_mut().init_resource<RenderAssetBytesPerFrameLimiter>();
         render_app.world_mut().insert_resource(PipelineServer(device.clone(), synchronous_pipeline_compilation));
         render_app
-            // Bevy lib.rs:383-390: the byte limiter is initialized in the render
-            // app; extract_render_asset_bytes_per_frame runs in ExtractSchedule,
-            // reset_render_asset_bytes_per_frame in RenderSystems::Cleanup.
-            .add_systems(ExtractSchedule,
-                         into(extract_render_asset_bytes_per_frame).set_name("extract render asset bytes per frame"))
-            .add_systems(Render, into(reset_render_asset_bytes_per_frame)
+            .add_systems(extract::ExtractSchedule, into(extract_render_asset_bytes_per_frame))
+            .add_systems(extract::ExtractSchedule, into(PipelineServer::extract_shaders))
+            .add_systems(Render, into(apply_extract_deferred)
+                                     .in_set(RenderSystems::ApplyExtractCommands)
+                                     .set_name("apply extract commands"))
+            .add_systems(Render, into(PipelineServer::process_pipeline_system).in_set(RenderSystems::PrepareAssets))
+            .add_systems(Render, into(reset_render_asset_bytes_per_frame).in_set(RenderSystems::Cleanup))
+            .add_systems(Render, into([](Res<wgpu::Device> dev) { dev->poll(false); })
                                      .in_set(RenderSystems::Cleanup)
-                                     .set_name("reset render asset bytes per frame"))
-            // Bevy lib.rs:488: only PipelineCache::extract_shaders runs in the
-            // ExtractSchedule; process_pipeline_queue_system is chained with
-            // render_system in RenderSystems::Render (lib.rs:495-497).
-            .add_systems(ExtractSchedule, into(PipelineServer::extract_shaders).set_name("extract shaders"))
-            .add_systems(Render, into([](Res<wgpu::Device> device) { device->poll(false); })
-                                     .set_name("device poll")
-                                     .after(RenderSystems::Cleanup))
-            .add_systems(Render, into(PipelineServer::process_pipeline_system, render_system)
-                                     .chain()
-                                     .in_set(RenderSystems::Render)
-                                     .set_names(std::array{"process pipeline", "render system"}))
-            .add_systems(Render,
-                         into([](ecs::World& world) {
-                             // Bevy takes `Schedules` out of the world while the
-                             // extract schedule applies its deferred commands
-                             // (`World::resource_scope`), so the schedule and the
-                             // world are never borrowed at the same time.
-                             (void)world.resource_scope([](ecs::Schedules& schedules, ecs::World& world) {
-                                 schedules.get_schedule_mut(ExtractSchedule).value().get().apply_deferred(world);
-                             });
-                         })
-                             .in_set(RenderSystems::ExtractCommands)
-                             .set_name("apply extract commands"));
+                                     .set_name("device poll"));
     });
 
     app.add_systems(app::Last, into(PipelineServer::sync_main_world_shaders, PipelineServer::process_pipeline_system)
@@ -767,29 +677,5 @@ void RenderPlugin::attach(App& app) {
                                    .set_names(std::array{"sync main pipeline shaders", "process main pipeline"}));
 
     app.add_plugins(shader::ShaderPlugin{});
-    // Bevy RenderPlugin::finish loads maths, color operations and bindless
-    // together (lib.rs:402-404). Register them after ShaderPlugin's loader.
-    register_maths_shader(app.world_mut());
-    epix::render::detail::register_color_and_bindless_shaders(app.world_mut());
-    // WindowRenderPlugin owns ScreenshotPlugin, whose embedded blit shaders
-    // require ShaderPlugin's loader to be registered first.
-    app.add_plugins(render::window::WindowRenderPlugin{});
-    // This is Bevy's render::camera::CameraPlugin. The public main-world
-    // epix::camera::CameraPlugin is deliberately a separate application
-    // plugin, just as bevy_camera::CameraPlugin is outside RenderPlugin.
-    app.add_plugins(render::camera::CameraPlugin{});
-    app.add_plugins(render::view::ViewPlugin{});
-    // Keep the remaining directly comparable plugin order aligned with Bevy
-    // RenderPlugin: Globals, Texture, Mesh, Batching, SyncWorld, Storage,
-    // GpuReadback, then OcclusionCulling.
-    app.add_plugins(render::GlobalsPlugin{});
-    app.add_plugins(render::TexturePlugin{});
-    app.add_plugins(render::mesh::MeshRenderAssetPlugin{});
-    app.add_plugins(render::mesh::MorphPlugin{});
-    app.add_plugins(render::batching::BatchingPlugin{debug_flags});
-    app.add_plugins(sync_world::SyncWorldPlugin{});
-    app.add_plugins(render::StoragePlugin{});
-    app.add_plugins(render::GpuReadbackPlugin{});
-    app.add_plugins(render::experimental::OcclusionCullingPlugin{});
 }
-void RenderPlugin::detach(App& app) noexcept {}
+void RenderPlugin::detach(App&) noexcept {}

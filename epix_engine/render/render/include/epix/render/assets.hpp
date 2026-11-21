@@ -25,8 +25,10 @@
 #include <variant>
 #include <vector>
 #endif
-#include <epix/render/as_bind_group.hpp>
-#include <epix/render/extract.hpp>
+#ifndef EPIX_CXX_MODULE
+#include <epix/extract.hpp>
+#endif
+#include <epix/render/schedule.hpp>
 
 namespace epix::render {
 
@@ -80,8 +82,7 @@ EPIX_EXPORT enum class GpuAssetCreationError {
  * union: no parallel enum discriminator is required. The separate compact
  * creation-error alternative is required for direct nullable wgpu handles. */
 template <typename E>
-using PrepareAssetError =
-    std::variant<RetryNextAssetUpdate<E>, GpuAssetCreationError, render_resource::AsBindGroupError>;
+using PrepareAssetError = std::variant<RetryNextAssetUpdate<E>, GpuAssetCreationError>;
 
 /** @brief True when the RenderAsset specialization provides a take_gpu_data
  * hook (Bevy RenderAsset::take_gpu_data): moves heavy data out of the stored
@@ -502,13 +503,10 @@ void prepare_assets(typename RenderAsset<T>::Param param,
         } else if (auto* retry =
                        std::get_if<RetryNextAssetUpdate<typename RenderAsset<T>::ExtractedAsset>>(&result.error())) {
             prepare_next_frame_assets->pending.emplace_back(id, std::move(retry->asset));
-        } else if (const auto* creation_error = std::get_if<GpuAssetCreationError>(&result.error())) {
-            spdlog::error("Render asset {} GPU creation failed: {}", id.to_string(),
-                          gpu_asset_creation_error_message(*creation_error));
         } else {
-            spdlog::error("Render asset {} bind-group construction failed: {}", id.to_string(),
-                          render_resource::as_bind_group_error_message(
-                              std::get<render_resource::AsBindGroupError>(result.error())));
+            const auto& creation_error = std::get<GpuAssetCreationError>(result.error());
+            spdlog::error("Render asset {} GPU creation failed: {}", id.to_string(),
+                          gpu_asset_creation_error_message(creation_error));
         }
     }
 
@@ -544,13 +542,10 @@ void prepare_assets(typename RenderAsset<T>::Param param,
         } else if (auto* retry =
                        std::get_if<RetryNextAssetUpdate<typename RenderAsset<T>::ExtractedAsset>>(&result.error())) {
             prepare_next_frame_assets->pending.emplace_back(id, std::move(retry->asset));
-        } else if (const auto* creation_error = std::get_if<GpuAssetCreationError>(&result.error())) {
-            spdlog::error("Render asset {} GPU creation failed: {}", id.to_string(),
-                          gpu_asset_creation_error_message(*creation_error));
         } else {
-            spdlog::error("Render asset {} bind-group construction failed: {}", id.to_string(),
-                          render_resource::as_bind_group_error_message(
-                              std::get<render_resource::AsBindGroupError>(result.error())));
+            const auto& creation_error = std::get<GpuAssetCreationError>(result.error());
+            spdlog::error("Render asset {} GPU creation failed: {}", id.to_string(),
+                          gpu_asset_creation_error_message(creation_error));
         }
     }
     extracted_assets->extracted.clear();
@@ -579,7 +574,7 @@ struct RenderAssetPlugin {
             // prepare_assets in the Render schedule's RenderSystems::PrepareAssets
             // (render_asset.rs:142-149) so GPU uploads happen after extract
             // commands are applied and systems can order against preparation.
-            render_app->get().add_systems(ExtractSchedule, ecs::into(extract_render_asset<T>)
+            render_app->get().add_systems(extract::ExtractSchedule, ecs::into(extract_render_asset<T>)
                                                                .in_set(AssetExtractionSystems{})
                                                                .set_name(std::format("extract render asset<{}>",
                                                                                      meta::type_id<T>().short_name())));

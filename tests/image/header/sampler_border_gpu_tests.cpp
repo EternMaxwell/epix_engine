@@ -38,8 +38,7 @@ TEST_P(ImageSamplerBorders, ActualSamplerReturnsItsBorderAndPreservesInteriorTex
     auto app = epix::app::App::create();
     app.add_events<epix::window::WindowClosed>();
     app.add_plugins(epix::time::TimePlugin{}, epix::camera::CameraPlugin{}, epix::assets::AssetPlugin{},
-                    epix::image::ImagePlugin{}, epix::mesh::MeshPlugin{}, epix::shader::ShaderPlugin{},
-                    render::FrameCountPlugin{});
+                    epix::image::ImagePlugin{}, epix::mesh::MeshPlugin{}, epix::shader::ShaderPlugin{});
     ASSERT_NO_THROW(app.add_plugins(render::RenderPlugin{}));
     const auto& world = app.get_sub_app_mut(render::Render)->get().world();
     const auto& device = world.resource<wgpu::Device>();

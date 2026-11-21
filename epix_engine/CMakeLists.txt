@@ -36,7 +36,21 @@ epix_add_module(mesh)
 epix_add_module(camera)
 epix_add_module(color)
 epix_add_module(sprite)
-# The F render target is registered when its framework is introduced.
+# Core F renderer only. Other modules are disabled on disk until Step 2+
+# reactivates them or they are rebuilt as extensions.
+epix_add_module(render/render
+  EXCLUDE_SOURCE_REGEX "/(shader_arguments|view|views_f|window)\\.cpp$")
+# Disabled higher-level and extension modules:
+# epix_add_module(render/sdl3_render)
+# epix_add_module(render/core_graph)
+# epix_add_module(render/imgui)
+# epix_add_module(sprite_render)
+# epix_add_module(pbr)
+# epix_add_module(text)
+# epix_add_module(extension/grid)
+# epix_add_module(extension/grid_gpu)
+# epix_add_module(extension/fallingsand)
+# epix_add_module(experimental/pixelbody)
 epix_add_module_filesets()
 
 # ── Third-party libraries ─────────────────────────────────────────────────

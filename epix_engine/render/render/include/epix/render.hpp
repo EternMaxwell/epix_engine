@@ -16,41 +16,11 @@
 #include <variant>
 #include <webgpu/webgpu.hpp>
 #endif
-#include <epix/render/alpha.hpp>
-#include <epix/render/as_bind_group.hpp>
 #include <epix/render/assets.hpp>
-#include <epix/render/bind_group_entries.hpp>
-#include <epix/render/bind_group_layout_entries.hpp>
-#include <epix/render/binned_phase.hpp>
-#include <epix/render/color_grading.hpp>
-#include <epix/render/erased_render_asset.hpp>
-#include <epix/render/extract.hpp>
-#include <epix/render/fallback_image.hpp>
-#include <epix/render/globals.hpp>
-#include <epix/render/gpu_readback.hpp>
-#include <epix/render/graph.hpp>
-#include <epix/render/image.hpp>
-#include <epix/render/manual_texture_view.hpp>
-#include <epix/render/maths.hpp>
-#include <epix/render/mesh/offset_allocator.hpp>
-#include <epix/render/mesh/render_asset.hpp>
-#include <epix/render/mesh/render_mesh.hpp>
-#include <epix/render/mesh_allocator.hpp>
-#include <epix/render/occlusion_culling.hpp>
-#include <epix/render/pipeline.hpp>
 #include <epix/render/pipeline_server.hpp>
-#include <epix/render/render_debug.hpp>
-#include <epix/render/render_phase.hpp>
-#include <epix/render/render_resource.hpp>
 #include <epix/render/schedule.hpp>
 #include <epix/render/specialized_pipeline.hpp>
 #include <epix/render/specializer.hpp>
-#include <epix/render/storage.hpp>
-#include <epix/render/sync_world.hpp>
-#include <epix/render/texture_attachment.hpp>
-#include <epix/render/view.hpp>
-#include <epix/render/visibility_range.hpp>
-#include <epix/render/window.hpp>
 
 namespace epix::render {
 /**
@@ -414,17 +384,10 @@ EPIX_EXPORT struct EPIX_API RenderPlugin {
     /** @brief Automatic or host-provided renderer creation (Bevy
      * `RenderPlugin::render_creation`). */
     RenderCreation render_creation;
-    /** @brief Debugging flags (Bevy RenderPlugin::debug_flags). */
-    RenderDebugFlags debug_flags;
     /** @brief When true, compile queued pipelines on the render thread rather
      * than the background task pool. Defaults to asynchronous compilation. */
     bool synchronous_pipeline_compilation = false;
     void attach(app::App&);
     void detach(app::App&) noexcept;
 };
-EPIX_API void render_system(ecs::World& world);
 }  // namespace epix::render
-
-// batching.hpp's BatchingPlugin stores RenderDebugFlags by value, so it is
-// included after the RenderDebugFlags definition above.
-#include <epix/render/batching.hpp>

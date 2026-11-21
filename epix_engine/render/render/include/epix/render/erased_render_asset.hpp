@@ -21,9 +21,10 @@
 #include <variant>
 #include <vector>
 #endif
-#include <epix/render/as_bind_group.hpp>
 #include <epix/render/assets.hpp>
-#include <epix/render/extract.hpp>
+#ifndef EPIX_CXX_MODULE
+#include <epix/extract.hpp>
+#endif
 #include <epix/render/schedule.hpp>
 
 namespace epix::render::erased_render_asset {
@@ -41,7 +42,7 @@ struct RetryNextUpdate {
 /** @brief Bevy's tagged preparation error, represented directly as a variant.
  * No parallel discriminator is necessary. */
 template <typename E>
-using PrepareAssetError = std::variant<RetryNextUpdate<E>, GpuAssetCreationError, render_resource::AsBindGroupError>;
+using PrepareAssetError = std::variant<RetryNextUpdate<E>, GpuAssetCreationError>;
 
 /** @brief Trait type to specialize for enabling erased render asset processing.
 
@@ -367,13 +368,10 @@ void prepare_erased_assets(typename ErasedRenderAsset<A>::Param param,
             ++wrote_asset_count;
         } else if (auto* retry = std::get_if<RetryNextUpdate<ExtractedAsset>>(&result.error())) {
             prepare_next_frame->assets.emplace_back(id, std::move(retry->asset));
-        } else if (const auto* creation_error = std::get_if<GpuAssetCreationError>(&result.error())) {
-            spdlog::error("ErasedRenderAsset<{}> GPU creation failed: {}", meta::type_id<A>().short_name(),
-                          gpu_asset_creation_error_message(*creation_error));
         } else {
-            spdlog::error("ErasedRenderAsset<{}> bind group construction failed: {}", meta::type_id<A>().short_name(),
-                          render_resource::as_bind_group_error_message(
-                              std::get<render_resource::AsBindGroupError>(result.error())));
+            const auto& creation_error = std::get<GpuAssetCreationError>(result.error());
+            spdlog::error("ErasedRenderAsset<{}> GPU creation failed: {}", meta::type_id<A>().short_name(),
+                          gpu_asset_creation_error_message(creation_error));
         }
     }
 
@@ -401,13 +399,10 @@ void prepare_erased_assets(typename ErasedRenderAsset<A>::Param param,
             ++wrote_asset_count;
         } else if (auto* retry = std::get_if<RetryNextUpdate<ExtractedAsset>>(&result.error())) {
             prepare_next_frame->assets.emplace_back(id, std::move(retry->asset));
-        } else if (const auto* creation_error = std::get_if<GpuAssetCreationError>(&result.error())) {
-            spdlog::error("ErasedRenderAsset<{}> GPU creation failed: {}", meta::type_id<A>().short_name(),
-                          gpu_asset_creation_error_message(*creation_error));
         } else {
-            spdlog::error("ErasedRenderAsset<{}> bind group construction failed: {}", meta::type_id<A>().short_name(),
-                          render_resource::as_bind_group_error_message(
-                              std::get<render_resource::AsBindGroupError>(result.error())));
+            const auto& creation_error = std::get<GpuAssetCreationError>(result.error());
+            spdlog::error("ErasedRenderAsset<{}> GPU creation failed: {}", meta::type_id<A>().short_name(),
+                          gpu_asset_creation_error_message(creation_error));
         }
     }
 
@@ -434,7 +429,7 @@ struct ErasedRenderAssetPlugin {
                 .world_mut()
                 .init_resource<ErasedRenderAssets<typename ErasedRenderAsset<A>::ErasedAsset>>();
             render_app->get().world_mut().init_resource<PrepareNextFrameAssets<A>>();
-            render_app->get().add_systems(ExtractSchedule, ecs::into(extract_erased_render_asset<A>)
+            render_app->get().add_systems(extract::ExtractSchedule, ecs::into(extract_erased_render_asset<A>)
                                                                .in_set(AssetExtractionSystems{})
                                                                .set_name(std::format("extract erased render asset<{}>",
                                                                                      meta::type_id<A>().short_name())));
