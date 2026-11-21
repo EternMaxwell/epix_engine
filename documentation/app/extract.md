@@ -19,15 +19,16 @@ struct PositionSnapshot { float x; };
 struct SceneSettings { int quality; };
 
 template <>
-struct epix::extract::ExtractComponent<PositionSnapshot> {
+struct epix::extract::ExtractComponent<PositionSnapshot>
+    : epix::extract::ExtractComponentBase {
     using Source = epix::ecs::Ref<Position>;
 
-    static PositionSnapshot extract(const epix::ecs::QueryItem<Source>& source) {
+    static PositionSnapshot extract(const epix::ecs::QueryData<Source>::Item& source) {
         return {source->x};
     }
 
     static void sync(epix::ecs::Mut<PositionSnapshot> target,
-                     const epix::ecs::QueryItem<Source>& source) {
+                     const epix::ecs::QueryData<Source>::Item& source) {
         if (target.get().x != source->x) target.get_mut().x = source->x;
     }
 };
@@ -44,33 +45,38 @@ void add_extraction(epix::app::App& target) {
 
 The template argument is the **target** type. The unspecialized traits copy
 construct it from a source component or resource of the same type on first
-publication and copy assign into an existing target. Custom traits must supply
-both `extract` and `sync`; their contracts are checked by `extract_component`
-and `extract_resource`, respectively.
+publication and copy assign into an existing target when the source `Ref<Out>`
+or `Res<Out>` was added or modified. Custom traits must supply both `extract`
+and `sync`; their contracts are checked by `extract_component` and
+`extract_resource`, respectively.
 
-- A component trait provides readonly query data `Source`, an optional stable
-  membership `Filter` (not a per-run `Added`/`Modified` selection), and an
-  optional readonly system `Param`. A resource trait provides a readonly
-  `Param`, which can combine resources and queries. Both hooks take the same
-  inputs by const lvalue reference to the underlying item. For a normal value
-  item that is `const QueryItem<Source>&` or `const Param&`; if `Param` is
-  `Context&`, for example, both hooks receive `const Context&`.
+- A component trait defines readonly query data `Source` (for example
+  `const T&` or `Ref<T>`), a stable membership `Filter` (not a per-run
+  `Added`/`Modified` selection), and a readonly system `Param`; inheriting
+  `ExtractComponentBase` supplies default `Filter = ecs::Filter<>` and
+  `Param = std::tuple<>` (and allows omitting `param` in `extract`/`sync`
+  when `Param` is `std::tuple<>`). A resource trait defines a readonly `Param`,
+  which can combine resources and queries. Hooks receive
+  `const QueryData<Source>::Item&` (`const QueryItem<Source>&`) and
+  `const SystemParam<Param>::Item&` (stripping references before adding
+  `const&`; if `Param` is `Context&`, for example, hooks receive
+  `const Context&`).
 - `extract` returns an owning `Out` by value and is called only when there is no
-  target output. `sync` returns `void` and updates existing outputs in place.
-  The plugin calls it with a mutable wrapper lvalue (`Mut<Out>` for components,
-  `ResMut<Out>` for resources). Read through `get()` and write with `get_mut()`
-  to avoid marking no-ops as changes. Accepting `Out&` also works, but its
-  implicit mutable conversion marks the target changed on entry.
-- `copy_if_changed` defaults to `false` for specialized traits. Setting it to
-  `true` opts into skipping `sync` when the source query item (component) or
-  `Param` (resource) is neither added nor modified. The checked input must
-  supply `is_added()` and `is_modified()`. The component fast path does not
-  infer changes in extra params; leave it off when those can affect the output.
+  target output. `sync` returns `void` and updates existing outputs in place,
+  handling any change filtering directly as needed. The plugin calls it with a
+  mutable wrapper lvalue (`Mut<Out>` for components, `ResMut<Out>` for
+  resources). Read through `get()` and write with `get_mut()` to avoid marking
+  no-ops as changes. Accepting `Out&` also works, but its implicit mutable
+  conversion marks the target changed on entry.
 - The first component pair is established only when the source matches the
   trait's query and its required parameters validate. Losing membership or a
-  required param later queues withdrawal of that output and keeps the pair.
-  Valid input returning recreates the output on the same target entity. An
-  empty optional param still validates and is passed to the hooks.
+  required param later queues withdrawal of that output: the pair and target
+  entity identity stay alive while another extracted component remains (or is
+  simultaneously extracted in the same apply step), and the target entity is
+  automatically despawned once its last extracted output is withdrawn. Valid
+  input returning while the pair is kept recreates the output on the same
+  target entity. An empty optional param still validates and is passed to the
+  hooks.
 - `target.extract(source)` establishes and repairs **entity identity** before
   running `ExtractSchedule`. It syncs existing outputs **during** the schedule.
   Output creation and withdrawal are structural commands: the default final
@@ -130,10 +136,14 @@ need the source world ID instead.
 Source despawn retires that source's target entity at each target's next
 extraction boundary. Target despawn invalidates only that target world's
 entry; if an extractor still matches and validates at the boundary, it can
-establish a fresh pair. A stale ID does not refer to a recycled entity. Merely
-removing an output component, or ceasing to extract it, does not erase the
-link. Pairs are maintained when the two worlds synchronize, not by a global
-world registry.
+establish a fresh pair. A stale ID does not refer to a recycled entity. When the
+last extracted output on a paired target entity is withdrawn, that target entity
+is automatically despawned at the apply boundary and its `TargetEntities` entry
+is cleared; withdrawing only one output while another remains (or simultaneously
+swapping components in the same apply step), or removing an output component
+directly on the target world while the source still matches, preserves the pair.
+Pairs are maintained when the two worlds synchronize, not by a global world
+registry.
 
 ## Setting up a custom sub-app
 

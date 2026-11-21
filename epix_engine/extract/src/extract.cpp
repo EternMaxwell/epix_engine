@@ -2,7 +2,11 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <span>
+#include <stdexcept>
 #include <unordered_map>
+#include <utility>
 
 namespace epix::extract {
 namespace {
@@ -14,12 +18,18 @@ struct DetachedPair {
 // Source-side events wait only for the affected target's next synchronization.
 struct PendingSourceLinks {
     std::unordered_map<ecs::WorldId, std::vector<DetachedPair>> by_target;
+    std::vector<ecs::WorldId> known_targets;
 };
 
 struct Pairing {
     std::optional<ecs::WorldId> source_world;
     std::vector<detail::Discovery> discovery;
     std::vector<std::pair<ecs::WorldId, DetachedPair>> detached_targets;
+    std::vector<std::uint32_t> live_outputs;
+    std::vector<detail::Binding> zero_candidates;
+    utils::bit_vector zero_queued;
+    std::vector<ecs::Entity> candidates_scratch;
+    bool retire_installed = false;
 };
 
 std::optional<ecs::Entity> target_for(const ecs::World& source, ecs::Entity entity, ecs::WorldId target) {
@@ -30,9 +40,39 @@ std::optional<ecs::Entity> target_for(const ecs::World& source, ecs::Entity enti
 }  // namespace
 
 std::optional<ecs::Entity> TargetEntities::get(ecs::WorldId target) const noexcept {
-    const auto entry = std::ranges::find(entries_, target, &std::pair<ecs::WorldId, ecs::Entity>::first);
-    if (entry != entries_.end()) return entry->second;
-    return std::nullopt;
+    if (has_inline_) return inline_.first == target ? std::optional{inline_.second} : std::nullopt;
+    const auto it = std::ranges::find(overflow_, target, &value_type::first);
+    return it != overflow_.end() ? std::optional{it->second} : std::nullopt;
+}
+
+void TargetEntities::upsert(ecs::WorldId target, ecs::Entity entity) {
+    if (!overflow_.empty()) {
+        if (auto it = std::ranges::find(overflow_, target, &value_type::first); it != overflow_.end()) {
+            it->second = entity;
+        } else {
+            overflow_.emplace_back(target, entity);
+        }
+    } else if (!has_inline_) {
+        inline_     = {target, entity};
+        has_inline_ = true;
+    } else if (inline_.first == target) {
+        inline_.second = entity;
+    } else {
+        overflow_.reserve(2);
+        overflow_.push_back(inline_);
+        overflow_.emplace_back(target, entity);
+        has_inline_ = false;
+    }
+}
+
+void TargetEntities::erase(ecs::WorldId target, ecs::Entity entity) noexcept {
+    if (has_inline_) {
+        if (inline_ == value_type{target, entity}) has_inline_ = false;
+    } else if (std::erase(overflow_, value_type{target, entity}) > 0 && overflow_.size() == 1) {
+        inline_     = overflow_.front();
+        overflow_   = {};
+        has_inline_ = true;
+    }
 }
 
 void TargetEntities::on_replace(ecs::World& world, ecs::HookContext context) {
@@ -47,8 +87,12 @@ void TargetEntities::on_replace(ecs::World& world, ecs::HookContext context) {
 void SourceEntity::on_replace(ecs::World& world, ecs::HookContext context) {
     const auto marker = world.entity(context.entity).get<SourceEntity>();
     if (auto state = world.get_resource_mut<Pairing>(); marker && state) {
-        state->get().detached_targets.emplace_back(marker->get().world(),
-                                                    DetachedPair{marker->get().id(), context.entity});
+        auto& pairing = state->get();
+        if (context.entity.index < pairing.live_outputs.size()) {
+            pairing.live_outputs[context.entity.index] = 0;
+        }
+        pairing.detached_targets.emplace_back(marker->get().world(),
+                                              DetachedPair{marker->get().id(), context.entity});
     }
 }
 
@@ -56,15 +100,83 @@ void detail::PairAccess::require_installed(const app::App& target) {
     if (!target.world().get_resource<Pairing>()) throw std::logic_error("add ExtractPlugin to the target app first");
 }
 
-void detail::PairAccess::add_discovery(app::App& target, Discovery entry) {
-    target.world_mut().resource_mut<Pairing>().discovery.push_back(std::move(entry));
+void detail::PairAccess::register_component(app::App& target, Discovery entry) {
+    require_installed(target);
+    auto& pairing = target.world_mut().resource_mut<Pairing>();
+    if (!pairing.retire_installed) {
+        pairing.retire_installed = true;
+        target.add_systems(ExtractSchedule, ecs::into(RetireEmptyTargetsSystem{}));
+    }
+    pairing.discovery.push_back(std::move(entry));
 }
 
 std::shared_ptr<void> detail::PairAccess::discovery(const ecs::World& target, meta::type_index key) {
     const auto& entries = target.resource<Pairing>().discovery;
-    const auto entry = std::ranges::find(entries, key, &Discovery::key);
+    const auto entry    = std::ranges::find(entries, key, &Discovery::key);
     if (entry == entries.end()) throw std::logic_error("component extraction discovery is not registered");
     return entry->slot;
+}
+
+bool detail::PairAccess::is_single_target_source(const ecs::World& source, ecs::WorldId target) noexcept {
+    const auto pending = source.get_resource<PendingSourceLinks>();
+    if (!pending) return true;
+    const auto& known = pending->get().known_targets;
+    return known.empty() || (known.size() == 1 && known.front() == target);
+}
+
+void detail::PairAccess::note_publication(ecs::World& target_world, const Binding& binding, bool newly_published) {
+    if (!newly_published || !matches(target_world, binding.target, binding.source_world, binding.source)) return;
+    auto& pairing = target_world.resource_mut<Pairing>();
+    if (binding.target.index >= pairing.live_outputs.size()) {
+        pairing.live_outputs.resize(static_cast<std::size_t>(binding.target.index) + 1, 0);
+    }
+    ++pairing.live_outputs[binding.target.index];
+}
+
+void detail::PairAccess::note_withdrawal(ecs::World& target_world, const Binding& binding) {
+    auto& pairing = target_world.resource_mut<Pairing>();
+    if (binding.target.index >= pairing.live_outputs.size() || pairing.live_outputs[binding.target.index] == 0 ||
+        --pairing.live_outputs[binding.target.index] != 0) {
+        return;
+    }
+    if (!pairing.zero_queued.contains(binding.target.index)) {
+        pairing.zero_queued.set(binding.target.index);
+        pairing.zero_candidates.push_back(binding);
+    }
+}
+
+void detail::PairAccess::retire_empty_targets(ecs::World& target_world) {
+    auto& pairing = target_world.resource_mut<Pairing>();
+    if (pairing.zero_candidates.empty()) return;
+    for (const auto& candidate : pairing.zero_candidates) {
+        pairing.zero_queued.reset(candidate.target.index);
+        const bool still_zero = candidate.target.index >= pairing.live_outputs.size() ||
+                                pairing.live_outputs[candidate.target.index] == 0;
+        if (still_zero && matches(target_world, candidate.target, candidate.source_world, candidate.source)) {
+            target_world.entity_mut(candidate.target).despawn();
+        }
+    }
+    pairing.zero_candidates.clear();
+}
+
+void detail::PairAccess::reconcile_detached(ecs::World& target, ecs::World& source) {
+    const auto bound_source = target.resource<Pairing>().source_world;
+    if (!bound_source || *bound_source != source.id()) return;
+    const auto source_world = source.id();
+    const auto target_world = target.id();
+    auto detached_targets   = std::exchange(target.resource_mut<Pairing>().detached_targets, {});
+    for (const auto& [peer_world, pair] : detached_targets) {
+        if (peer_world != source_world || matches(target, pair.target, source_world, pair.source) ||
+            target_for(source, pair.source, target_world) != pair.target) {
+            continue;
+        }
+        if (auto source_entity = source.get_entity_mut(pair.source)) {
+            if (auto links = source_entity->get_mut<TargetEntities>()) {
+                links->get_mut().erase(target_world, pair.target);
+                if (links->get().empty()) source_entity->remove<TargetEntities>();
+            }
+        }
+    }
 }
 
 bool detail::PairAccess::matches(const ecs::World& target, ecs::Entity entity, ecs::WorldId source_world,
@@ -90,38 +202,28 @@ bool detail::PairAccess::synchronize(ecs::World& target, ecs::World& source) {
         // the World's own queue. Do that before validating discovery inputs
         // so an already-queued edit cannot invalidate a candidate afterward.
         // This does not publish buffers owned by ExtractSchedule systems.
-        if (!source.get_resource<PendingSourceLinks>()) source.insert_resource(PendingSourceLinks{});
+        auto& known = source.resource_or_init<PendingSourceLinks>().known_targets;
+        if (std::ranges::find(known, target_world) == known.end()) known.push_back(target_world);
         source.flush();
     }
 
     // Process only this pair of worlds. A replacement hook sees the old value;
     // an unchanged reciprocal link in the final value is still valid.
-    std::vector<DetachedPair> detached_sources;
     if (auto pending = source.get_resource_mut<PendingSourceLinks>()) {
-        auto& by_target = pending->get().by_target;
-        if (auto entry = by_target.find(target_world); entry != by_target.end()) {
-            detached_sources = std::move(entry->second);
-            by_target.erase(entry);
-        }
-    }
-    for (const auto& pair : detached_sources) {
-        if (target_for(source, pair.source, target_world) != pair.target &&
-            matches(target, pair.target, source_world, pair.source)) {
-            target.entity_mut(pair.target).despawn();
+        if (auto entry = pending->get().by_target.extract(target_world)) {
+            for (const auto& pair : entry.mapped()) {
+                if (target_for(source, pair.source, target_world) != pair.target &&
+                    matches(target, pair.target, source_world, pair.source)) {
+                    target.entity_mut(pair.target).despawn();
+                }
+            }
         }
     }
 
-    auto detached_targets = std::exchange(target.resource_mut<Pairing>().detached_targets, {});
-    for (const auto& [peer_world, pair] : detached_targets) {
-        if (peer_world != source_world || matches(target, pair.target, source_world, pair.source) ||
-            target_for(source, pair.source, target_world) != pair.target) {
-            continue;
-        }
-        auto links = source.entity_mut(pair.source).get_mut<TargetEntities>();
-        std::erase(links->get_mut().entries_, std::pair{target_world, pair.target});
-    }
+    reconcile_detached(target, source);
 
-    std::vector<ecs::Entity> candidates;
+    auto& candidates = target.resource_mut<Pairing>().candidates_scratch;
+    candidates.clear();
     for (const auto& entry : target.resource<Pairing>().discovery) {
         entry.collect(entry.slot.get(), target, source, candidates);
     }
@@ -136,14 +238,10 @@ bool detail::PairAccess::synchronize(ecs::World& target, ecs::World& source) {
         const auto created = target.spawn(SourceEntity{source_world, entity}).id();
         if (auto local = source.get_entity_mut(entity)) {
             if (auto links = local->get_mut<TargetEntities>()) {
-                auto& entries = links->get_mut().entries_;
-                const auto entry = std::ranges::find(entries, target_world,
-                                                      &std::pair<ecs::WorldId, ecs::Entity>::first);
-                if (entry == entries.end()) entries.emplace_back(target_world, created);
-                else entry->second = created;
+                links->get_mut().upsert(target_world, created);
             } else {
                 TargetEntities initial;
-                initial.entries_.emplace_back(target_world, created);
+                initial.upsert(target_world, created);
                 local->insert(std::move(initial));
             }
         } else if (matches(target, created, source_world, entity)) {
@@ -158,16 +256,19 @@ void ExtractPlugin::attach(app::App& target) const {
     target.world_mut().insert_resource(Pairing{});
     target.add_schedule(ecs::Schedule(ExtractSchedule));
     target.set_extract_fn([](app::App& target, ecs::World& source) {
-        const auto schedules = target.get_resource<ecs::Schedules>();
-        if (schedules) {
-            const auto schedule = schedules->get().get_schedule(ExtractSchedule);
-            if (schedule && schedule->get().needs_apply_deferred()) {
-                spdlog::error("[extract] Skipping extraction: apply_deferred() is required for the preceding ExtractSchedule run.");
-                return;
-            }
+        auto has_pending_deferred = [&] {
+            const auto schedules = target.get_resource<ecs::Schedules>();
+            const auto schedule  = schedules ? schedules->get().get_schedule(ExtractSchedule) : std::nullopt;
+            return schedule && schedule->get().needs_apply_deferred();
+        };
+        if (has_pending_deferred()) {
+            spdlog::error(
+                "[extract] Skipping extraction: apply_deferred() is required for the preceding ExtractSchedule run.");
+            return;
         }
         if (!detail::PairAccess::synchronize(target.world_mut(), source)) return;
         target.run_schedule(ExtractSchedule);
+        if (!has_pending_deferred()) detail::PairAccess::reconcile_detached(target.world_mut(), source);
     });
 }
 }  // namespace epix::extract

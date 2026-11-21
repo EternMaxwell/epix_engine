@@ -2,6 +2,7 @@
 
 #ifndef EPIX_CXX_MODULE
 #include <algorithm>
+#include <cstddef>
 #include <epix/common.hpp>
 #include <epix/utils.hpp>
 #include <format>
@@ -304,26 +305,34 @@ EPIX_EXPORT struct EPIX_API FilteredAccess {
 
 /** @brief Collection of FilteredAccess entries with a combined Access for conflict detection.
  *  Each system builds a FilteredAccessSet describing all its component/resource accesses. */
-EPIX_EXPORT struct EPIX_API FilteredAccessSet {
+EPIX_EXPORT struct FilteredAccessSet {
    public:
+    EPIX_API FilteredAccessSet();
+    EPIX_API FilteredAccessSet(const FilteredAccessSet&);
+    EPIX_API FilteredAccessSet(FilteredAccessSet&&) noexcept;
+    EPIX_API FilteredAccessSet& operator=(const FilteredAccessSet&);
+    EPIX_API FilteredAccessSet& operator=(FilteredAccessSet&&) noexcept;
+    EPIX_API ~FilteredAccessSet();
+
     /** @brief Get the combined Access of all entries. */
     const Access& combined_access() const noexcept { return _combined_access; }
+    /** @brief Look up the access set associated with an external index, if present. */
+    EPIX_API const FilteredAccessSet* external(std::size_t index) const noexcept;
+    /** @brief Get or create the access set associated with an external index. */
+    EPIX_API FilteredAccessSet& external_mut(std::size_t index);
     /** @brief Check if this set is compatible with another set. */
-    bool is_compatible(const FilteredAccessSet& other) const;
+    EPIX_API bool is_compatible(const FilteredAccessSet& other) const;
     /** @brief Get conflicts between this set and another set. */
-    AccessConflicts get_conflicts(const FilteredAccessSet& other) const;
+    EPIX_API AccessConflicts get_conflicts(const FilteredAccessSet& other) const;
     /** @brief Get conflicts between this set and a single FilteredAccess. */
-    AccessConflicts get_conflicts(const FilteredAccess& other) const;
+    EPIX_API AccessConflicts get_conflicts(const FilteredAccess& other) const;
     /** @brief Add a FilteredAccess entry to this set. */
     void add(FilteredAccess fa) {
         _combined_access.merge(fa.access());
         _filtered_access.emplace_back(std::move(fa));
     }
     /** @brief Merge all entries from another set into this one. */
-    void extend(FilteredAccessSet other) {
-        _combined_access.merge(other._combined_access);
-        _filtered_access.insert_range(_filtered_access.end(), std::move(other._filtered_access));
-    }
+    EPIX_API void extend(FilteredAccessSet other);
 
     /** @brief Add an unfiltered resource read entry. */
     void add_unfiltered_resource_read(TypeId type_id) {
@@ -376,13 +385,13 @@ EPIX_EXPORT struct EPIX_API FilteredAccessSet {
     }
 
     /** @brief Remove all entries and combined access. */
-    void clear() noexcept {
-        _combined_access.clear();
-        _filtered_access.clear();
-    }
+    EPIX_API void clear() noexcept;
 
    private:
+    struct ExternalAccess;
+
     Access _combined_access;
     std::vector<FilteredAccess> _filtered_access;
+    std::vector<ExternalAccess> _external;
 };
 }  // namespace epix::ecs

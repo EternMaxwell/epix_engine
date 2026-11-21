@@ -6,6 +6,7 @@
 #include <optional>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -22,6 +23,8 @@ inline struct PublishTag {} PublishExtract;
 struct Combined { int value; int syncs = 0; };
 struct Count { std::size_t value; };
 struct Selected {};
+struct SwapLeft { int value; };
+struct SwapRight { int value; };
 struct FilteredCopy { int value; };
 struct ResourceOutput { std::unique_ptr<int> value; int syncs = 0; };
 struct SourceResource { int value; };
@@ -37,6 +40,7 @@ inline std::atomic<int> context_fetches = 0;
 struct WritableSource {};
 struct WritableResource {};
 struct MissingSource {};
+struct MissingFilter {};
 struct MissingParam {};
 struct MissingSync {};
 struct MissingResourceSync {};
@@ -48,7 +52,9 @@ struct InvalidComponentParam {};
 struct WrongSharedParam {};
 struct ArgumentFilter {};
 struct NeedsFilterArgument {};
-struct UntrackedSource {};
+struct ConstRefComponent {};
+struct OptItemComponent {};
+struct WrongOptDescriptorComponent {};
 inline std::atomic<int> combined_creations = 0;
 inline std::atomic<int> resource_creations = 0;
 }
@@ -101,7 +107,7 @@ static_assert(query_filter<fx::ArgumentFilter>);
 namespace epix::extract {
 using namespace fx;
 template <>
-struct ExtractComponent<Combined> {
+struct ExtractComponent<Combined> : ExtractComponentBase {
     using Source = ecs::Item<ecs::Ref<A>, ecs::Ref<B>>;
     using Param = ecs::Res<Scale>;
     static Combined extract(const ecs::QueryItem<Source>& source, const Param& scale) {
@@ -138,12 +144,9 @@ struct ExtractResource<Summary> {
 };
 
 template <>
-struct ExtractComponent<FilteredCopy> {
+struct ExtractComponent<FilteredCopy> : ExtractComponentBase {
     using Source = ecs::Ref<A>;
     using Filter = ecs::With<Selected>;
-    // A stable A can need to republish an output. This fixture also covers
-    // an explicitly false policy, as opposed to omitting the trait member.
-    static constexpr bool copy_if_changed = false;
     static FilteredCopy extract(const Source& source) { return {source->x}; }
     static void sync(ecs::Mut<FilteredCopy> target, const Source& source) {
         if (target.get().value != source->x) target.get_mut().value = source->x;
@@ -152,12 +155,12 @@ struct ExtractComponent<FilteredCopy> {
 template <>
 struct ExtractResource<ResourceOutput> {
     using Param = ecs::Res<SourceResource>;
-    static constexpr bool copy_if_changed = true;
     static ResourceOutput extract(const Param& input) {
         ++resource_creations;
         return ResourceOutput{std::make_unique<int>(input->value)};
     }
     static void sync(ecs::ResMut<ResourceOutput>& target, const Param& input) {
+        if (!input.is_added() && !input.is_modified()) return;
         auto& current = target.get_mut();
         *current.value = input->value;
         ++current.syncs;
@@ -173,7 +176,7 @@ struct ExtractResource<OptionalResource> {
 };
 
 template <>
-struct ExtractComponent<ContextComponent> {
+struct ExtractComponent<ContextComponent> : ExtractComponentBase {
     using Source = ecs::Ref<A>;
     using Param = Context&;
     static ContextComponent extract(const Source& data, const Context& context) {
@@ -192,7 +195,7 @@ struct ExtractResource<ContextResource> {
     }
 };
 template <>
-struct ExtractComponent<MutableContextComponent> {
+struct ExtractComponent<MutableContextComponent> : ExtractComponentBase {
     using Source = const A&;
     using Param = Context&;
     static MutableContextComponent extract(const A&, Context&);
@@ -206,7 +209,7 @@ struct ExtractResource<MutableContextResource> {
 };
 
 template <>
-struct ExtractComponent<WritableSource> {
+struct ExtractComponent<WritableSource> : ExtractComponentBase {
     using Source = A&;
     static WritableSource extract(const A&);
     static void sync(WritableSource&, const A&);
@@ -218,9 +221,16 @@ struct ExtractResource<WritableResource> {
     static void sync(WritableResource&, const Param&);
 };
 template <>
-struct ExtractComponent<MissingSource> {
+struct ExtractComponent<MissingSource> : ExtractComponentBase {
     static MissingSource extract(const A&);
     static void sync(MissingSource&, const A&);
+};
+template <>
+struct ExtractComponent<MissingFilter> {
+    using Source = const A&;
+    using Param  = std::tuple<>;
+    static MissingFilter extract(const A&);
+    static void sync(ecs::Mut<MissingFilter>, const A&);
 };
 template <>
 struct ExtractResource<MissingParam> {
@@ -228,7 +238,7 @@ struct ExtractResource<MissingParam> {
     static void sync(MissingParam&, const ecs::Res<Scale>&);
 };
 template <>
-struct ExtractComponent<MissingSync> {
+struct ExtractComponent<MissingSync> : ExtractComponentBase {
     using Source = const A&;
     static MissingSync extract(const A&);
 };
@@ -238,7 +248,7 @@ struct ExtractResource<MissingResourceSync> {
     static MissingResourceSync extract(const Param&);
 };
 template <>
-struct ExtractComponent<WrongExtractReturn> {
+struct ExtractComponent<WrongExtractReturn> : ExtractComponentBase {
     using Source = const A&;
     static const WrongExtractReturn& extract(const A&);
     static void sync(WrongExtractReturn&, const A&);
@@ -250,20 +260,20 @@ struct ExtractResource<WrongSyncReturn> {
     static bool sync(WrongSyncReturn&, const Param&);
 };
 template <>
-struct ExtractComponent<WrongSharedSource> {
+struct ExtractComponent<WrongSharedSource> : ExtractComponentBase {
     using Source = const A&;
     static WrongSharedSource extract(const A&);
     static void sync(WrongSharedSource&, const B&);
 };
 template <>
-struct ExtractComponent<InvalidFilter> {
+struct ExtractComponent<InvalidFilter> : ExtractComponentBase {
     using Source = const A&;
     using Filter = int;
     static InvalidFilter extract(const A&);
     static void sync(InvalidFilter&, const A&);
 };
 template <>
-struct ExtractComponent<InvalidComponentParam> {
+struct ExtractComponent<InvalidComponentParam> : ExtractComponentBase {
     using Source = const A&;
     using Param = int;
     static InvalidComponentParam extract(const A&, const Param&);
@@ -276,18 +286,41 @@ struct ExtractResource<WrongSharedParam> {
     static void sync(WrongSharedParam&, const ecs::Res<Offset>&);
 };
 template <>
-struct ExtractComponent<NeedsFilterArgument> {
+struct ExtractComponent<NeedsFilterArgument> : ExtractComponentBase {
     using Source = const A&;
     using Filter = ArgumentFilter;
     static NeedsFilterArgument extract(const A&);
     static void sync(NeedsFilterArgument&, const A&);
 };
 template <>
-struct ExtractComponent<UntrackedSource> {
+struct ExtractComponent<ConstRefComponent> : ExtractComponentBase {
     using Source = const A&;
-    static constexpr bool copy_if_changed = true;
-    static UntrackedSource extract(const A&);
-    static void sync(UntrackedSource&, const A&);
+    static ConstRefComponent extract(const A&);
+    static void sync(ecs::Mut<ConstRefComponent>, const A&);
+};
+template <>
+struct ExtractComponent<OptItemComponent> : ExtractComponentBase {
+    using Source = ecs::Opt<const A&>;
+    static OptItemComponent extract(const std::optional<std::reference_wrapper<const A>>&);
+    static void sync(ecs::Mut<OptItemComponent>, const std::optional<std::reference_wrapper<const A>>&);
+};
+template <>
+struct ExtractComponent<WrongOptDescriptorComponent> : ExtractComponentBase {
+    using Source = ecs::Opt<const A&>;
+    static WrongOptDescriptorComponent extract(const ecs::Opt<const A&>&);
+    static void sync(ecs::Mut<WrongOptDescriptorComponent>, const ecs::Opt<const A&>&);
+};
+template <>
+struct ExtractComponent<SwapLeft> : ExtractComponentBase {
+    using Source = ecs::Ref<A>;
+    static SwapLeft extract(const Source& source) { return {source->x}; }
+    static void sync(ecs::Mut<SwapLeft> target, const Source& source) { target.get_mut().value = source->x; }
+};
+template <>
+struct ExtractComponent<SwapRight> : ExtractComponentBase {
+    using Source = ecs::Ref<B>;
+    static SwapRight extract(const Source& source) { return {source->x}; }
+    static void sync(ecs::Mut<SwapRight> target, const Source& source) { target.get_mut().value = source->x; }
 };
 }  // namespace epix::extract
 
@@ -306,11 +339,16 @@ static_assert(!extract_component<MutableContextComponent> && !CanExtractComponen
 static_assert(!extract_resource<MutableContextResource> && !CanExtractResource<MutableContextResource>);
 static_assert(!extract_component<WritableSource> && !CanExtractComponent<WritableSource>);
 static_assert(!extract_resource<WritableResource> && !CanExtractResource<WritableResource>);
-static_assert(!extract_component<MissingSource> && !extract_resource<MissingParam>);
+static_assert(!extract_component<MissingSource> && !extract_component<MissingFilter> && !extract_resource<MissingParam>);
 static_assert(!extract_component<MissingSync> && !extract_resource<MissingResourceSync>);
 static_assert(!extract_component<WrongExtractReturn> && !extract_resource<WrongSyncReturn>);
 static_assert(!extract_component<WrongSharedSource> && !extract_component<InvalidFilter>);
-static_assert(!extract_component<InvalidComponentParam> && !extract_component<UntrackedSource>);
+static_assert(!extract_component<InvalidComponentParam>);
+static_assert(extract_component<ConstRefComponent> && CanExtractComponent<ConstRefComponent>);
+static_assert(extract_component<OptItemComponent> && CanExtractComponent<OptItemComponent>);
+static_assert(!extract_component<WrongOptDescriptorComponent>);
+static_assert(epix::ecs::iterable_query<const A&> && !epix::ecs::iterable_query<const A&, ArgumentFilter> &&
+              epix::ecs::iterable_query<const A&, ArgumentFilter, int> && !epix::ecs::iterable_query<const A&, int>);
 static_assert(!extract_component<NeedsFilterArgument> && !extract_resource<WrongSharedParam>);
 
 std::optional<epix::ecs::Entity> paired_target(const epix::app::App& source, const epix::app::App& target,
@@ -688,22 +726,23 @@ TEST(extract, deferred_creation_and_withdrawal_but_existing_sync_is_immediate) {
     EXPECT_TRUE(target.world().entity(*dst).get<A>());
     EXPECT_TRUE(target.get_resource<ResourceOutput>());
     ASSERT_TRUE(target.run_schedule(PublishExtract));
-    EXPECT_EQ(paired_target(source, target, src), dst);
-    EXPECT_FALSE(target.world().entity(*dst).get<A>());
+    EXPECT_FALSE(target.world().get_entity(*dst));
     EXPECT_FALSE(target.get_resource<ResourceOutput>());
 
-    // The preceding run was applied, so recovery starts from an absent Out but
-    // retains the established identity. Apply this run before any next Extract.
+    // Re-adding an extractable component after the empty target entity was
+    // auto-despawned creates a fresh paired entity after deferred publication.
     source.world_mut().entity_mut(src).insert(A{9});
     source.world_mut().insert_resource(SourceResource{33});
     target.extract(source);
-    EXPECT_EQ(paired_target(source, target, src), dst);
-    EXPECT_FALSE(target.world().entity(*dst).get<A>());
+    const auto repaired = paired_target(source, target, src);
+    ASSERT_TRUE(repaired);
+    EXPECT_NE(repaired, dst);
+    EXPECT_FALSE(target.world().entity(*repaired).get<A>());
     EXPECT_FALSE(target.get_resource<ResourceOutput>());
     ASSERT_TRUE(target.run_schedule(PublishExtract));
-    ASSERT_TRUE(target.world().entity(*dst).get<A>());
+    ASSERT_TRUE(target.world().entity(*repaired).get<A>());
     ASSERT_TRUE(target.get_resource<ResourceOutput>());
-    EXPECT_EQ(target.world().entity(*dst).get<A>()->get().x, 9);
+    EXPECT_EQ(target.world().entity(*repaired).get<A>()->get().x, 9);
     EXPECT_EQ(*target.resource<ResourceOutput>().value, 33);
 }
 
@@ -819,14 +858,18 @@ TEST(extract, reference_params_gate_first_pair_and_share_discovery_state_without
 
     source.world_mut().remove_resource<ContextSettings>();
     target.extract(source);
-    EXPECT_EQ(paired_target(source, target, src), dst);
-    EXPECT_FALSE(component());
+    EXPECT_FALSE(target.world().get_entity(*dst));
+    EXPECT_FALSE(paired_target(source, target, src));
+    EXPECT_FALSE(source.world().entity(src).get<extract::TargetEntities>());
     EXPECT_FALSE(target.get_resource<ContextResource>());
     source.world_mut().insert_resource(ContextSettings{20});
     target.extract(source);
-    EXPECT_EQ(paired_target(source, target, src), dst);
-    ASSERT_TRUE(component());
-    EXPECT_EQ(component()->get().value, 30);
+    const auto repaired = paired_target(source, target, src);
+    ASSERT_TRUE(repaired);
+    EXPECT_NE(repaired, dst);
+    const auto repaired_component = target.world().entity(*repaired).get<ContextComponent>();
+    ASSERT_TRUE(repaired_component);
+    EXPECT_EQ(repaired_component->get().value, 30);
 }
 
 TEST(extract, independent_targets_keep_reciprocal_links_across_trait_removal_repairs_and_moves) {
@@ -1163,4 +1206,318 @@ TEST(extract, a_skipped_run_does_not_consume_source_changes_or_param_state) {
     EXPECT_EQ(output()->get().validations, first_validations + 2);
     EXPECT_EQ(context_fetches.load(), fetches_before_skip + 1);
     apply();
+}
+
+TEST(extract, source_entity_equality_and_hash) {
+    using namespace epix;
+
+    // Construct matching and differing SourceEntity instances through real extract runs.
+    auto src_a = app::App::create();
+    auto src_b = app::App::create();
+    auto dst_a = app::App::create();
+    auto dst_b = app::App::create();
+    dst_a.add_plugins(extract::ExtractPlugin{}, extract::ExtractComponentPlugin<A>{});
+    dst_b.add_plugins(extract::ExtractPlugin{}, extract::ExtractComponentPlugin<A>{});
+    const auto s1 = src_a.world_mut().spawn(A{1}).id();
+    const auto s2 = src_a.world_mut().spawn(A{2}).id();
+    const auto s3 = src_b.world_mut().spawn(A{3}).id();
+    dst_a.extract(src_a);
+    dst_b.extract(src_b);
+
+    const auto& m1 = dst_a.world().entity(paired_target(src_a, dst_a, s1).value()).get<extract::SourceEntity>()->get();
+    const auto& m2 = dst_a.world().entity(paired_target(src_a, dst_a, s2).value()).get<extract::SourceEntity>()->get();
+    const auto& m3 = dst_b.world().entity(paired_target(src_b, dst_b, s3).value()).get<extract::SourceEntity>()->get();
+    const auto m1_copy = m1;
+
+    EXPECT_EQ(m1, m1_copy);
+    EXPECT_NE(m1, m2);
+    EXPECT_NE(m1, m3);
+    EXPECT_NE(m1.world(), m3.world());
+    EXPECT_NE(m1.id(), m2.id());
+
+    std::unordered_map<extract::SourceEntity, int> map;
+    map.emplace(m1, 10);
+    map.emplace(m2, 20);
+    map.emplace(m3, 30);
+    EXPECT_EQ(map.at(m1_copy), 10);
+    EXPECT_EQ(map.at(m2), 20);
+    EXPECT_EQ(map.at(m3), 30);
+}
+
+TEST(extract, auto_despawns_target_only_when_last_extracted_component_is_withdrawn) {
+    using namespace epix;
+    using namespace fx;
+    auto source = app::App::create();
+    auto target = app::App::create();
+    target.add_plugins(extract::ExtractPlugin{}, extract::ExtractComponentPlugin<A>{},
+                       extract::ExtractComponentPlugin<FilteredCopy>{});
+    const auto src = source.world_mut().spawn(A{7}, Selected{}).id();
+    target.extract(source);
+    const auto dst = paired_target(source, target, src);
+    ASSERT_TRUE(dst);
+    ASSERT_TRUE(target.world().entity(*dst).get<A>());
+    ASSERT_TRUE(target.world().entity(*dst).get<FilteredCopy>());
+
+    // Removing only FilteredCopy's membership keeps dst alive because A remains.
+    source.world_mut().entity_mut(src).remove<Selected>();
+    target.extract(source);
+    EXPECT_EQ(paired_target(source, target, src), dst);
+    ASSERT_TRUE(target.world().get_entity(*dst));
+    EXPECT_TRUE(target.world().entity(*dst).get<A>());
+    EXPECT_FALSE(target.world().entity(*dst).get<FilteredCopy>());
+
+    // Removing A withdraws the last extracted component -> auto-despawn dst and clear TargetEntities.
+    source.world_mut().entity_mut(src).remove<A>();
+    target.extract(source);
+    EXPECT_FALSE(target.world().get_entity(*dst));
+    EXPECT_FALSE(paired_target(source, target, src));
+    EXPECT_FALSE(source.world().entity(src).get<extract::TargetEntities>());
+
+    // Pre-populated target component before first publish is counted as newly synced.
+    source.world_mut().entity_mut(src).insert(A{9});
+    target.extract(source);
+    const auto next = paired_target(source, target, src);
+    ASSERT_TRUE(next);
+    target.world_mut().entity_mut(*next).insert(SwapRight{55});
+    source.world_mut().entity_mut(src).insert(B{12});
+    target.add_plugins(extract::ExtractComponentPlugin<SwapRight>{});
+    target.extract(source);
+    EXPECT_EQ(target.world().entity(*next).get<SwapRight>()->get().value, 12);
+    source.world_mut().entity_mut(src).remove<A>();
+    target.extract(source);
+    ASSERT_TRUE(target.world().get_entity(*next));
+    EXPECT_TRUE(target.world().entity(*next).get<SwapRight>());
+    source.world_mut().entity_mut(src).remove<B>();
+    target.extract(source);
+    EXPECT_FALSE(target.world().get_entity(*next));
+    EXPECT_FALSE(source.world().entity(src).get<extract::TargetEntities>());
+}
+
+TEST(extract, simultaneous_component_swap_preserves_target_entity_across_registration_orders) {
+    using namespace epix;
+    using namespace fx;
+    for (const bool deferred : {false, true}) {
+        for (const bool left_first : {true, false}) {
+            SCOPED_TRACE(testing::Message() << "deferred=" << deferred << " left_first=" << left_first);
+            auto source = app::App::create();
+            auto target = app::App::create();
+            target.add_plugins(extract::ExtractPlugin{});
+            if (left_first) {
+                target.add_plugins(extract::ExtractComponentPlugin<SwapLeft>{},
+                                   extract::ExtractComponentPlugin<SwapRight>{});
+            } else {
+                target.add_plugins(extract::ExtractComponentPlugin<SwapRight>{},
+                                   extract::ExtractComponentPlugin<SwapLeft>{});
+            }
+            if (deferred) {
+                auto& config = target.schedules().schedule_mut(extract::ExtractSchedule).default_schedule_config();
+                config.auto_insert_apply_deferred = false;
+                config.apply_final_deferred       = false;
+            }
+            auto apply = [&] {
+                if (deferred) {
+                    target.schedules().schedule_mut(extract::ExtractSchedule).apply_deferred(target.world_mut());
+                }
+            };
+
+            const auto src = source.world_mut().spawn(A{10}).id();
+            target.extract(source);
+            apply();
+            const auto dst = paired_target(source, target, src);
+            ASSERT_TRUE(dst);
+            ASSERT_TRUE(target.world().entity(*dst).get<SwapLeft>());
+            EXPECT_EQ(target.world().entity(*dst).get<SwapLeft>()->get().value, 10);
+
+            // Swap A -> B in the same frame: target identity must stay identical.
+            source.world_mut().entity_mut(src).remove<A>();
+            source.world_mut().entity_mut(src).insert(B{42});
+            target.extract(source);
+            apply();
+            EXPECT_EQ(paired_target(source, target, src), dst);
+            ASSERT_TRUE(target.world().get_entity(*dst));
+            EXPECT_FALSE(target.world().entity(*dst).get<SwapLeft>());
+            ASSERT_TRUE(target.world().entity(*dst).get<SwapRight>());
+            EXPECT_EQ(target.world().entity(*dst).get<SwapRight>()->get().value, 42);
+
+            // Withdrawing the remaining SwapRight despawns dst.
+            source.world_mut().entity_mut(src).remove<B>();
+            target.extract(source);
+            apply();
+            EXPECT_FALSE(target.world().get_entity(*dst));
+            if (deferred) {
+                // Reconciled on the next extract when apply_final_deferred was false.
+                target.extract(source);
+            }
+            EXPECT_FALSE(paired_target(source, target, src));
+            EXPECT_FALSE(source.world().entity(src).get<extract::TargetEntities>());
+        }
+    }
+}
+
+TEST(extract, target_entities_sbo_multi_target_overflow_copy_move_and_shrink) {
+    using namespace epix;
+    using namespace fx;
+
+    extract::TargetEntities empty_links;
+    EXPECT_TRUE(empty_links.entries().empty());
+    EXPECT_FALSE(empty_links.get(ecs::WorldId{999}));
+
+    auto source = app::App::create();
+    std::vector<app::App> targets;
+    for (int i = 0; i < 4; ++i) {
+        targets.push_back(app::App::create());
+        targets.back().add_plugins(extract::ExtractPlugin{}, extract::ExtractComponentPlugin<A>{});
+    }
+
+    const auto src = source.world_mut().spawn(A{11}).id();
+    std::vector<ecs::Entity> peers;
+
+    // 1 target: inline SBO=1 storage.
+    targets[0].extract(source);
+    peers.push_back(paired_target(source, targets[0], src).value());
+    {
+        const auto sbo_ref = source.world().entity(src).get<extract::TargetEntities>();
+        ASSERT_TRUE(sbo_ref);
+        EXPECT_EQ(sbo_ref->get().entries().size(), 1u);
+        EXPECT_EQ(sbo_ref->get().get(targets[0].world().id()), peers[0]);
+        EXPECT_FALSE(sbo_ref->get().get(targets[1].world().id()));
+
+        extract::TargetEntities sbo_copy(sbo_ref->get());
+        EXPECT_EQ(sbo_copy.get(targets[0].world().id()), peers[0]);
+        auto* sbo_ptr = &sbo_copy;
+        sbo_copy      = *sbo_ptr;
+        extract::TargetEntities sbo_assign;
+        sbo_assign = sbo_copy;
+        EXPECT_EQ(sbo_assign.entries().size(), 1u);
+        extract::TargetEntities sbo_moved(std::move(sbo_copy));
+        EXPECT_EQ(sbo_moved.get(targets[0].world().id()), peers[0]);
+        EXPECT_TRUE(sbo_copy.entries().empty());
+        sbo_ptr   = &sbo_moved;
+        sbo_moved = std::move(*sbo_ptr);
+        sbo_assign = std::move(sbo_moved);
+        EXPECT_EQ(sbo_assign.get(targets[0].world().id()), peers[0]);
+    }
+
+    // 2 -> 3 -> 4 targets: heap overflow + capacity doubling (2 -> 4).
+    for (std::size_t i = 1; i < 4; ++i) {
+        targets[i].extract(source);
+        peers.push_back(paired_target(source, targets[i], src).value());
+    }
+    {
+        const auto heap_ref = source.world().entity(src).get<extract::TargetEntities>();
+        ASSERT_TRUE(heap_ref);
+        EXPECT_EQ(heap_ref->get().entries().size(), 4u);
+        for (std::size_t i = 0; i < 4; ++i) {
+            EXPECT_EQ(heap_ref->get().get(targets[i].world().id()), peers[i]);
+        }
+        EXPECT_FALSE(heap_ref->get().get(source.world().id()));
+
+        extract::TargetEntities heap_copy(heap_ref->get());
+        EXPECT_EQ(heap_copy.entries().size(), 4u);
+        extract::TargetEntities heap_assign;
+        heap_assign = heap_copy;
+        for (std::size_t i = 0; i < 4; ++i) {
+            EXPECT_EQ(heap_assign.get(targets[i].world().id()), peers[i]);
+        }
+        extract::TargetEntities heap_moved(std::move(heap_copy));
+        EXPECT_EQ(heap_moved.entries().size(), 4u);
+        EXPECT_TRUE(heap_copy.entries().empty());
+        heap_assign = std::move(heap_moved);
+        EXPECT_EQ(heap_assign.entries().size(), 4u);
+    }
+
+    // Shrink 4 -> 3 -> 2 -> 1 (inline demotion) -> 0 via withdrawn target components.
+    source.world_mut().entity_mut(src).remove<A>();
+    targets[1].extract(source);
+    EXPECT_EQ(source.world().entity(src).get<extract::TargetEntities>()->get().entries().size(), 3u);
+    targets[3].extract(source);
+    EXPECT_EQ(source.world().entity(src).get<extract::TargetEntities>()->get().entries().size(), 2u);
+    targets[0].extract(source);
+    {
+        const auto shrunk_ref = source.world().entity(src).get<extract::TargetEntities>();
+        ASSERT_TRUE(shrunk_ref);
+        EXPECT_EQ(shrunk_ref->get().entries().size(), 1u);
+        EXPECT_EQ(shrunk_ref->get().get(targets[2].world().id()), peers[2]);
+    }
+    targets[2].extract(source);
+    EXPECT_FALSE(source.world().entity(src).get<extract::TargetEntities>());
+}
+
+TEST(extract, parallel_executors_and_multi_word_steady_state_preserve_identity_and_isolation) {
+    using namespace epix;
+    using namespace fx;
+
+    for (const bool use_taskflow : {true, false}) {
+        SCOPED_TRACE(testing::Message() << "use_taskflow=" << use_taskflow);
+        auto source = app::App::create();
+        auto target = app::App::create();
+        target.add_plugins(extract::ExtractPlugin{}, extract::ExtractComponentPlugin<A>{},
+                           extract::ExtractComponentPlugin<FilteredCopy>{},
+                           extract::ExtractComponentPlugin<SwapLeft>{},
+                           extract::ExtractComponentPlugin<SwapRight>{});
+        auto& schedule = target.schedules().schedule_mut(extract::ExtractSchedule);
+        if (use_taskflow) {
+            schedule.set_executor(std::make_unique<ecs::executors::TaskflowExecutor>(4));
+        } else {
+            schedule.set_executor(std::make_unique<ecs::executors::MultithreadClassicExecutor>());
+        }
+
+        // Add a target-world writer touching B while SwapRight reads source B, verifying cross-world isolation.
+        target.world_mut().spawn(B{1});
+        int local_b_updates = 0;
+        target.add_systems(extract::ExtractSchedule, ecs::into([&](ecs::Query<ecs::Mut<B>> local_bs) {
+                               for (auto&& b : local_bs.iter()) b->x += 1;
+                               ++local_b_updates;
+                           }));
+
+        std::vector<ecs::Entity> srcs;
+        srcs.reserve(80);
+        for (int i = 0; i < 80; ++i) {
+            if (i % 2 == 0) {
+                srcs.push_back(source.world_mut().spawn(A{i + 1}, Selected{}).id());
+            } else {
+                srcs.push_back(source.world_mut().spawn(A{i + 1}).id());
+            }
+        }
+
+        // Frame 1: initial extraction across >64 entities (multiple bitset words).
+        target.extract(source);
+        std::vector<ecs::Entity> initial_dsts;
+        initial_dsts.reserve(srcs.size());
+        for (std::size_t i = 0; i < srcs.size(); ++i) {
+            const auto dst = paired_target(source, target, srcs[i]);
+            ASSERT_TRUE(dst);
+            initial_dsts.push_back(*dst);
+            EXPECT_EQ(target.world().entity(*dst).get<A>()->get().x, static_cast<int>(i + 1));
+            EXPECT_EQ(target.world().entity(*dst).get<SwapLeft>()->get().value, static_cast<int>(i + 1));
+            EXPECT_EQ(static_cast<bool>(target.world().entity(*dst).get<FilteredCopy>()), i % 2 == 0);
+        }
+
+        // Frame 2: steady-state unchanged frame exercises fast paths with zero structural changes.
+        target.extract(source);
+        for (std::size_t i = 0; i < srcs.size(); ++i) {
+            EXPECT_EQ(paired_target(source, target, srcs[i]), initial_dsts[i]);
+        }
+
+        // Frame 3: swap A -> B on entities spanning both bitset words while retiring the last component on idx 5 & 71.
+        source.world_mut().entity_mut(srcs[70]).remove<A>();
+        source.world_mut().entity_mut(srcs[70]).remove<Selected>();
+        source.world_mut().entity_mut(srcs[70]).insert(B{700});
+        source.world_mut().entity_mut(srcs[5]).remove<A>();
+        source.world_mut().entity_mut(srcs[71]).remove<A>();
+
+        target.extract(source);
+        EXPECT_EQ(paired_target(source, target, srcs[70]), initial_dsts[70]);
+        ASSERT_TRUE(target.world().get_entity(initial_dsts[70]));
+        EXPECT_FALSE(target.world().entity(initial_dsts[70]).get<A>());
+        EXPECT_FALSE(target.world().entity(initial_dsts[70]).get<SwapLeft>());
+        ASSERT_TRUE(target.world().entity(initial_dsts[70]).get<SwapRight>());
+        EXPECT_EQ(target.world().entity(initial_dsts[70]).get<SwapRight>()->get().value, 700);
+
+        EXPECT_FALSE(target.world().get_entity(initial_dsts[5]));
+        EXPECT_FALSE(target.world().get_entity(initial_dsts[71]));
+        EXPECT_FALSE(paired_target(source, target, srcs[5]));
+        EXPECT_FALSE(paired_target(source, target, srcs[71]));
+        EXPECT_EQ(local_b_updates, 3);
+    }
 }

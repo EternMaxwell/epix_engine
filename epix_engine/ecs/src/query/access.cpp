@@ -61,8 +61,8 @@ bool Access::is_resource_compatible(const Access& other) const {
     if (writes_all_resources) return !other.has_any_resource_read();
     if (other.writes_all_resources) return !has_any_resource_read();
 
-    if (reads_all_resources) return other.has_any_resource_write();
-    if (other.reads_all_resources) return has_any_resource_write();
+    if (reads_all_resources) return !other.has_any_resource_write();
+    if (other.reads_all_resources) return !has_any_resource_write();
 
     return resource_writes.is_disjoint(other.resource_read_writes) &&
            other.resource_writes.is_disjoint(resource_read_writes);
@@ -163,12 +163,74 @@ AccessConflicts FilteredAccess::get_conflicts(const FilteredAccess& other) const
     return AccessConflicts{.all = false, .ids = {}};
 }
 
-bool FilteredAccessSet::is_compatible(const FilteredAccessSet& other) const {
-    if (_combined_access.is_compatible(other._combined_access)) return true;
-    for (auto&& [lhs, rhs] : std::views::cartesian_product(_filtered_access, other._filtered_access)) {
-        if (!lhs.is_compatible(rhs)) return false;
+struct FilteredAccessSet::ExternalAccess {
+    std::size_t index = 0;
+    FilteredAccessSet access;
+};
+
+FilteredAccessSet::FilteredAccessSet()                                       = default;
+FilteredAccessSet::FilteredAccessSet(const FilteredAccessSet&)               = default;
+FilteredAccessSet::FilteredAccessSet(FilteredAccessSet&&) noexcept           = default;
+FilteredAccessSet& FilteredAccessSet::operator=(const FilteredAccessSet&)    = default;
+FilteredAccessSet& FilteredAccessSet::operator=(FilteredAccessSet&&) noexcept = default;
+FilteredAccessSet::~FilteredAccessSet()                                      = default;
+
+const FilteredAccessSet* FilteredAccessSet::external(std::size_t index) const noexcept {
+    const auto it = std::ranges::lower_bound(_external, index, {}, &ExternalAccess::index);
+    if (it != _external.end() && it->index == index) return &it->access;
+    return nullptr;
+}
+
+FilteredAccessSet& FilteredAccessSet::external_mut(std::size_t index) {
+    const auto it = std::ranges::lower_bound(_external, index, {}, &ExternalAccess::index);
+    if (it != _external.end() && it->index == index) return it->access;
+    return _external.emplace(it, ExternalAccess{index, FilteredAccessSet{}})->access;
+}
+
+void FilteredAccessSet::extend(FilteredAccessSet other) {
+    _combined_access.merge(other._combined_access);
+    _filtered_access.insert_range(_filtered_access.end(), std::move(other._filtered_access));
+    for (auto& entry : other._external) {
+        external_mut(entry.index).extend(std::move(entry.access));
+    }
+}
+
+void FilteredAccessSet::clear() noexcept {
+    _combined_access.clear();
+    _filtered_access.clear();
+    _external.clear();
+}
+
+namespace {
+template <typename Entry, typename Fn>
+bool for_matching_external(const std::vector<Entry>& lhs, const std::vector<Entry>& rhs, Fn&& fn) {
+    if (lhs.empty() || rhs.empty()) return true;
+    std::size_t i = 0;
+    std::size_t j = 0;
+    while (i < lhs.size() && j < rhs.size()) {
+        if (lhs[i].index < rhs[j].index) {
+            ++i;
+        } else if (rhs[j].index < lhs[i].index) {
+            ++j;
+        } else {
+            if (!fn(lhs[i].access, rhs[j].access)) return false;
+            ++i;
+            ++j;
+        }
     }
     return true;
+}
+}  // namespace
+
+bool FilteredAccessSet::is_compatible(const FilteredAccessSet& other) const {
+    if (!_combined_access.is_compatible(other._combined_access)) {
+        for (auto&& [lhs, rhs] : std::views::cartesian_product(_filtered_access, other._filtered_access)) {
+            if (!lhs.is_compatible(rhs)) return false;
+        }
+    }
+    return for_matching_external(
+        _external, other._external,
+        [](const FilteredAccessSet& a, const FilteredAccessSet& b) { return a.is_compatible(b); });
 }
 
 AccessConflicts FilteredAccessSet::get_conflicts(const FilteredAccessSet& other) const {
@@ -180,6 +242,10 @@ AccessConflicts FilteredAccessSet::get_conflicts(const FilteredAccessSet& other)
             }
         }
     }
+    for_matching_external(_external, other._external, [&](const FilteredAccessSet& a, const FilteredAccessSet& b) {
+        conflicts.add(a.get_conflicts(b));
+        return true;
+    });
     return conflicts;
 }
 
