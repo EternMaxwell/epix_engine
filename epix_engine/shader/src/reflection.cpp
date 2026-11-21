@@ -76,6 +76,118 @@ std::uint32_t safe_u32(std::size_t val) noexcept {
 
 std::size_t safe_size(std::size_t val) noexcept { return val >= SLANG_UNKNOWN_SIZE ? 0u : val; }
 
+[[nodiscard]] wgpu::ShaderStage slang_stage_to_wgpu(SlangStage stage) noexcept {
+    switch (stage) {
+        case SLANG_STAGE_VERTEX:
+            return wgpu::ShaderStage::eVertex;
+        case SLANG_STAGE_FRAGMENT:
+            return wgpu::ShaderStage::eFragment;
+        case SLANG_STAGE_COMPUTE:
+            return wgpu::ShaderStage::eCompute;
+        default:
+            return wgpu::ShaderStage::eNone;
+    }
+}
+
+[[nodiscard]] wgpu::TextureViewDimension slang_shape_to_wgpu_view_dimension(SlangResourceShape raw) noexcept {
+    const auto base      = static_cast<SlangResourceShape>(raw & SLANG_RESOURCE_BASE_SHAPE_MASK);
+    const bool is_array  = (raw & SLANG_TEXTURE_ARRAY_FLAG) != 0;
+    switch (base) {
+        case SLANG_TEXTURE_1D:
+            return is_array ? wgpu::TextureViewDimension::eUndefined : wgpu::TextureViewDimension::e1D;
+        case SLANG_TEXTURE_2D:
+            return is_array ? wgpu::TextureViewDimension::e2DArray : wgpu::TextureViewDimension::e2D;
+        case SLANG_TEXTURE_CUBE:
+            return is_array ? wgpu::TextureViewDimension::eCubeArray : wgpu::TextureViewDimension::eCube;
+        case SLANG_TEXTURE_3D:
+            return is_array ? wgpu::TextureViewDimension::eUndefined : wgpu::TextureViewDimension::e3D;
+        default:
+            return wgpu::TextureViewDimension::eUndefined;
+    }
+}
+
+[[nodiscard]] wgpu::TextureSampleType slang_sample_to_wgpu(ScalarType scalar, bool is_shadow) noexcept {
+    if (is_shadow) return wgpu::TextureSampleType::eDepth;
+    switch (scalar) {
+        case ScalarType::Float32:
+        case ScalarType::Float16:
+            return wgpu::TextureSampleType::eFloat;
+        case ScalarType::Int32:
+        case ScalarType::Int16:
+        case ScalarType::Int8:
+            return wgpu::TextureSampleType::eSint;
+        case ScalarType::UInt32:
+        case ScalarType::UInt16:
+        case ScalarType::UInt8:
+            return wgpu::TextureSampleType::eUint;
+        default:
+            return wgpu::TextureSampleType::eUndefined;
+    }
+}
+
+[[nodiscard]] wgpu::StorageTextureAccess slang_access_to_wgpu_storage(SlangResourceAccess access) noexcept {
+    switch (access) {
+        case SLANG_RESOURCE_ACCESS_READ:
+            return wgpu::StorageTextureAccess::eReadOnly;
+        case SLANG_RESOURCE_ACCESS_WRITE:
+            return wgpu::StorageTextureAccess::eWriteOnly;
+        case SLANG_RESOURCE_ACCESS_READ_WRITE:
+            return wgpu::StorageTextureAccess::eReadWrite;
+        default:
+            return wgpu::StorageTextureAccess::eUndefined;
+    }
+}
+
+[[nodiscard]] wgpu::TextureFormat slang_image_format_to_wgpu(SlangImageFormat format) noexcept {
+    using W = wgpu::TextureFormat;
+    static constexpr std::array<std::pair<SlangImageFormat, W>, 40> k_table{{
+        {SLANG_IMAGE_FORMAT_rgba32f, W::eRGBA32Float},
+        {SLANG_IMAGE_FORMAT_rgba16f, W::eRGBA16Float},
+        {SLANG_IMAGE_FORMAT_rg32f, W::eRG32Float},
+        {SLANG_IMAGE_FORMAT_rg16f, W::eRG16Float},
+        {SLANG_IMAGE_FORMAT_r11f_g11f_b10f, W::eRG11B10Ufloat},
+        {SLANG_IMAGE_FORMAT_r32f, W::eR32Float},
+        {SLANG_IMAGE_FORMAT_r16f, W::eR16Float},
+        {SLANG_IMAGE_FORMAT_rgba16, W::eRGBA16Unorm},
+        {SLANG_IMAGE_FORMAT_rgb10_a2, W::eRGB10A2Unorm},
+        {SLANG_IMAGE_FORMAT_rgba8, W::eRGBA8Unorm},
+        {SLANG_IMAGE_FORMAT_rg16, W::eRG16Unorm},
+        {SLANG_IMAGE_FORMAT_rg8, W::eRG8Unorm},
+        {SLANG_IMAGE_FORMAT_r16, W::eR16Unorm},
+        {SLANG_IMAGE_FORMAT_r8, W::eR8Unorm},
+        {SLANG_IMAGE_FORMAT_rgba16_snorm, W::eRGBA16Snorm},
+        {SLANG_IMAGE_FORMAT_rgba8_snorm, W::eRGBA8Snorm},
+        {SLANG_IMAGE_FORMAT_rg16_snorm, W::eRG16Snorm},
+        {SLANG_IMAGE_FORMAT_rg8_snorm, W::eRG8Snorm},
+        {SLANG_IMAGE_FORMAT_r16_snorm, W::eR16Snorm},
+        {SLANG_IMAGE_FORMAT_r8_snorm, W::eR8Snorm},
+        {SLANG_IMAGE_FORMAT_rgba32i, W::eRGBA32Sint},
+        {SLANG_IMAGE_FORMAT_rgba16i, W::eRGBA16Sint},
+        {SLANG_IMAGE_FORMAT_rgba8i, W::eRGBA8Sint},
+        {SLANG_IMAGE_FORMAT_rg32i, W::eRG32Sint},
+        {SLANG_IMAGE_FORMAT_rg16i, W::eRG16Sint},
+        {SLANG_IMAGE_FORMAT_rg8i, W::eRG8Sint},
+        {SLANG_IMAGE_FORMAT_r32i, W::eR32Sint},
+        {SLANG_IMAGE_FORMAT_r16i, W::eR16Sint},
+        {SLANG_IMAGE_FORMAT_r8i, W::eR8Sint},
+        {SLANG_IMAGE_FORMAT_rgba32ui, W::eRGBA32Uint},
+        {SLANG_IMAGE_FORMAT_rgba16ui, W::eRGBA16Uint},
+        {SLANG_IMAGE_FORMAT_rgb10_a2ui, W::eRGB10A2Uint},
+        {SLANG_IMAGE_FORMAT_rgba8ui, W::eRGBA8Uint},
+        {SLANG_IMAGE_FORMAT_rg32ui, W::eRG32Uint},
+        {SLANG_IMAGE_FORMAT_rg16ui, W::eRG16Uint},
+        {SLANG_IMAGE_FORMAT_rg8ui, W::eRG8Uint},
+        {SLANG_IMAGE_FORMAT_r32ui, W::eR32Uint},
+        {SLANG_IMAGE_FORMAT_r16ui, W::eR16Uint},
+        {SLANG_IMAGE_FORMAT_r8ui, W::eR8Uint},
+        {SLANG_IMAGE_FORMAT_bgra8, W::eBGRA8Unorm},
+    }};
+    for (const auto& [slang_fmt, wgpu_fmt] : k_table) {
+        if (slang_fmt == format) return wgpu_fmt;
+    }
+    return W::eUndefined;
+}
+
 NumericLayout to_numeric_layout(slang::TypeLayoutReflection* t) noexcept {
     if (!t) return {};
     const auto kind = t->getKind();
@@ -195,10 +307,10 @@ struct ReflectBuilder {
                 InterfaceData::BindingRecord rec{};
                 rec.name             = intern_name(out_, full_name);
                 rec.id               = {uniform_set, uniform_idx};
-                rec.binding_type     = BindingType::ConstantBuffer;
                 rec.type_kind        = TypeKind::ConstantBuffer;
                 rec.descriptor_count = 1;
-                rec.category         = InterfaceData::BindingRecord::Category::Uniform;
+                rec.category         = BindingCategory::Uniform;
+                rec.buffer_type      = wgpu::BufferBindingType::eUniform;
                 rec.struct_id        = sid;
                 rec.size             = uniform_bytes;
                 rec.alignment =
@@ -233,35 +345,38 @@ struct ReflectBuilder {
         }
 
         const auto range_count       = type->getBindingRangeCount();
-        const BindingType btype      = range_count > 0 ? type->getBindingRangeType(0) : BindingType::Unknown;
+        const auto btype             = range_count > 0 ? type->getBindingRangeType(0) : slang::BindingType::Unknown;
         const std::size_t desc_count = range_count > 0 ? type->getBindingRangeBindingCount(0) : 1u;
 
         InterfaceData::BindingRecord rec{};
         rec.name             = intern_name(out_, full_name);
         rec.id               = {set_id, index_id};
-        rec.binding_type     = btype;
         rec.type_kind        = kind;
         rec.descriptor_count = desc_count == SLANG_UNKNOWN_SIZE ? 0u : desc_count;
 
         switch (kind) {
             case TypeKind::ConstantBuffer: {
-                if (rec.binding_type == BindingType::Unknown) rec.binding_type = BindingType::ConstantBuffer;
                 auto* elem = type->getElementTypeLayout();
                 if (desc_count == 1 && elem && elem->getSize() > 0 && elem->getSize() < SLANG_UNKNOWN_SIZE) {
-                    rec.category  = InterfaceData::BindingRecord::Category::Uniform;
-                    rec.struct_id = intern_struct(elem, full_name);
-                    rec.size      = elem->getSize();
-                    rec.alignment = elem->getAlignment() > 0 ? static_cast<std::uint32_t>(elem->getAlignment()) : 16u;
+                    rec.category    = BindingCategory::Uniform;
+                    rec.buffer_type = wgpu::BufferBindingType::eUniform;
+                    rec.struct_id   = intern_struct(elem, full_name);
+                    rec.size        = elem->getSize();
+                    rec.alignment   = elem->getAlignment() > 0 ? static_cast<std::uint32_t>(elem->getAlignment()) : 16u;
                 }
                 break;
             }
             case TypeKind::Resource: {
-                rec.shape  = ResourceShape{type->getResourceShape()};
-                rec.access = static_cast<ResourceAccess>(type->getResourceAccess());
+                const auto raw_shape  = type->getResourceShape();
+                const auto base_shape = static_cast<SlangResourceShape>(raw_shape & SLANG_RESOURCE_BASE_SHAPE_MASK);
+                const auto raw_access = type->getResourceAccess();
                 if (desc_count != 1) break;
-                if (rec.shape.is_buffer_structured() || rec.shape.is_buffer_byte_address()) {
-                    rec.category         = InterfaceData::BindingRecord::Category::Buffer;
-                    rec.raw_byte_address = rec.shape.is_buffer_byte_address();
+                if (base_shape == SLANG_STRUCTURED_BUFFER || base_shape == SLANG_BYTE_ADDRESS_BUFFER) {
+                    rec.category = BindingCategory::StorageBuffer;
+                    rec.buffer_type =
+                        raw_access == SLANG_RESOURCE_ACCESS_READ ? wgpu::BufferBindingType::eReadOnlyStorage
+                                                                 : wgpu::BufferBindingType::eStorage;
+                    rec.raw_byte_address = base_shape == SLANG_BYTE_ADDRESS_BUFFER;
                     if (rec.raw_byte_address) {
                         rec.element_stride = 4;
                         rec.size           = 0;
@@ -279,28 +394,34 @@ struct ReflectBuilder {
                             rec.element_numeric = to_numeric_layout(elem);
                         }
                     }
-                } else if (rec.shape.is_texture()) {
-                    rec.category = InterfaceData::BindingRecord::Category::Texture;
-                    rec.format   = static_cast<ImageFormat>(var->getImageFormat());
-                    if (rec.binding_type == BindingType::Unknown) {
-                        rec.binding_type =
-                            rec.access == ResourceAccess::Read ? BindingType::Texture : BindingType::MutableTexture;
-                    }
+                } else if (base_shape == SLANG_TEXTURE_1D || base_shape == SLANG_TEXTURE_2D ||
+                           base_shape == SLANG_TEXTURE_3D || base_shape == SLANG_TEXTURE_CUBE) {
+                    rec.texture_dimension    = slang_shape_to_wgpu_view_dimension(raw_shape);
+                    rec.texture_multisampled = (raw_shape & SLANG_TEXTURE_MULTISAMPLE_FLAG) != 0;
                     if (auto* res = type->getResourceResultType()) {
                         rec.sample_scalar = res->getScalarType();
+                    }
+                    const bool sampled =
+                        btype != slang::BindingType::MutableTexture && raw_access == SLANG_RESOURCE_ACCESS_READ;
+                    if (sampled) {
+                        rec.category            = BindingCategory::SampledTexture;
+                        const bool is_shadow    = (raw_shape & SLANG_TEXTURE_SHADOW_FLAG) != 0;
+                        rec.texture_sample_type = slang_sample_to_wgpu(rec.sample_scalar, is_shadow);
+                    } else {
+                        rec.category       = BindingCategory::StorageTexture;
+                        rec.storage_access = slang_access_to_wgpu_storage(raw_access);
+                        rec.texture_format = slang_image_format_to_wgpu(var->getImageFormat());
                     }
                 }
                 break;
             }
             case TypeKind::ShaderStorageBuffer: {
-                rec.category      = InterfaceData::BindingRecord::Category::Buffer;
+                if (desc_count != 1) break;
+                rec.category      = BindingCategory::StorageBuffer;
                 rec.storage_block = true;
-                rec.access        = static_cast<ResourceAccess>(type->getResourceAccess());
-                if (rec.access == ResourceAccess::None) rec.access = ResourceAccess::ReadWrite;
-                if (desc_count != 1) {
-                    rec.category = InterfaceData::BindingRecord::Category::Unsupported;
-                    break;
-                }
+                const auto raw_access = type->getResourceAccess();
+                rec.buffer_type = raw_access == SLANG_RESOURCE_ACCESS_READ ? wgpu::BufferBindingType::eReadOnlyStorage
+                                                                           : wgpu::BufferBindingType::eStorage;
                 auto* elem_var = type->getElementVarLayout();
                 auto* elem     = elem_var ? elem_var->getTypeLayout() : type->getElementTypeLayout();
                 if (elem && elem->getKind() == TypeKind::None) elem = type->getElementTypeLayout();
@@ -328,10 +449,11 @@ struct ReflectBuilder {
                 break;
             }
             case TypeKind::SamplerState: {
-                if (rec.binding_type == BindingType::Unknown) rec.binding_type = BindingType::Sampler;
                 if (desc_count != 1) break;
-                rec.category           = InterfaceData::BindingRecord::Category::Sampler;
-                rec.comparison_sampler = safe_cstr(type->getName()) == "SamplerComparisonState";
+                rec.category     = BindingCategory::Sampler;
+                rec.sampler_type = safe_cstr(type->getName()) == "SamplerComparisonState"
+                                       ? wgpu::SamplerBindingType::eComparison
+                                       : wgpu::SamplerBindingType::eFiltering;
                 break;
             }
             default:
@@ -466,11 +588,10 @@ struct ReflectBuilder {
    private:
     void add_unsupported(std::string_view name, BindingId id, slang::TypeLayoutReflection* type) {
         out_.bindings_.push_back(InterfaceData::BindingRecord{
-            .name         = intern_name(out_, name),
-            .id           = id,
-            .binding_type = type->getBindingRangeCount() > 0 ? type->getBindingRangeType(0) : BindingType::Unknown,
-            .type_kind    = type->getKind(),
-            .category     = InterfaceData::BindingRecord::Category::Unsupported,
+            .name      = intern_name(out_, name),
+            .id        = id,
+            .type_kind = type->getKind(),
+            .category  = BindingCategory::Unsupported,
         });
     }
 
@@ -529,6 +650,55 @@ struct ReflectBuilder {
 
 }  // namespace detail
 
+std::optional<wgpu::BindGroupLayoutEntry> BindingView::to_layout_entry(
+    std::optional<wgpu::ShaderStage> visibility_override) const noexcept {
+    if (is_unbounded_array()) return std::nullopt;
+    const auto visibility = visibility_override.value_or(stages());
+    if (visibility == wgpu::ShaderStage::eNone) return std::nullopt;
+
+    wgpu::BindGroupLayoutEntry entry{};
+    entry.setBinding(index()).setVisibility(visibility);
+
+    switch (category()) {
+        case BindingCategory::Uniform:
+        case BindingCategory::StorageBuffer: {
+            entry.setBuffer(wgpu::BufferBindingLayout{}.setType(buffer_type()).setMinBindingSize(size()));
+            return entry;
+        }
+        case BindingCategory::SampledTexture: {
+            const auto dim    = texture_view_dimension();
+            const auto sample = texture_sample_type();
+            if (dim == wgpu::TextureViewDimension::eUndefined || sample == wgpu::TextureSampleType::eUndefined) {
+                return std::nullopt;
+            }
+            entry.setTexture(wgpu::TextureBindingLayout{}
+                                 .setViewDimension(dim)
+                                 .setSampleType(sample)
+                                 .setMultisampled(wgpu::Bool{is_texture_multisample()}));
+            return entry;
+        }
+        case BindingCategory::StorageTexture: {
+            const auto dim    = texture_view_dimension();
+            const auto access = storage_texture_access();
+            const auto fmt    = texture_format();
+            if (dim == wgpu::TextureViewDimension::eUndefined ||
+                access == wgpu::StorageTextureAccess::eUndefined || fmt == wgpu::TextureFormat::eUndefined) {
+                return std::nullopt;
+            }
+            entry.setStorageTexture(
+                wgpu::StorageTextureBindingLayout{}.setViewDimension(dim).setAccess(access).setFormat(fmt));
+            return entry;
+        }
+        case BindingCategory::Sampler: {
+            entry.setSampler(wgpu::SamplerBindingLayout{}.setType(sampler_type()));
+            return entry;
+        }
+        case BindingCategory::Unsupported:
+        default:
+            return std::nullopt;
+    }
+}
+
 std::optional<ShaderInterface> ShaderInterface::reflect(slang::IComponentType& linked) {
     auto* layout = linked.getLayout(0);
     if (!layout) return std::nullopt;
@@ -553,9 +723,9 @@ std::optional<ShaderInterface> ShaderInterface::reflect(slang::IComponentType& l
         const auto* name_override    = entry->getNameOverride();
         const std::string_view ename = (name_override && *name_override) ? safe_cstr(name_override)
                                                                          : safe_cstr(entry->getName());
-        const auto stage             = static_cast<ShaderStage>(entry->getStage());
+        const auto stage             = slang_stage_to_wgpu(entry->getStage());
         std::array<std::uint32_t, 3> wg{};
-        if (stage == ShaderStage::Compute) {
+        if (stage == wgpu::ShaderStage::eCompute) {
             SlangUInt dims[3]{};
             entry->getComputeThreadGroupSize(3, dims);
             for (int axis = 0; axis < 3; ++axis) wg[axis] = static_cast<std::uint32_t>(dims[axis]);
@@ -565,7 +735,6 @@ std::optional<ShaderInterface> ShaderInterface::reflect(slang::IComponentType& l
         linked.getEntryPointMetadata(static_cast<SlangInt>(i), 0, metadata.writeRef());
 
         const auto first_slot = static_cast<std::uint32_t>(out.data_.entry_binding_slots_.size());
-        const auto stage_bit  = ShaderStageSet::from_stage(stage);
         for (std::uint32_t b = 0; b < out.data_.bindings_.size(); ++b) {
             bool used = true;
             if (metadata) {
@@ -578,7 +747,7 @@ std::optional<ShaderInterface> ShaderInterface::reflect(slang::IComponentType& l
             }
             if (used) {
                 out.data_.entry_binding_slots_.push_back(b);
-                out.data_.bindings_[b].stages |= stage_bit;
+                out.data_.bindings_[b].stages |= stage;
             }
         }
         const auto count = static_cast<std::uint32_t>(out.data_.entry_binding_slots_.size()) - first_slot;
@@ -607,7 +776,6 @@ std::optional<ShaderInterface> ShaderInterface::merge_disjoint(const ShaderInter
     ShaderInterface out;
     auto copy_from = [&](const ShaderInterface& src, EntryPointView ep) -> bool {
         std::unordered_map<std::uint32_t, StructId> remap;
-        const auto stage_bit  = ShaderStageSet::from_stage(ep.stage());
         const auto first_slot = static_cast<std::uint32_t>(out.data_.entry_binding_slots_.size());
         for (const auto bv : ep.active_bindings()) {
             const auto& src_rec = src.data_.bindings_[bv.slot_];
@@ -617,7 +785,7 @@ std::optional<ShaderInterface> ShaderInterface::merge_disjoint(const ShaderInter
             }
             BindingRecord dst_rec = src_rec;
             dst_rec.name          = detail::ReflectBuilder::intern_name(out.data_, bname);
-            dst_rec.stages        = stage_bit;
+            dst_rec.stages        = ep.stage();
             if (src_rec.struct_id) {
                 dst_rec.struct_id =
                     detail::ReflectBuilder::copy_struct_recursive(src.data_, *src_rec.struct_id, out.data_, remap);

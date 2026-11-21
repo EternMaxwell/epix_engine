@@ -2,6 +2,7 @@
 
 #ifndef EPIX_CXX_MODULE
 #include <slang.h>
+#include <webgpu/webgpu.hpp>
 
 #include <epix/common.hpp>
 
@@ -24,9 +25,8 @@ namespace epix::shader {
 
 EPIX_EXPORT inline constexpr std::size_t k_unbounded_count = SLANG_UNBOUNDED_SIZE;
 
-EPIX_EXPORT using TypeKind    = slang::TypeReflection::Kind;
-EPIX_EXPORT using ScalarType  = slang::TypeReflection::ScalarType;
-EPIX_EXPORT using BindingType = slang::BindingType;
+EPIX_EXPORT using TypeKind   = slang::TypeReflection::Kind;
+EPIX_EXPORT using ScalarType = slang::TypeReflection::ScalarType;
 
 /** @brief Byte size of one element of `scalar` on the host/target uniform ABI (`0` for `None`/`Void`). */
 EPIX_EXPORT [[nodiscard]] constexpr std::size_t scalar_byte_size(ScalarType scalar) noexcept {
@@ -67,155 +67,14 @@ EPIX_EXPORT enum class MatrixLayout : SlangMatrixLayoutModeIntegral {
     ColumnMajor = SLANG_MATRIX_LAYOUT_COLUMN_MAJOR,
 };
 
-/** @brief Shader resource access qualifier backed directly by Slang's resource access enum. */
-EPIX_EXPORT enum class ResourceAccess : SlangResourceAccessIntegral {
-    None          = SLANG_RESOURCE_ACCESS_NONE,
-    Read          = SLANG_RESOURCE_ACCESS_READ,
-    ReadWrite     = SLANG_RESOURCE_ACCESS_READ_WRITE,
-    RasterOrdered = SLANG_RESOURCE_ACCESS_RASTER_ORDERED,
-    Append        = SLANG_RESOURCE_ACCESS_APPEND,
-    Consume       = SLANG_RESOURCE_ACCESS_CONSUME,
-    Write         = SLANG_RESOURCE_ACCESS_WRITE,
-    Feedback      = SLANG_RESOURCE_ACCESS_FEEDBACK,
-    Unknown       = SLANG_RESOURCE_ACCESS_UNKNOWN,
-};
-
-/** @brief Shader execution stage backed directly by Slang's `SlangStage`. */
-EPIX_EXPORT enum class ShaderStage : SlangStageIntegral {
-    None          = SLANG_STAGE_NONE,
-    Vertex        = SLANG_STAGE_VERTEX,
-    Hull          = SLANG_STAGE_HULL,
-    Domain        = SLANG_STAGE_DOMAIN,
-    Geometry      = SLANG_STAGE_GEOMETRY,
-    Fragment      = SLANG_STAGE_FRAGMENT,
-    Compute       = SLANG_STAGE_COMPUTE,
-    RayGeneration = SLANG_STAGE_RAY_GENERATION,
-    Intersection  = SLANG_STAGE_INTERSECTION,
-    AnyHit        = SLANG_STAGE_ANY_HIT,
-    ClosestHit    = SLANG_STAGE_CLOSEST_HIT,
-    Miss          = SLANG_STAGE_MISS,
-    Callable      = SLANG_STAGE_CALLABLE,
-    Mesh          = SLANG_STAGE_MESH,
-    Amplification = SLANG_STAGE_AMPLIFICATION,
-    Dispatch      = SLANG_STAGE_DISPATCH,
-};
-
-/** @brief Storage image format backed directly by `SlangImageFormat`. */
-EPIX_EXPORT enum class ImageFormat : SlangImageFormatIntegral {
-    Unknown      = SLANG_IMAGE_FORMAT_unknown,
-    Rgba32f      = SLANG_IMAGE_FORMAT_rgba32f,
-    Rgba16f      = SLANG_IMAGE_FORMAT_rgba16f,
-    Rg32f        = SLANG_IMAGE_FORMAT_rg32f,
-    Rg16f        = SLANG_IMAGE_FORMAT_rg16f,
-    R11fG11fB10f = SLANG_IMAGE_FORMAT_r11f_g11f_b10f,
-    R32f         = SLANG_IMAGE_FORMAT_r32f,
-    R16f         = SLANG_IMAGE_FORMAT_r16f,
-    Rgba16       = SLANG_IMAGE_FORMAT_rgba16,
-    Rgb10A2      = SLANG_IMAGE_FORMAT_rgb10_a2,
-    Rgba8        = SLANG_IMAGE_FORMAT_rgba8,
-    Rg16         = SLANG_IMAGE_FORMAT_rg16,
-    Rg8          = SLANG_IMAGE_FORMAT_rg8,
-    R16          = SLANG_IMAGE_FORMAT_r16,
-    R8           = SLANG_IMAGE_FORMAT_r8,
-    Rgba16Snorm  = SLANG_IMAGE_FORMAT_rgba16_snorm,
-    Rgba8Snorm   = SLANG_IMAGE_FORMAT_rgba8_snorm,
-    Rg16Snorm    = SLANG_IMAGE_FORMAT_rg16_snorm,
-    Rg8Snorm     = SLANG_IMAGE_FORMAT_rg8_snorm,
-    R16Snorm     = SLANG_IMAGE_FORMAT_r16_snorm,
-    R8Snorm      = SLANG_IMAGE_FORMAT_r8_snorm,
-    Rgba32i      = SLANG_IMAGE_FORMAT_rgba32i,
-    Rgba16i      = SLANG_IMAGE_FORMAT_rgba16i,
-    Rgba8i       = SLANG_IMAGE_FORMAT_rgba8i,
-    Rg32i        = SLANG_IMAGE_FORMAT_rg32i,
-    Rg16i        = SLANG_IMAGE_FORMAT_rg16i,
-    Rg8i         = SLANG_IMAGE_FORMAT_rg8i,
-    R32i         = SLANG_IMAGE_FORMAT_r32i,
-    R16i         = SLANG_IMAGE_FORMAT_r16i,
-    R8i          = SLANG_IMAGE_FORMAT_r8i,
-    Rgba32ui     = SLANG_IMAGE_FORMAT_rgba32ui,
-    Rgba16ui     = SLANG_IMAGE_FORMAT_rgba16ui,
-    Rgb10A2ui    = SLANG_IMAGE_FORMAT_rgb10_a2ui,
-    Rgba8ui      = SLANG_IMAGE_FORMAT_rgba8ui,
-    Rg32ui       = SLANG_IMAGE_FORMAT_rg32ui,
-    Rg16ui       = SLANG_IMAGE_FORMAT_rg16ui,
-    Rg8ui        = SLANG_IMAGE_FORMAT_rg8ui,
-    R32ui        = SLANG_IMAGE_FORMAT_r32ui,
-    R16ui        = SLANG_IMAGE_FORMAT_r16ui,
-    R8ui         = SLANG_IMAGE_FORMAT_r8ui,
-    R64ui        = SLANG_IMAGE_FORMAT_r64ui,
-    R64i         = SLANG_IMAGE_FORMAT_r64i,
-    Bgra8        = SLANG_IMAGE_FORMAT_bgra8,
-};
-
-/** @brief Bitmask set of `ShaderStage` flags active on a reflected binding. */
-EPIX_EXPORT struct ShaderStageSet {
-    std::uint32_t bits = 0;
-
-    [[nodiscard]] static constexpr ShaderStageSet from_stage(ShaderStage stage) noexcept {
-        const auto value = static_cast<std::uint32_t>(stage);
-        if (stage == ShaderStage::None || value >= 32u) return {};
-        return {std::uint32_t{1} << value};
-    }
-
-    [[nodiscard]] constexpr bool empty() const noexcept { return bits == 0; }
-    [[nodiscard]] constexpr bool contains(ShaderStage stage) const noexcept {
-        const auto mask = from_stage(stage).bits;
-        return mask != 0 && (bits & mask) == mask;
-    }
-
-    [[nodiscard]] constexpr ShaderStageSet operator|(ShaderStageSet rhs) const noexcept { return {bits | rhs.bits}; }
-    constexpr ShaderStageSet& operator|=(ShaderStageSet rhs) noexcept {
-        bits |= rhs.bits;
-        return *this;
-    }
-    [[nodiscard]] constexpr ShaderStageSet operator&(ShaderStageSet rhs) const noexcept { return {bits & rhs.bits}; }
-    [[nodiscard]] friend constexpr bool operator==(ShaderStageSet, ShaderStageSet) noexcept = default;
-};
-
-/** @brief Value wrapper around `SlangResourceShape` exposing base shapes and texture flags. */
-EPIX_EXPORT struct ResourceShape {
-    SlangResourceShape raw = SLANG_RESOURCE_NONE;
-
-    [[nodiscard]] constexpr SlangResourceShape base() const noexcept {
-        return static_cast<SlangResourceShape>(raw & SLANG_RESOURCE_BASE_SHAPE_MASK);
-    }
-    [[nodiscard]] constexpr bool is_texture_1d() const noexcept { return base() == SLANG_TEXTURE_1D; }
-    [[nodiscard]] constexpr bool is_texture_2d() const noexcept { return base() == SLANG_TEXTURE_2D; }
-    [[nodiscard]] constexpr bool is_texture_3d() const noexcept { return base() == SLANG_TEXTURE_3D; }
-    [[nodiscard]] constexpr bool is_texture_cube() const noexcept { return base() == SLANG_TEXTURE_CUBE; }
-    [[nodiscard]] constexpr bool is_buffer_texel() const noexcept { return base() == SLANG_TEXTURE_BUFFER; }
-    [[nodiscard]] constexpr bool is_buffer_structured() const noexcept { return base() == SLANG_STRUCTURED_BUFFER; }
-    [[nodiscard]] constexpr bool is_buffer_byte_address() const noexcept {
-        return base() == SLANG_BYTE_ADDRESS_BUFFER;
-    }
-    [[nodiscard]] constexpr bool is_buffer() const noexcept {
-        return is_buffer_structured() || is_buffer_byte_address() || is_buffer_texel();
-    }
-    [[nodiscard]] constexpr bool is_texture() const noexcept {
-        return is_texture_1d() || is_texture_2d() || is_texture_3d() || is_texture_cube();
-    }
-    [[nodiscard]] constexpr bool is_texture_array() const noexcept { return (raw & SLANG_TEXTURE_ARRAY_FLAG) != 0; }
-    [[nodiscard]] constexpr bool is_texture_multisample() const noexcept {
-        return (raw & SLANG_TEXTURE_MULTISAMPLE_FLAG) != 0;
-    }
-    [[nodiscard]] constexpr bool is_texture_shadow() const noexcept { return (raw & SLANG_TEXTURE_SHADOW_FLAG) != 0; }
-    [[nodiscard]] constexpr bool is_texture_combined() const noexcept {
-        return (raw & SLANG_TEXTURE_COMBINED_FLAG) != 0;
-    }
-    [[nodiscard]] constexpr std::uint32_t texture_dimensions() const noexcept {
-        switch (base()) {
-            case SLANG_TEXTURE_1D:
-                return 1;
-            case SLANG_TEXTURE_2D:
-            case SLANG_TEXTURE_CUBE:
-                return 2;
-            case SLANG_TEXTURE_3D:
-                return 3;
-            default:
-                return 0;
-        }
-    }
-    [[nodiscard]] friend constexpr bool operator==(ResourceShape, ResourceShape) noexcept = default;
+/** @brief High-level WebGPU-aligned resource binding category reported by shader reflection. */
+EPIX_EXPORT enum class BindingCategory : std::uint8_t {
+    Uniform,
+    StorageBuffer,
+    SampledTexture,
+    StorageTexture,
+    Sampler,
+    Unsupported,
 };
 
 /** @brief Vulkan-aligned descriptor binding coordinate (`set`, `index`). */
@@ -326,42 +185,36 @@ class InterfaceData {
     };
 
     struct BindingRecord {
-        enum class Category : std::uint8_t {
-            Uniform,
-            Buffer,
-            Texture,
-            Sampler,
-            Unsupported,
-        };
-
         NameRange name{};
         BindingId id{};
-        BindingType binding_type = BindingType::Unknown;
-        TypeKind type_kind       = TypeKind::None;
-        ShaderStageSet stages{};
-        std::size_t descriptor_count = 1;
-        Category category            = Category::Unsupported;
+        TypeKind type_kind             = TypeKind::None;
+        wgpu::ShaderStage stages       = wgpu::ShaderStage::eNone;
+        std::size_t descriptor_count   = 1;
+        BindingCategory category       = BindingCategory::Unsupported;
 
-        ResourceShape shape{};
-        ResourceAccess access    = ResourceAccess::None;
-        ImageFormat format       = ImageFormat::Unknown;
-        ScalarType sample_scalar = ScalarType::None;
+        wgpu::BufferBindingType buffer_type              = wgpu::BufferBindingType::eUndefined;
+        wgpu::TextureViewDimension texture_dimension     = wgpu::TextureViewDimension::eUndefined;
+        wgpu::TextureSampleType texture_sample_type      = wgpu::TextureSampleType::eUndefined;
+        wgpu::StorageTextureAccess storage_access        = wgpu::StorageTextureAccess::eUndefined;
+        wgpu::TextureFormat texture_format               = wgpu::TextureFormat::eUndefined;
+        wgpu::SamplerBindingType sampler_type            = wgpu::SamplerBindingType::eUndefined;
+        ScalarType sample_scalar                         = ScalarType::None;
         std::optional<StructId> struct_id{};
         std::size_t size           = 0;
         std::uint32_t alignment    = 0;
         std::size_t element_stride = 0;
         TypeKind element_kind      = TypeKind::None;
         NumericLayout element_numeric{};
-        bool comparison_sampler = false;
-        bool raw_byte_address   = false;
-        bool storage_block      = false;
+        bool texture_multisampled = false;
+        bool raw_byte_address     = false;
+        bool storage_block        = false;
 
         friend constexpr bool operator==(const BindingRecord&, const BindingRecord&) noexcept = default;
     };
 
     struct EntryRecord {
         NameRange name{};
-        ShaderStage stage = ShaderStage::None;
+        wgpu::ShaderStage stage = wgpu::ShaderStage::eNone;
         std::array<std::uint32_t, 3> workgroup_size{};
         std::uint32_t first_slot = 0;
         std::uint32_t slot_count = 0;
@@ -496,27 +349,28 @@ EPIX_EXPORT class BindingView {
     [[nodiscard]] std::uint32_t set() const noexcept { return data_->bindings_[slot_].id.set; }
     [[nodiscard]] std::uint32_t index() const noexcept { return data_->bindings_[slot_].id.index; }
     [[nodiscard]] std::string_view name() const noexcept { return data_->name_view(data_->bindings_[slot_].name); }
-    [[nodiscard]] BindingType binding_type() const noexcept { return data_->bindings_[slot_].binding_type; }
     [[nodiscard]] TypeKind type_kind() const noexcept { return data_->bindings_[slot_].type_kind; }
-    [[nodiscard]] ShaderStageSet stages() const noexcept { return data_->bindings_[slot_].stages; }
+    [[nodiscard]] BindingCategory category() const noexcept { return data_->bindings_[slot_].category; }
+    [[nodiscard]] wgpu::ShaderStage stages() const noexcept { return data_->bindings_[slot_].stages; }
     [[nodiscard]] std::size_t descriptor_count() const noexcept { return data_->bindings_[slot_].descriptor_count; }
     [[nodiscard]] bool is_unbounded_array() const noexcept {
         return data_->bindings_[slot_].descriptor_count == k_unbounded_count;
     }
     [[nodiscard]] bool is_supported() const noexcept {
-        return data_->bindings_[slot_].category != detail::InterfaceData::BindingRecord::Category::Unsupported;
+        return data_->bindings_[slot_].category != BindingCategory::Unsupported;
     }
     [[nodiscard]] bool is_uniform() const noexcept {
-        return data_->bindings_[slot_].category == detail::InterfaceData::BindingRecord::Category::Uniform;
+        return data_->bindings_[slot_].category == BindingCategory::Uniform;
     }
     [[nodiscard]] bool is_buffer() const noexcept {
-        return data_->bindings_[slot_].category == detail::InterfaceData::BindingRecord::Category::Buffer;
+        return data_->bindings_[slot_].category == BindingCategory::StorageBuffer;
     }
     [[nodiscard]] bool is_texture() const noexcept {
-        return data_->bindings_[slot_].category == detail::InterfaceData::BindingRecord::Category::Texture;
+        const auto cat = data_->bindings_[slot_].category;
+        return cat == BindingCategory::SampledTexture || cat == BindingCategory::StorageTexture;
     }
     [[nodiscard]] bool is_sampler() const noexcept {
-        return data_->bindings_[slot_].category == detail::InterfaceData::BindingRecord::Category::Sampler;
+        return data_->bindings_[slot_].category == BindingCategory::Sampler;
     }
 
     [[nodiscard]] std::size_t size() const noexcept { return data_->bindings_[slot_].size; }
@@ -528,19 +382,16 @@ EPIX_EXPORT class BindingView {
     }
     [[nodiscard]] std::optional<FieldView> field(std::string_view path) const noexcept {
         const auto& r = data_->bindings_[slot_];
-        if (r.category != detail::InterfaceData::BindingRecord::Category::Uniform || !r.struct_id) return std::nullopt;
+        if (r.category != BindingCategory::Uniform || !r.struct_id) return std::nullopt;
         return StructView{data_, r.struct_id->index}.resolve_field(path);
     }
 
-    [[nodiscard]] ResourceShape shape() const noexcept { return data_->bindings_[slot_].shape; }
-    [[nodiscard]] ResourceAccess access() const noexcept { return data_->bindings_[slot_].access; }
+    [[nodiscard]] wgpu::BufferBindingType buffer_type() const noexcept { return data_->bindings_[slot_].buffer_type; }
     [[nodiscard]] bool is_buffer_read_only() const noexcept {
-        const auto& r = data_->bindings_[slot_];
-        return r.category == detail::InterfaceData::BindingRecord::Category::Buffer && r.access == ResourceAccess::Read;
+        return is_buffer() && data_->bindings_[slot_].buffer_type == wgpu::BufferBindingType::eReadOnlyStorage;
     }
     [[nodiscard]] bool is_buffer_read_write() const noexcept {
-        const auto& r = data_->bindings_[slot_];
-        return r.category == detail::InterfaceData::BindingRecord::Category::Buffer && r.access != ResourceAccess::Read;
+        return is_buffer() && data_->bindings_[slot_].buffer_type == wgpu::BufferBindingType::eStorage;
     }
     [[nodiscard]] bool is_buffer_byte_address() const noexcept { return data_->bindings_[slot_].raw_byte_address; }
     [[nodiscard]] bool is_buffer_storage_block() const noexcept { return data_->bindings_[slot_].storage_block; }
@@ -553,35 +404,60 @@ EPIX_EXPORT class BindingView {
     }
 
     [[nodiscard]] bool is_texture_sampled() const noexcept {
-        const auto& r = data_->bindings_[slot_];
-        return r.category == detail::InterfaceData::BindingRecord::Category::Texture &&
-               r.binding_type != BindingType::MutableTexture && r.access == ResourceAccess::Read;
+        return data_->bindings_[slot_].category == BindingCategory::SampledTexture;
     }
     [[nodiscard]] bool is_texture_storage() const noexcept {
-        const auto& r = data_->bindings_[slot_];
-        return r.category == detail::InterfaceData::BindingRecord::Category::Texture && !is_texture_sampled();
+        return data_->bindings_[slot_].category == BindingCategory::StorageTexture;
     }
-    [[nodiscard]] ImageFormat format() const noexcept { return data_->bindings_[slot_].format; }
+    [[nodiscard]] wgpu::TextureViewDimension texture_view_dimension() const noexcept {
+        return data_->bindings_[slot_].texture_dimension;
+    }
+    [[nodiscard]] wgpu::TextureSampleType texture_sample_type() const noexcept {
+        return data_->bindings_[slot_].texture_sample_type;
+    }
+    [[nodiscard]] wgpu::StorageTextureAccess storage_texture_access() const noexcept {
+        return data_->bindings_[slot_].storage_access;
+    }
+    [[nodiscard]] wgpu::TextureFormat texture_format() const noexcept {
+        return data_->bindings_[slot_].texture_format;
+    }
     [[nodiscard]] ScalarType sample_scalar() const noexcept { return data_->bindings_[slot_].sample_scalar; }
     [[nodiscard]] std::uint32_t texture_dimensions() const noexcept {
-        return data_->bindings_[slot_].shape.texture_dimensions();
+        switch (data_->bindings_[slot_].texture_dimension) {
+            case wgpu::TextureViewDimension::e1D:
+                return 1;
+            case wgpu::TextureViewDimension::e2D:
+            case wgpu::TextureViewDimension::e2DArray:
+            case wgpu::TextureViewDimension::eCube:
+            case wgpu::TextureViewDimension::eCubeArray:
+                return 2;
+            case wgpu::TextureViewDimension::e3D:
+                return 3;
+            default:
+                return 0;
+        }
     }
-    [[nodiscard]] bool is_texture_array() const noexcept { return data_->bindings_[slot_].shape.is_texture_array(); }
-    [[nodiscard]] bool is_texture_multisample() const noexcept {
-        return data_->bindings_[slot_].shape.is_texture_multisample();
+    [[nodiscard]] bool is_texture_array() const noexcept {
+        const auto dim = data_->bindings_[slot_].texture_dimension;
+        return dim == wgpu::TextureViewDimension::e2DArray || dim == wgpu::TextureViewDimension::eCubeArray;
     }
+    [[nodiscard]] bool is_texture_multisample() const noexcept { return data_->bindings_[slot_].texture_multisampled; }
     [[nodiscard]] bool is_texture_shadow() const noexcept {
-        return data_->bindings_[slot_].shape.is_texture_shadow();
+        return data_->bindings_[slot_].texture_sample_type == wgpu::TextureSampleType::eDepth;
     }
 
+    [[nodiscard]] wgpu::SamplerBindingType sampler_type() const noexcept {
+        return data_->bindings_[slot_].sampler_type;
+    }
     [[nodiscard]] bool is_sampler_comparison() const noexcept {
-        const auto& r = data_->bindings_[slot_];
-        return r.category == detail::InterfaceData::BindingRecord::Category::Sampler && r.comparison_sampler;
+        return is_sampler() && data_->bindings_[slot_].sampler_type == wgpu::SamplerBindingType::eComparison;
     }
     [[nodiscard]] bool is_sampler_filtering() const noexcept {
-        const auto& r = data_->bindings_[slot_];
-        return r.category == detail::InterfaceData::BindingRecord::Category::Sampler && !r.comparison_sampler;
+        return is_sampler() && data_->bindings_[slot_].sampler_type == wgpu::SamplerBindingType::eFiltering;
     }
+
+    [[nodiscard]] EPIX_API std::optional<wgpu::BindGroupLayoutEntry> to_layout_entry(
+        std::optional<wgpu::ShaderStage> visibility_override = std::nullopt) const noexcept;
 
     [[nodiscard]] friend constexpr bool operator==(BindingView, BindingView) noexcept = default;
 
@@ -600,7 +476,7 @@ EPIX_EXPORT class EntryPointView {
    public:
     [[nodiscard]] constexpr EntryPointId id() const noexcept { return {slot_}; }
     [[nodiscard]] std::string_view name() const noexcept { return data_->name_view(data_->entries_[slot_].name); }
-    [[nodiscard]] ShaderStage stage() const noexcept { return data_->entries_[slot_].stage; }
+    [[nodiscard]] wgpu::ShaderStage stage() const noexcept { return data_->entries_[slot_].stage; }
     [[nodiscard]] std::array<std::uint32_t, 3> workgroup_size() const noexcept {
         return data_->entries_[slot_].workgroup_size;
     }

@@ -16,6 +16,7 @@
 #ifdef EPIX_IMPORT_STD
 import std;
 #endif
+import webgpu;
 import epix.shader;
 
 namespace {
@@ -142,43 +143,26 @@ TEST(ShaderReflectionValueTypes, EnumsAndValueWrappersBehaveConsistently) {
     EXPECT_EQ(scalar_byte_size(ScalarType::None), 0u);
     EXPECT_EQ(scalar_byte_size(ScalarType::Void), 0u);
 
-    ShaderStageSet set{};
-    EXPECT_TRUE(set.empty());
-    EXPECT_FALSE(set.contains(ShaderStage::None));
-    EXPECT_EQ(ShaderStageSet::from_stage(ShaderStage::None), ShaderStageSet{});
-    EXPECT_EQ(ShaderStageSet::from_stage(static_cast<ShaderStage>(40u)), ShaderStageSet{});
+    constexpr wgpu::ShaderStage empty_stages = wgpu::ShaderStage::eNone;
+    static_assert(!empty_stages);
+    EXPECT_TRUE(!empty_stages);
+    EXPECT_EQ(empty_stages & wgpu::ShaderStage::eVertex, wgpu::ShaderStage::eNone);
 
-    const auto vs = ShaderStageSet::from_stage(ShaderStage::Vertex);
-    const auto fs = ShaderStageSet::from_stage(ShaderStage::Fragment);
-    set           = vs | fs;
-    EXPECT_FALSE(set.empty());
-    EXPECT_TRUE(set.contains(ShaderStage::Vertex));
-    EXPECT_TRUE(set.contains(ShaderStage::Fragment));
-    EXPECT_FALSE(set.contains(ShaderStage::Compute));
-    EXPECT_EQ((set & vs), vs);
-    set |= ShaderStageSet::from_stage(ShaderStage::Compute);
-    EXPECT_TRUE(set.contains(ShaderStage::Compute));
+    constexpr auto vs_fs = wgpu::ShaderStage::eVertex | wgpu::ShaderStage::eFragment;
+    static_assert((vs_fs & wgpu::ShaderStage::eVertex) == wgpu::ShaderStage::eVertex);
+    static_assert((vs_fs ^ wgpu::ShaderStage::eVertex) == wgpu::ShaderStage::eFragment);
+    static_assert((vs_fs & ~wgpu::ShaderStage::eVertex) == wgpu::ShaderStage::eFragment);
+    EXPECT_NE(vs_fs & wgpu::ShaderStage::eVertex, wgpu::ShaderStage::eNone);
+    EXPECT_NE(vs_fs & wgpu::ShaderStage::eFragment, wgpu::ShaderStage::eNone);
+    EXPECT_TRUE(!(vs_fs & wgpu::ShaderStage::eCompute));
 
-    constexpr ResourceShape tex2d_ms_array{
-        static_cast<SlangResourceShape>(SLANG_TEXTURE_2D | SLANG_TEXTURE_ARRAY_FLAG | SLANG_TEXTURE_MULTISAMPLE_FLAG |
-                                        SLANG_TEXTURE_SHADOW_FLAG | SLANG_TEXTURE_COMBINED_FLAG)};
-    EXPECT_EQ(tex2d_ms_array.base(), SLANG_TEXTURE_2D);
-    EXPECT_TRUE(tex2d_ms_array.is_texture_2d());
-    EXPECT_TRUE(tex2d_ms_array.is_texture());
-    EXPECT_FALSE(tex2d_ms_array.is_buffer());
-    EXPECT_TRUE(tex2d_ms_array.is_texture_array());
-    EXPECT_TRUE(tex2d_ms_array.is_texture_multisample());
-    EXPECT_TRUE(tex2d_ms_array.is_texture_shadow());
-    EXPECT_TRUE(tex2d_ms_array.is_texture_combined());
-    EXPECT_EQ(tex2d_ms_array.texture_dimensions(), 2u);
-    EXPECT_EQ((ResourceShape{SLANG_TEXTURE_1D}).texture_dimensions(), 1u);
-    EXPECT_EQ((ResourceShape{SLANG_TEXTURE_CUBE}).texture_dimensions(), 2u);
-    EXPECT_EQ((ResourceShape{SLANG_TEXTURE_3D}).texture_dimensions(), 3u);
-    EXPECT_TRUE((ResourceShape{SLANG_TEXTURE_BUFFER}).is_buffer_texel());
-    EXPECT_TRUE((ResourceShape{SLANG_STRUCTURED_BUFFER}).is_buffer_structured());
-    EXPECT_TRUE((ResourceShape{SLANG_STRUCTURED_BUFFER}).is_buffer());
-    EXPECT_TRUE((ResourceShape{SLANG_BYTE_ADDRESS_BUFFER}).is_buffer_byte_address());
-    EXPECT_EQ((ResourceShape{SLANG_BYTE_ADDRESS_BUFFER}).texture_dimensions(), 0u);
+    auto runtime_stages = vs_fs;
+    runtime_stages |= wgpu::ShaderStage::eCompute;
+    EXPECT_NE(runtime_stages & wgpu::ShaderStage::eCompute, wgpu::ShaderStage::eNone);
+    runtime_stages ^= wgpu::ShaderStage::eFragment;
+    EXPECT_TRUE(!(runtime_stages & wgpu::ShaderStage::eFragment));
+    runtime_stages &= wgpu::ShaderStage::eCompute;
+    EXPECT_EQ(runtime_stages, wgpu::ShaderStage::eCompute);
 
     constexpr NumericLayout scalar_num{ScalarType::Float32, MatrixLayout::Unknown, 1, 1, 0};
     constexpr NumericLayout vec_num{ScalarType::Float32, MatrixLayout::Unknown, 1, 4, 0};
@@ -230,7 +214,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     const auto ep = iface.entry("cs_main");
     ASSERT_TRUE(ep);
     EXPECT_EQ(*ep, iface[ep->id()]);
-    EXPECT_EQ(ep->stage(), ShaderStage::Compute);
+    EXPECT_EQ(ep->stage(), wgpu::ShaderStage::eCompute);
     EXPECT_EQ(ep->workgroup_size(), (std::array<std::uint32_t, 3>{8u, 2u, 1u}));
     EXPECT_EQ(ep->active_bindings().size(), 3u);
     EXPECT_TRUE(ep->uses(BindingId{0u, 0u}));
@@ -241,6 +225,8 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
 
     const auto scene = iface.binding(BindingId{0u, 0u});
     ASSERT_TRUE(scene);
+    EXPECT_EQ(scene->category(), BindingCategory::Uniform);
+    EXPECT_EQ(scene->buffer_type(), wgpu::BufferBindingType::eUniform);
     EXPECT_TRUE(scene->is_uniform());
     EXPECT_TRUE(scene->is_supported());
     EXPECT_FALSE(scene->is_buffer());
@@ -250,7 +236,14 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     EXPECT_EQ(scene->index(), 0u);
     EXPECT_GT(scene->size(), 0u);
     EXPECT_GE(scene->alignment(), 4u);
-    EXPECT_TRUE(scene->stages().contains(ShaderStage::Compute));
+    EXPECT_EQ(scene->stages(), wgpu::ShaderStage::eCompute);
+    const auto scene_entry = scene->to_layout_entry();
+    ASSERT_TRUE(scene_entry);
+    EXPECT_EQ(scene_entry->binding, 0u);
+    EXPECT_EQ(scene_entry->visibility, wgpu::ShaderStage::eCompute);
+    EXPECT_EQ(scene_entry->buffer.type, wgpu::BufferBindingType::eUniform);
+    EXPECT_EQ(scene_entry->buffer.minBindingSize, scene->size());
+    EXPECT_FALSE(scene->to_layout_entry(wgpu::ShaderStage::eNone));
 
     const auto st = scene->as_struct();
     ASSERT_TRUE(st);
@@ -453,33 +446,47 @@ void inspect_all(uint3 tid : SV_DispatchThreadID) {
 
     const auto iw = iface.binding("img_write");
     ASSERT_TRUE(iw);
+    EXPECT_TRUE(iw->is_texture());
     EXPECT_TRUE(iw->is_texture_storage());
-    EXPECT_EQ(iw->access(), ResourceAccess::Write);
-    EXPECT_EQ(iw->format(), ImageFormat::Rgba8);
+    EXPECT_EQ(iw->category(), BindingCategory::StorageTexture);
+    EXPECT_EQ(iw->storage_texture_access(), wgpu::StorageTextureAccess::eWriteOnly);
+    EXPECT_EQ(iw->texture_format(), wgpu::TextureFormat::eRGBA8Unorm);
 
     const auto irw = iface.binding("img_rw");
     ASSERT_TRUE(irw);
     EXPECT_TRUE(irw->is_texture_storage());
-    EXPECT_EQ(irw->access(), ResourceAccess::ReadWrite);
-    EXPECT_EQ(irw->format(), ImageFormat::R32ui);
+    EXPECT_EQ(irw->storage_texture_access(), wgpu::StorageTextureAccess::eReadWrite);
+    EXPECT_EQ(irw->texture_format(), wgpu::TextureFormat::eR32Uint);
     EXPECT_EQ(irw->sample_scalar(), ScalarType::UInt32);
+    const auto irw_entry = irw->to_layout_entry();
+    ASSERT_TRUE(irw_entry);
+    EXPECT_EQ(irw_entry->storageTexture.access, wgpu::StorageTextureAccess::eReadWrite);
+    EXPECT_EQ(irw_entry->storageTexture.format, wgpu::TextureFormat::eR32Uint);
 
     // Samplers
     const auto csamp = iface.binding("cmp_samp");
     ASSERT_TRUE(csamp);
     EXPECT_TRUE(csamp->is_sampler() && csamp->is_sampler_comparison() && !csamp->is_sampler_filtering());
+    EXPECT_EQ(csamp->sampler_type(), wgpu::SamplerBindingType::eComparison);
+    const auto csamp_entry = csamp->to_layout_entry(wgpu::ShaderStage::eFragment);
+    ASSERT_TRUE(csamp_entry);
+    EXPECT_EQ(csamp_entry->visibility, wgpu::ShaderStage::eFragment);
+    EXPECT_EQ(csamp_entry->sampler.type, wgpu::SamplerBindingType::eComparison);
 
     // Unsupported descriptor arrays
     const auto tarr = iface.binding("tex_array");
     ASSERT_TRUE(tarr);
     EXPECT_FALSE(tarr->is_supported());
+    EXPECT_EQ(tarr->category(), BindingCategory::Unsupported);
     EXPECT_EQ(tarr->descriptor_count(), 4u);
     EXPECT_FALSE(tarr->is_unbounded_array());
+    EXPECT_FALSE(tarr->to_layout_entry());
 
     const auto tunb = iface.binding("tex_unbounded");
     ASSERT_TRUE(tunb);
     EXPECT_FALSE(tunb->is_supported());
     EXPECT_TRUE(tunb->is_unbounded_array());
+    EXPECT_FALSE(tunb->to_layout_entry());
 
     // Flattened ParameterBlock<Material>
     const auto mat_u = iface.binding("material");
@@ -491,24 +498,61 @@ void inspect_all(uint3 tid : SV_DispatchThreadID) {
 
     const auto mat_tex = iface.binding("material.albedo_tex");
     ASSERT_TRUE(mat_tex);
+    EXPECT_TRUE(mat_tex->is_texture());
     EXPECT_TRUE(mat_tex->is_texture_sampled());
     EXPECT_EQ(mat_tex->set(), 1u);
+    EXPECT_EQ(mat_tex->texture_view_dimension(), wgpu::TextureViewDimension::e2D);
+    EXPECT_EQ(mat_tex->texture_sample_type(), wgpu::TextureSampleType::eFloat);
 
     const auto mat_samp = iface.binding("material.albedo_samp");
     ASSERT_TRUE(mat_samp);
     EXPECT_TRUE(mat_samp->is_sampler_filtering());
+    EXPECT_EQ(mat_samp->sampler_type(), wgpu::SamplerBindingType::eFiltering);
     EXPECT_EQ(mat_samp->set(), 1u);
 
-    EXPECT_EQ(t1->binding_type(), BindingType::Texture);
     EXPECT_EQ(t1->type_kind(), TypeKind::Resource);
-    EXPECT_FALSE(t1->shape().is_texture_shadow());
+    EXPECT_EQ(t1->texture_view_dimension(), wgpu::TextureViewDimension::e1D);
+    EXPECT_EQ(t2a->texture_view_dimension(), wgpu::TextureViewDimension::e2DArray);
+    EXPECT_EQ(t2a->texture_sample_type(), wgpu::TextureSampleType::eUint);
+    EXPECT_EQ(t3->texture_view_dimension(), wgpu::TextureViewDimension::e3D);
+    EXPECT_EQ(t3->texture_sample_type(), wgpu::TextureSampleType::eSint);
+    EXPECT_EQ(tms->to_layout_entry()->texture.multisampled, wgpu::Bool{true});
     EXPECT_FALSE(t1->is_texture_shadow());
 
     const auto sm = iface.binding("shadow_map");
     ASSERT_TRUE(sm);
     EXPECT_TRUE(sm->is_texture_sampled());
     EXPECT_FALSE(sm->is_texture_shadow());
-    EXPECT_FALSE(sm->shape().is_texture_shadow());
+
+    const auto unfmt_storage = reflect_slang_source(R"slang(
+struct WithRes { float k; Texture2D<float4> t; };
+[[vk::binding(0, 0)]] RWTexture2D<float4> raw_img;
+[[vk::binding(1, 0)]] ConstantBuffer<WithRes> with_res;
+[[vk::binding(2, 0)]] Texture1DArray<float4> tex1d_arr;
+[shader("compute")] [numthreads(1, 1, 1)]
+void cs_unfmt(uint3 tid : SV_DispatchThreadID) {
+    raw_img[tid.xy] = tex1d_arr.Load(int3(0, 0, 0)) + with_res.t.Load(int3(0, 0, 0)) * with_res.k;
+}
+)slang");
+    ASSERT_TRUE(unfmt_storage.interface);
+    const auto raw_img = unfmt_storage.interface->binding("raw_img");
+    ASSERT_TRUE(raw_img);
+    EXPECT_EQ(raw_img->texture_format(), wgpu::TextureFormat::eUndefined);
+    EXPECT_EQ(raw_img->storage_texture_access(), wgpu::StorageTextureAccess::eReadWrite);
+    EXPECT_EQ(raw_img->texture_dimensions(), 2u);
+    EXPECT_FALSE(raw_img->to_layout_entry());
+
+    const auto with_res_u = unfmt_storage.interface->binding("with_res");
+    ASSERT_TRUE(with_res_u);
+    EXPECT_TRUE(with_res_u->is_uniform());
+    EXPECT_TRUE(with_res_u->field("k").has_value());
+    EXPECT_FALSE(with_res_u->field("t").has_value());
+
+    const auto tex1d_arr = unfmt_storage.interface->binding("tex1d_arr");
+    ASSERT_TRUE(tex1d_arr);
+    EXPECT_EQ(tex1d_arr->texture_view_dimension(), wgpu::TextureViewDimension::eUndefined);
+    EXPECT_EQ(tex1d_arr->texture_dimensions(), 0u);
+    EXPECT_FALSE(tex1d_arr->to_layout_entry());
 
     EXPECT_FALSE(iface.binding("does_not_exist").has_value());
     EXPECT_FALSE(iface.binding(BindingId{99u, 99u}).has_value());
@@ -546,9 +590,9 @@ void cs_only(uint3 tid : SV_DispatchThreadID) {
 
     const auto shared_b = iface.binding(0u, 0u);
     ASSERT_TRUE(shared_b);
-    EXPECT_TRUE(shared_b->stages().contains(ShaderStage::Vertex));
-    EXPECT_TRUE(shared_b->stages().contains(ShaderStage::Fragment));
-    EXPECT_FALSE(shared_b->stages().contains(ShaderStage::Compute));
+    EXPECT_EQ(shared_b->stages() & wgpu::ShaderStage::eVertex, wgpu::ShaderStage::eVertex);
+    EXPECT_EQ(shared_b->stages() & wgpu::ShaderStage::eFragment, wgpu::ShaderStage::eFragment);
+    EXPECT_TRUE(!(shared_b->stages() & wgpu::ShaderStage::eCompute));
 
     const auto vs = iface.entry("vs_main");
     const auto fs = iface.entry("fs_main");
