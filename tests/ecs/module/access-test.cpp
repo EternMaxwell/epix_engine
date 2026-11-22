@@ -337,4 +337,69 @@ TEST(ecs, access) {
         EXPECT_FALSE(single_conflict.empty());
         EXPECT_TRUE(single_conflict.ids.contains(A.get()));
     }
+
+    // --- Entity/archetype structural access ---
+    {
+        Access ent_r;
+        Access ent_w;
+        EXPECT_FALSE(ent_r.has_entities_read());
+        EXPECT_FALSE(ent_r.has_entities_write());
+        ent_r.read_entities();
+        EXPECT_TRUE(ent_r.has_entities_read());
+        EXPECT_FALSE(ent_r.has_entities_write());
+        EXPECT_TRUE(ent_r.has_any_read());
+        EXPECT_FALSE(ent_r.has_any_write());
+        ent_w.write_entities();
+        EXPECT_TRUE(ent_w.has_entities_read());
+        EXPECT_TRUE(ent_w.has_entities_write());
+        EXPECT_TRUE(ent_w.has_any_read());
+        EXPECT_TRUE(ent_w.has_any_write());
+        EXPECT_TRUE(ent_r.is_entities_compatible(ent_r));
+        EXPECT_TRUE(ent_r.is_compatible(ent_r));
+        EXPECT_FALSE(ent_w.is_entities_compatible(ent_r));
+        EXPECT_FALSE(ent_r.is_entities_compatible(ent_w));
+        EXPECT_FALSE(ent_w.is_entities_compatible(ent_w));
+        EXPECT_FALSE(ent_w.is_compatible(ent_r));
+        EXPECT_TRUE(ent_w.get_conflicts(ent_r).all);
+        EXPECT_TRUE(ent_r.get_conflicts(ent_w).all);
+
+        Access empty_identity;
+        EXPECT_TRUE(ent_w.is_entities_compatible(empty_identity));
+        EXPECT_TRUE(empty_identity.is_entities_compatible(ent_w));
+
+        Access comp_write_only;
+        comp_write_only.add_component_write(A);
+        comp_write_only.read_entities();
+        EXPECT_TRUE(comp_write_only.is_compatible(ent_r));
+        EXPECT_TRUE(ent_r.is_compatible(comp_write_only));
+
+        Access merged_ent;
+        merged_ent.merge(ent_w);
+        EXPECT_TRUE(merged_ent.has_entities_read());
+        EXPECT_TRUE(merged_ent.has_entities_write());
+        merged_ent.clear_writes();
+        EXPECT_TRUE(merged_ent.has_entities_read());
+        EXPECT_FALSE(merged_ent.has_entities_write());
+        merged_ent.clear();
+        EXPECT_FALSE(merged_ent.has_entities_read());
+        EXPECT_FALSE(merged_ent.has_entities_write());
+
+        FilteredAccess fa_ent = FilteredAccess::matches_everything();
+        fa_ent.access_mut().read_entities();
+        FilteredAccess fa_w_all = FilteredAccess::matches_everything();
+        fa_w_all.access_mut().write_all();
+        FilteredAccess fa_r_all = FilteredAccess::matches_everything();
+        fa_r_all.access_mut().read_all();
+        EXPECT_FALSE(fa_w_all.is_compatible(fa_ent));
+        EXPECT_TRUE(fa_r_all.is_compatible(fa_ent));
+        FilteredAccessSet set_w_all;
+        set_w_all.write_all();
+        FilteredAccessSet set_ent;
+        set_ent.add(fa_ent);
+        EXPECT_FALSE(set_w_all.is_compatible(set_ent));
+        EXPECT_TRUE(set_w_all.get_conflicts(set_ent).all);
+        EXPECT_TRUE(set_w_all.get_conflicts(fa_ent).all);
+        EXPECT_TRUE(set_ent.get_conflicts(fa_w_all).all);
+
+    }
 }

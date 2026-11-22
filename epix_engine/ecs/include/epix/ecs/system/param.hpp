@@ -356,8 +356,8 @@ struct ParamSet {
     template <std::size_t I, typename F>
         requires(I < sizeof...(Ts))
     decltype(auto) get(F&& func) {
-        using member = internal::ParamSetMember<std::tuple_element_t<I, std::tuple<Ts...>>>;
-        auto item    = member::fetch(std::get<I>(*states_), *meta_, *world_, change_tick_);
+        using member        = internal::ParamSetMember<std::tuple_element_t<I, std::tuple<Ts...>>>;
+        decltype(auto) item = member::fetch(std::get<I>(*states_), *meta_, *world_, change_tick_);
         return std::invoke(std::forward<F>(func), item);
     }
     /** @brief Fetch member `I` of a const `ParamSet` and invoke `func` with it.
@@ -365,8 +365,8 @@ struct ParamSet {
     template <std::size_t I, typename F>
         requires(I < sizeof...(Ts)) && internal::ParamSetMember<std::tuple_element_t<I, std::tuple<Ts...>>>::readonly
     decltype(auto) get(F&& func) const {
-        using member = internal::ParamSetMember<std::tuple_element_t<I, std::tuple<Ts...>>>;
-        auto item    = member::fetch(std::get<I>(*states_), *meta_, const_cast<World&>(*world_), change_tick_);
+        using member        = internal::ParamSetMember<std::tuple_element_t<I, std::tuple<Ts...>>>;
+        decltype(auto) item = member::fetch(std::get<I>(*states_), *meta_, const_cast<World&>(*world_), change_tick_);
         return std::invoke(std::forward<F>(func), item);
     }
 
@@ -483,6 +483,15 @@ struct SystemParam<const Entities&> : ParamBase {
     using Item                     = const Entities&;
     static constexpr bool readonly = true;
     static State init_state(World&) { return {}; }
+    static void init_access(const State&, SystemMeta& meta, FilteredAccessSet& access, const World&) {
+        FilteredAccess entities_access = FilteredAccess::matches_everything();
+        entities_access.access_mut().read_entities();
+        if (!access.get_conflicts(entities_access).empty()) {
+            throw std::runtime_error(
+                std::format("const Entities& in system [{}] has access conflicts with previous params.", meta.name));
+        }
+        access.add(std::move(entities_access));
+    }
     static Item get_param(State&, const SystemMeta&, World& world, Tick) { return internal::world_entities(world); }
 };
 static_assert(system_param<const Entities&>);

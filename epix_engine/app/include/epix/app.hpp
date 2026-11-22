@@ -419,8 +419,7 @@ EPIX_EXPORT namespace epix::app {
         /** @brief Check if the app has an extract function set. */
         bool has_extract() const noexcept { return static_cast<bool>(extract_fn); }
         /** @brief Extract data from another app into this app using the extract function.
-         *  If the callback throws, the exception is logged, the temporary ExtractedWorld
-         *  is removed, and the call returns normally. */
+         *  If the callback throws, the exception is logged, the source is detached, and the call returns normally. */
         void extract(App& other);
         /** @brief Set the extract function. First argument is this app, second is the source world. */
         App& set_extract_fn(std::move_only_function<void(App&, ecs::World&)> fn) {

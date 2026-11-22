@@ -112,9 +112,12 @@ TEST(core, app_extractor_exceptions_do_not_interrupt_sub_app_updates) {
     target.world_mut().insert_resource(0);
     target.add_systems(Update, into([](ResMut<int> updates) { ++*updates; }));
 
+    auto check_source = make_system_unique([&](Extract<WorldId> id) { EXPECT_EQ(WorldId(id), source.world().id()); });
     int attempts = 0;
-    target.set_extract_fn([&](App&, World& world) {
-        EXPECT_EQ(&world, &source.world_mut());
+    target.set_extract_fn([&](App& app, World& world) {
+        EXPECT_EQ(world.id(), source.world().id());
+        if (attempts == 0) check_source->initialize(app.world_mut());
+        ASSERT_TRUE(check_source->run({}, app.world_mut()));
         switch (attempts++) {
             case 0: throw std::runtime_error("test extractor failure");
             case 1: throw 1;  // Non-std::exception failure.
@@ -125,6 +128,7 @@ TEST(core, app_extractor_exceptions_do_not_interrupt_sub_app_updates) {
         SCOPED_TRACE(frame);
         source.update();
         ASSERT_NO_THROW(target.extract(source));
+        EXPECT_FALSE(check_source->run({}, target.world_mut()));
         target.update();
         EXPECT_EQ(target.resource<int>(), frame);
     }

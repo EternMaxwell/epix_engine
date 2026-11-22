@@ -233,6 +233,7 @@ struct QueryState {
         FilteredAccess filter_access = FilteredAccess::matches_everything();
         WorldQuery<F>::update_access(_filter_state, filter_access);
         access.merge(filter_access);
+        access.access_mut().read_entities();
         _component_access = std::move(access);
     }
 

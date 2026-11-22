@@ -32,6 +32,8 @@ void Access::merge(const Access& other) {
 
     this->reads_all_resources            = this->reads_all_resources || other.reads_all_resources;
     this->writes_all_resources           = this->writes_all_resources || other.writes_all_resources;
+    this->reads_entities                 = this->reads_entities || other.reads_entities;
+    this->writes_entities                = this->writes_entities || other.writes_entities;
     this->component_read_writes_inverted = new_component_read_writes_inverted;
     this->component_writes_inverted      = new_component_writes_inverted;
     this->resource_read_writes.union_with(other.resource_read_writes);
@@ -68,8 +70,14 @@ bool Access::is_resource_compatible(const Access& other) const {
            other.resource_writes.is_disjoint(resource_read_writes);
 }
 
+bool Access::is_entities_compatible(const Access& other) const noexcept {
+    if (writes_entities) return !other.reads_entities;
+    if (other.writes_entities) return !reads_entities;
+    return true;
+}
+
 bool Access::is_compatible(const Access& other) const {
-    return is_component_compatible(other) && is_resource_compatible(other);
+    return is_component_compatible(other) && is_resource_compatible(other) && is_entities_compatible(other);
 }
 
 AccessConflicts Access::get_component_conflicts(const Access& other) const {
@@ -131,11 +139,15 @@ AccessConflicts Access::get_conflicts(const Access& other) const {
     }
     ac.ids.set_range(resource_writes.intersection(other.resource_read_writes), true);
     ac.ids.set_range(other.resource_writes.intersection(resource_read_writes), true);
+    if (!is_entities_compatible(other)) {
+        ac.all = true;
+    }
     return ac;
 }
 
 bool FilteredAccess::is_compatible(const FilteredAccess& other) const {
     if (!_access.is_resource_compatible(other._access)) return false;
+    if (!_access.is_entities_compatible(other._access)) return false;
     if (_access.is_component_compatible(other._access)) return true;
     return std::ranges::all_of(_filters, [&](const AccessFilters& f1) {
         return std::ranges::all_of(other._filters, [&](const AccessFilters& f2) { return f1.ruled_out(f2); });

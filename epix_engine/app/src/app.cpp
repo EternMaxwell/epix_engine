@@ -250,6 +250,7 @@ std::unique_ptr<App> App::take_sub_app(const AppLabel& label) {
 void App::insert_sub_app(const AppLabel& label, std::unique_ptr<App> app) { _sub_apps[label] = std::move(app); }
 
 void App::extract(App& other) {
+    using ExtractedWorld = detail::ExtractContext::ExtractedWorld;
     if (extract_fn) {
         spdlog::trace("[app] Extracting from app '{}' to '{}'.", other._label.to_string(), _label.to_string());
         _world.insert_resource(ExtractedWorld{other._world});

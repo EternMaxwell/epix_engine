@@ -1,7 +1,10 @@
 #include <gtest/gtest.h>
 #ifndef EPIX_IMPORT_STD
+#include <atomic>
+#include <chrono>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 #include <variant>
 #include <vector>
@@ -13,6 +16,31 @@ import epix.app;
 import epix.ecs;
 
 using namespace epix::ecs;
+
+namespace {
+using epix::app::App;
+using epix::app::Extract;
+
+// Run assertions at the public extraction boundary. App::extract logs exceptions;
+// also check completion so unexpected exceptions cannot make a test pass.
+template <typename F>
+void during_extract(F check) {
+    auto src = App::create();
+    auto dst = App::create();
+    bool completed = false;
+    dst.set_extract_fn([&](App& app, World& source) {
+        check(source, app.world_mut());
+        completed = true;
+    });
+    dst.extract(src);
+    EXPECT_TRUE(completed);
+}
+
+struct WrappedSourceWorld {
+    World& world;
+    static WrappedSourceWorld from_param(World& world) { return {world}; }
+};
+}  // namespace
 
 struct ExtractAccessSource {
     int value = 0;
@@ -30,171 +58,258 @@ struct ExtractCompB {
     int value = 0;
 };
 
-TEST(Extract, UsesExtractedWorldProxyAccessForReadAndMutation) {
-    epix::ecs::World main_world{};
-    epix::ecs::World render_world{};
-    main_world.insert_resource(ExtractAccessSource{42});
-    render_world.insert_resource(epix::app::ExtractedWorld{main_world});
-
-    std::vector<bool> observed_changes;
-    auto read_extract = make_system_unique([&observed_changes](epix::app::Extract<epix::ecs::Res<ExtractAccessSource>> source) {
-        observed_changes.push_back(source.is_modified());
+TEST(Extract, ReadsAndWritesSourceWithSourceChangeTicks) {
+    during_extract([](World& source, World& target) {
+        source.insert_resource(ExtractAccessSource{42});
+        std::vector<bool> changes;
+        auto reader = make_system_unique([&](Extract<Res<ExtractAccessSource>> r) { changes.push_back(r.is_modified()); });
+        auto writer = make_system_unique([](Extract<ResMut<ExtractAccessSource>> r) { ++r->value; });
+        const auto reads = reader->initialize(target);
+        EXPECT_FALSE(reads.is_compatible(writer->initialize(target)));
+        ASSERT_TRUE(reader->run({}, target));
+        ASSERT_TRUE(reader->run({}, target));
+        ASSERT_TRUE(writer->run({}, target));
+        ASSERT_TRUE(reader->run({}, target));
+        EXPECT_EQ(changes, (std::vector<bool>{true, false, true}));
+        EXPECT_EQ(source.resource<ExtractAccessSource>().value, 43);
     });
-    auto write_extract = make_system_unique([](epix::app::Extract<epix::ecs::ResMut<ExtractAccessSource>> source) {
-        source->value = 43;
-    });
-    auto direct_main_world = make_system_unique([](epix::ecs::ResMut<epix::app::ExtractedWorld>) {});
-
-    // Bracket Extract state initialization and execution with proxy ticks.
-    const auto proxy_inserted = render_world.increment_change_tick();
-    const auto read_access   = read_extract->initialize(render_world);
-    const auto write_access  = write_extract->initialize(render_world);
-    const auto direct_access = direct_main_world->initialize(render_world);
-
-    EXPECT_FALSE(read_access.get_conflicts(write_access).empty());
-    auto read_proxy = make_system_unique([](Res<epix::app::ExtractedWorld>) {});
-    const auto read_proxy_access = read_proxy->initialize(render_world);
-    EXPECT_TRUE(read_access.get_conflicts(read_proxy_access).empty());
-    EXPECT_FALSE(write_access.get_conflicts(read_proxy_access).empty());
-    EXPECT_FALSE(read_access.get_conflicts(direct_access).empty());
-    EXPECT_TRUE(read_extract->run({}, render_world).has_value());
-    EXPECT_TRUE(read_extract->run({}, render_world).has_value());
-    main_world.resource_mut<ExtractAccessSource>().value = 42;
-    EXPECT_TRUE(read_extract->run({}, render_world).has_value());
-    EXPECT_TRUE(write_extract->run({}, render_world).has_value());
-    ASSERT_EQ(observed_changes.size(), 3u);
-    EXPECT_TRUE(observed_changes[0]);
-    EXPECT_FALSE(observed_changes[1]);
-    EXPECT_TRUE(observed_changes[2]);
-    EXPECT_EQ(main_world.resource<ExtractAccessSource>().value, 43);
-    using Proxy = Res<epix::app::ExtractedWorld>;
-    auto proxy = SystemParam<Proxy>::init_state(render_world);
-    SystemMeta since_insert{.last_run = proxy_inserted};
-    EXPECT_FALSE(SystemParam<Proxy>::get_param(proxy, since_insert, render_world, render_world.change_tick()).is_modified());
 }
 
 TEST(Extract, RejectsDirectAndNestedSourceCommands) {
-    World source{};
-    World target{};
-    source.insert_resource(ExtractAccessSource{42});
-    target.insert_resource(epix::app::ExtractedWorld{source});
-
-    using epix::app::Extract;
-    using Nested = std::tuple<Res<ExtractAccessSource>, std::tuple<Commands>>;
-    auto direct = make_system_unique([](Extract<Commands>) {});
-    auto nested = make_system_unique([](Extract<Nested>) {});
-    EXPECT_THROW(direct->initialize(target), std::logic_error);
-    EXPECT_THROW(nested->initialize(target), std::logic_error);
+    during_extract([](World& source, World& target) {
+        using Nested = std::tuple<Res<ExtractAccessSource>, std::tuple<Commands>>;
+        auto direct = make_system_unique([](Extract<Commands>) {});
+        auto nested = make_system_unique([](Extract<Nested>) {});
+        EXPECT_THROW(direct->initialize(target), std::logic_error);
+        EXPECT_THROW(nested->initialize(target), std::logic_error);
+    });
 }
 
 TEST(Extract, AllowsDisjointSourceAndCrossWorldParallelAccess) {
-    using epix::app::Extract;
-    using epix::app::ExtractedWorld;
+    during_extract([](World& source, World& target) {
+        source.insert_resource(ExtractAccessSource{10});
+        source.insert_resource(ExtractSourceOther{20});
+        source.spawn(ExtractCompA{1}, ExtractCompB{2});
+        target.spawn(ExtractCompA{3}, ExtractCompB{4});
 
-    World source{};
-    World target{};
-    source.insert_resource(ExtractAccessSource{10});
-    source.insert_resource(ExtractSourceOther{20});
-    source.spawn(ExtractCompA{1}, ExtractCompB{2});
-    target.spawn(ExtractCompA{3}, ExtractCompB{4});
-    target.insert_resource(ExtractedWorld{source});
+        auto write_src_a = make_system_unique([](Extract<ResMut<ExtractAccessSource>> a) { a->value += 1; });
+        auto write_src_b = make_system_unique([](Extract<ResMut<ExtractSourceOther>> b) { b->value += 2; });
+        auto read_comp_a = make_system_unique([](Extract<Query<const ExtractCompA&>>) {});
+        auto read_all_src = make_system_unique([](Extract<Query<EntityRef>>) {});
+        auto write_dst_a = make_system_unique([](Query<Mut<ExtractCompA>> q) {
+            for (auto&& a : q.iter()) a->value += 10;
+        });
+        auto write_src_comp_b = make_system_unique([](Extract<Query<Mut<ExtractCompB>>>) {});
+        auto write_src_comp_a = make_system_unique([](Extract<Query<Mut<ExtractCompA>>>) {});
 
-    auto write_src_a = make_system_unique([](Extract<ResMut<ExtractAccessSource>> a) { a->value += 1; });
-    auto write_src_b = make_system_unique([](Extract<ResMut<ExtractSourceOther>> b) { b->value += 2; });
-    auto read_comp_a = make_system_unique([](Extract<Query<const ExtractCompA&>>) {});
-    auto read_all_src = make_system_unique([](Extract<Query<EntityRef>>) {});
-    auto write_dst_a = make_system_unique([](Query<Mut<ExtractCompA>> q) {
-        for (auto&& a : q.iter()) a->value += 10;
+        const auto a_src_a    = write_src_a->initialize(target);
+        const auto a_src_b    = write_src_b->initialize(target);
+        const auto a_read_ca  = read_comp_a->initialize(target);
+        const auto a_read_all = read_all_src->initialize(target);
+        const auto a_dst_a    = write_dst_a->initialize(target);
+        const auto a_src_cb   = write_src_comp_b->initialize(target);
+        const auto a_src_ca   = write_src_comp_a->initialize(target);
+
+        using ReadA = Extract<Res<ExtractAccessSource>>;
+        using WriteA = Extract<ResMut<ExtractAccessSource>>;
+        EXPECT_THROW(make_system_unique([](ReadA, WriteA) {})->initialize(target), std::runtime_error);
+        EXPECT_THROW(make_system_unique([](WriteA, ReadA) {})->initialize(target), std::runtime_error);
+
+        EXPECT_TRUE(a_src_a.is_compatible(a_src_b));
+        EXPECT_TRUE(a_src_a.get_conflicts(a_src_b).empty());
+        EXPECT_TRUE(a_read_ca.is_compatible(a_dst_a));
+        EXPECT_TRUE(a_read_all.is_compatible(a_dst_a));
+        EXPECT_TRUE(a_dst_a.is_compatible(a_src_ca));
+        EXPECT_TRUE(a_read_ca.is_compatible(a_src_cb));
+        EXPECT_FALSE(a_read_ca.is_compatible(a_src_ca));
+        EXPECT_FALSE(a_read_all.is_compatible(a_src_ca));
     });
-    auto write_src_comp_b = make_system_unique([](Extract<Query<Mut<ExtractCompB>>>) {});
-    auto write_src_comp_a = make_system_unique([](Extract<Query<Mut<ExtractCompA>>>) {});
-
-    const auto a_src_a    = write_src_a->initialize(target);
-    const auto a_src_b    = write_src_b->initialize(target);
-    const auto a_read_ca  = read_comp_a->initialize(target);
-    const auto a_read_all = read_all_src->initialize(target);
-    const auto a_dst_a    = write_dst_a->initialize(target);
-    const auto a_src_cb   = write_src_comp_b->initialize(target);
-    const auto a_src_ca   = write_src_comp_a->initialize(target);
-
-    EXPECT_TRUE(a_src_a.is_compatible(a_src_b));
-    EXPECT_TRUE(a_src_a.get_conflicts(a_src_b).empty());
-    EXPECT_TRUE(a_read_ca.is_compatible(a_dst_a));
-    EXPECT_TRUE(a_read_all.is_compatible(a_dst_a));
-    EXPECT_TRUE(a_dst_a.is_compatible(a_src_ca));
-    EXPECT_TRUE(a_read_ca.is_compatible(a_src_cb));
-    EXPECT_FALSE(a_read_ca.is_compatible(a_src_ca));
-    EXPECT_FALSE(a_read_all.is_compatible(a_src_ca));
 }
 
-TEST(Extract, EnforcesIntraSystemConflictsAndValidatesMissingProxy) {
-    using epix::app::Extract;
-    using epix::app::ExtractedWorld;
-
-    World source{};
-    World target{};
-    source.insert_resource(ExtractAccessSource{7});
-    target.insert_resource(ExtractedWorld{source});
-
-    auto read_both = make_system_unique([&source](Res<ExtractedWorld> ew, Extract<Res<ExtractAccessSource>> a) {
-        EXPECT_EQ(&ew.get().world.get(), &source);
-        EXPECT_EQ(a->value, 7);
+TEST(Extract, RejectsChangedSourceAndMissingExtractionScope) {
+    auto first = App::create();
+    auto other = App::create();
+    auto target = App::create();
+    first.world_mut().insert_resource(ExtractAccessSource{3});
+    other.world_mut().insert_resource(ExtractSourceOther{7});
+    other.world_mut().insert_resource(ExtractAccessSource{9});
+    std::vector<int> seen;
+    auto reader = make_system_unique([&](Extract<Res<ExtractAccessSource>> r) { seen.push_back(r->value); });
+    auto set_reader = make_system_unique([&](ParamSet<Extract<Res<ExtractAccessSource>>> p) {
+        p.get<0>([&](auto& r) { seen.push_back(r->value); });
     });
-    auto extract_only = make_system_unique([](Extract<Res<ExtractAccessSource>>) {});
-    EXPECT_NO_THROW(read_both->initialize(target));
-    EXPECT_NO_THROW(extract_only->initialize(target));
-    EXPECT_TRUE(read_both->run({}, target).has_value());
+    int calls = 0;
+    target.set_extract_fn([&](App& dst, World& src) {
+        ++calls;
+        auto& world = dst.world_mut();
+        if (calls == 1) {
+            reader->initialize(world);
+            set_reader->initialize(world);
+        }
+        if (src.id() == first.world().id()) {
+            ASSERT_TRUE(reader->run({}, world));
+            ASSERT_TRUE(set_reader->run({}, world));
+        } else {
+            auto result = reader->run({}, world);
+            ASSERT_FALSE(result);
+            EXPECT_TRUE(std::holds_alternative<ValidateParamError>(result.error()));
+            auto grouped = set_reader->run({}, world);
+            ASSERT_FALSE(grouped);
+            EXPECT_TRUE(std::holds_alternative<ValidateParamError>(grouped.error()));
+        }
+    });
+    target.extract(first);
+    target.extract(other);
+    target.extract(first);
+    EXPECT_EQ(calls, 3);
+    EXPECT_EQ(seen, (std::vector<int>{3, 3, 3, 3}));
+    EXPECT_FALSE(reader->run({}, target.world_mut()));
+}
 
-    EXPECT_THROW(make_system_unique([](Extract<ResMut<ExtractAccessSource>>, Extract<Res<ExtractAccessSource>>) {})
-                     ->initialize(target),
-                 std::runtime_error);
-    EXPECT_THROW(
-        make_system_unique([](ResMut<ExtractedWorld>, Extract<Res<ExtractAccessSource>>) {})->initialize(target),
-        std::runtime_error);
-    EXPECT_THROW(
-        make_system_unique([](Extract<Res<ExtractAccessSource>>, ResMut<ExtractedWorld>) {})->initialize(target),
-        std::runtime_error);
-    EXPECT_THROW(
-        make_system_unique([](Res<ExtractedWorld>, Extract<ResMut<ExtractAccessSource>>) {})->initialize(target),
-        std::runtime_error);
-    EXPECT_THROW(
-        make_system_unique([](Extract<ResMut<ExtractAccessSource>>, Res<ExtractedWorld>) {})->initialize(target),
-        std::runtime_error);
-    EXPECT_THROW(
-        make_system_unique([](Res<ExtractedWorld>, ResMut<ExtractedWorld>) {})->initialize(target),
-        std::runtime_error);
-    EXPECT_THROW(
-        make_system_unique([](ResMut<ExtractedWorld>, Res<ExtractedWorld>) {})->initialize(target),
-        std::runtime_error);
+TEST(Extract, PropagatesExclusiveMetadataAndChecksStructuralAccess) {
+    during_extract([](World& source, World& target) {
+        source.insert_resource(ExtractAccessSource{1});
+        target.insert_resource(ExtractAccessSource{2});
 
-    auto mut_proxy = make_system_unique([](ResMut<ExtractedWorld>) {});
-    EXPECT_NO_THROW(mut_proxy->initialize(target));
-    EXPECT_TRUE(mut_proxy->run({}, target).has_value());
+        std::size_t pset_count = 0;
+        auto excl_tuple   = make_system_unique([](Extract<std::tuple<World&>>) {});
+        auto excl_wrapped = make_system_unique([](Extract<WrappedSourceWorld>) {});
+        auto excl_opt_ref = make_system_unique([](Extract<std::optional<std::reference_wrapper<World>>>) {});
+        auto excl_pset    = make_system_unique([&pset_count](Extract<ParamSet<World&, Query<Entity>>> ew) {
+            ew.get<0>([](World& sw) { sw.spawn(ExtractCompA{99}); });
+            ew.get<1>([&pset_count](Query<Entity> q) { pset_count = q.iter().size(); });
+        });
+        auto excl_opt_ext = make_system_unique([](std::optional<Extract<std::tuple<World&>>>) {});
+        auto excl_nested  = make_system_unique([](std::tuple<Res<ExtractAccessSource>, Extract<std::tuple<World&>>>) {});
+        auto ro_world     = make_system_unique([](Extract<std::tuple<const World&>>) {});
 
-    target.remove_resource<ExtractedWorld>();
-    auto missing_res_a = read_both->run({}, target);
-    ASSERT_FALSE(missing_res_a.has_value());
-    EXPECT_TRUE(std::holds_alternative<ValidateParamError>(missing_res_a.error()));
-    auto missing_extract_only = extract_only->run({}, target);
-    ASSERT_FALSE(missing_extract_only.has_value());
-    EXPECT_TRUE(std::holds_alternative<ValidateParamError>(missing_extract_only.error()));
-    auto missing_mut = mut_proxy->run({}, target);
-    ASSERT_FALSE(missing_mut.has_value());
-    EXPECT_TRUE(std::holds_alternative<ValidateParamError>(missing_mut.error()));
+        for (auto* sys : {excl_tuple.get(), excl_wrapped.get(), excl_opt_ref.get(), excl_pset.get(), excl_opt_ext.get(),
+                          excl_nested.get()}) {
+            EXPECT_TRUE(sys->is_exclusive());
+        }
+        EXPECT_FALSE(ro_world->is_exclusive());
 
-    auto opt_ro = make_system_unique([](std::optional<Res<ExtractedWorld>> ew) { EXPECT_FALSE(ew.has_value()); });
-    auto opt_rw =
-        make_system_unique([](std::optional<ResMut<ExtractedWorld>> ew_mut) { EXPECT_FALSE(ew_mut.has_value()); });
-    EXPECT_NO_THROW(opt_ro->initialize(target));
-    EXPECT_TRUE(opt_ro->run({}, target).has_value());
-    EXPECT_NO_THROW(opt_rw->initialize(target));
-    EXPECT_TRUE(opt_rw->run({}, target).has_value());
+        const auto a_excl = excl_tuple->initialize(target);
+        EXPECT_TRUE(excl_tuple->is_exclusive());
+        EXPECT_TRUE(excl_wrapped->is_exclusive());
+        excl_wrapped->initialize(target);
+        excl_opt_ref->initialize(target);
+        excl_pset->initialize(target);
+        ASSERT_TRUE(excl_pset->run({}, target).has_value());
+        EXPECT_GE(pset_count, 1u);
+        excl_opt_ext->initialize(target);
+        excl_nested->initialize(target);
+        const auto a_ro_world = ro_world->initialize(target);
+        EXPECT_FALSE(ro_world->is_exclusive());
 
-    auto ro_state  = SystemParam<Res<ExtractedWorld>>::init_state(target);
-    auto rw_state  = SystemParam<ResMut<ExtractedWorld>>::init_state(target);
-    SystemMeta meta{};
-    EXPECT_THROW(SystemParam<Res<ExtractedWorld>>::get_param(ro_state, meta, target, target.change_tick()),
-                 std::runtime_error);
-    EXPECT_THROW(SystemParam<ResMut<ExtractedWorld>>::get_param(rw_state, meta, target, target.change_tick()),
-                 std::runtime_error);
+        // Observer rejection on exclusive Extract<...> must throw before reserving entities.
+        const auto before_entities = target.entities().used_count();
+        EXPECT_THROW(target.add_observer([](On<Add, ExtractCompA>, Extract<std::tuple<World&>>) {}), std::logic_error);
+        EXPECT_EQ(target.entities().used_count(), before_entities);
+
+        // Intra-system conflict matrix (all bidirectional combinations throw).
+        EXPECT_THROW(make_system_unique([](Extract<std::tuple<World&, Query<Entity>>>) {})->initialize(target),
+                     std::runtime_error);
+        EXPECT_THROW(make_system_unique([](Extract<std::tuple<Query<Entity>, World&>>) {})->initialize(target),
+                     std::runtime_error);
+        EXPECT_THROW(make_system_unique([](Extract<std::tuple<World&, const Entities&>>) {})->initialize(target),
+                     std::runtime_error);
+        EXPECT_THROW(make_system_unique([](Extract<std::tuple<const Entities&, World&>>) {})->initialize(target),
+                     std::runtime_error);
+        EXPECT_THROW(make_system_unique([](Extract<std::tuple<World&>>, Extract<Query<Entity>>) {})->initialize(target),
+                     std::runtime_error);
+        EXPECT_THROW(make_system_unique([](Extract<Query<Entity>>, Extract<std::tuple<World&>>) {})->initialize(target),
+                     std::runtime_error);
+        EXPECT_THROW(
+            make_system_unique([](Extract<std::tuple<World&>>, Extract<Res<ExtractAccessSource>>) {})->initialize(target),
+            std::runtime_error);
+        EXPECT_THROW(
+            make_system_unique([](Extract<Res<ExtractAccessSource>>, Extract<std::tuple<World&>>) {})->initialize(target),
+            std::runtime_error);
+        EXPECT_THROW(make_system_unique([](Extract<std::tuple<World&>>, World&) {})->initialize(target), std::runtime_error);
+        EXPECT_THROW(make_system_unique([](World&, Extract<std::tuple<World&>>) {})->initialize(target), std::runtime_error);
+        EXPECT_THROW(make_system_unique([](Extract<std::tuple<const World&>>, Extract<std::tuple<World&>>) {})
+                         ->initialize(target),
+                     std::runtime_error);
+
+        // Data-free source identity/local params and disjoint-world reads remain composable with Extract<World&>.
+        auto w_plus_id_1 = make_system_unique(
+            [&source](Extract<std::tuple<World&>>, Extract<WorldId> sid) { EXPECT_EQ(WorldId(sid), source.id()); });
+        auto w_plus_id_2 = make_system_unique(
+            [&source](Extract<WorldId> sid, Extract<std::tuple<World&>>) { EXPECT_EQ(WorldId(sid), source.id()); });
+        auto w_plus_local = make_system_unique([](Extract<std::tuple<World&>>, Extract<Local<int>>) {});
+        auto dst_ro_plus_src_w = make_system_unique([](const World&, Extract<std::tuple<World&>>) {});
+        for (auto* sys : {w_plus_id_1.get(), w_plus_id_2.get(), w_plus_local.get(), dst_ro_plus_src_w.get()}) {
+            EXPECT_TRUE(sys->is_exclusive());
+            EXPECT_NO_THROW(sys->initialize(target));
+            EXPECT_TRUE(sys->run({}, target).has_value());
+        }
+
+        // Cross-system FilteredAccessSet incompatibility against Query<Entity> (no component bits).
+        auto q_entities = make_system_unique([](Extract<Query<Entity>>) {});
+        const auto a_q  = q_entities->initialize(target);
+        EXPECT_FALSE(a_excl.is_compatible(a_q));
+        EXPECT_FALSE(a_q.is_compatible(a_excl));
+        EXPECT_FALSE(a_excl.get_conflicts(a_q).empty());
+        EXPECT_FALSE(a_q.get_conflicts(a_excl).empty());
+        EXPECT_TRUE(a_ro_world.is_compatible(a_q));
+    });
+}
+
+TEST(Extract, ExclusiveSourceAccessSerializesParallelExecution) {
+    for (const bool use_taskflow : {true, false}) {
+        SCOPED_TRACE(testing::Message() << "use_taskflow=" << use_taskflow);
+        during_extract([&](World&, World& dst_mt) {
+            std::atomic<int> active_writers{0};
+            std::atomic<int> active_readers{0};
+            std::atomic<bool> overlap_detected{false};
+            std::atomic<int> writer_runs{0};
+            std::atomic<int> reader_runs{0};
+            std::vector<Entity> live_entities;
+
+            Schedule sched(0);
+            if (use_taskflow) {
+                sched.set_executor(std::make_unique<executors::TaskflowExecutor>(4));
+            } else {
+                sched.set_executor(std::make_unique<executors::MultithreadClassicExecutor>());
+            }
+            sched.add_systems(into(
+                [&](Extract<std::tuple<World&>> ew) {
+                    const int w = ++active_writers;
+                    if (w != 1 || active_readers.load(std::memory_order_acquire) != 0) overlap_detected.store(true);
+                    World& sw = std::get<0>(ew);
+                    if (live_entities.size() > 4) {
+                        sw.entity_mut(live_entities.front()).despawn();
+                        live_entities.erase(live_entities.begin());
+                    }
+                    live_entities.push_back(sw.spawn(ExtractCompA{writer_runs.load()}).id());
+                    std::this_thread::sleep_for(std::chrono::microseconds(150));
+                    if (active_readers.load(std::memory_order_acquire) != 0) overlap_detected.store(true);
+                    --active_writers;
+                    ++writer_runs;
+                },
+                [&](Extract<Query<Entity>> q) {
+                    ++active_readers;
+                    if (active_writers.load(std::memory_order_acquire) != 0) overlap_detected.store(true);
+                    volatile std::size_t count = 0;
+                    for (auto e : q.iter()) {
+                        (void)e;
+                        count = count + 1;
+                    }
+                    std::this_thread::sleep_for(std::chrono::microseconds(150));
+                    if (active_writers.load(std::memory_order_acquire) != 0) overlap_detected.store(true);
+                    --active_readers;
+                    ++reader_runs;
+                }));
+            ASSERT_TRUE(sched.prepare(false).has_value());
+            sched.initialize_systems(dst_mt);
+
+            for (int iter = 0; iter < 30; ++iter) {
+                sched.execute(dst_mt);
+            }
+            EXPECT_EQ(writer_runs.load(), 30);
+            EXPECT_EQ(reader_runs.load(), 30);
+            EXPECT_FALSE(overlap_detected.load());
+        });
+    }
 }

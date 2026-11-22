@@ -25,7 +25,7 @@ EPIX_EXPORT struct AccessConflicts {
     /** @brief Merge another AccessConflicts into this one. */
     void add(const AccessConflicts& other) {
         all = all || other.all;
-        if (!all) ids.union_with(other.ids);
+        ids.union_with(other.ids);
     }
     /** @brief Check whether there are no conflicts. */
     bool empty() const noexcept { return !all && ids.is_clear(); }
@@ -114,10 +114,28 @@ EPIX_EXPORT struct EPIX_API Access {
     /** @brief Check if any resource has write access. */
     bool has_any_resource_write() const noexcept { return writes_all_resources || !resource_writes.is_clear(); }
 
-    /** @brief Check if any read access (component or resource) is recorded. */
-    bool has_any_read() const noexcept { return has_any_component_read() || has_any_resource_read(); }
-    /** @brief Check if any write access (component or resource) is recorded. */
-    bool has_any_write() const noexcept { return has_any_component_write() || has_any_resource_write(); }
+    /** @brief Check if any read access (component, resource, or entity/archetype storage) is recorded. */
+    bool has_any_read() const noexcept {
+        return has_any_component_read() || has_any_resource_read() || reads_entities;
+    }
+    /** @brief Check if any write access (component, resource, or entity/archetype storage) is recorded. */
+    bool has_any_write() const noexcept {
+        return has_any_component_write() || has_any_resource_write() || writes_entities;
+    }
+
+    /** @brief Record read access to entity/archetype storage. */
+    void read_entities() noexcept { reads_entities = true; }
+    /** @brief Record write access to entity/archetype storage (implicitly also a read). */
+    void write_entities() noexcept {
+        writes_entities = true;
+        reads_entities  = true;
+    }
+    /** @brief Check if entity/archetype storage is read-accessed. */
+    bool has_entities_read() const noexcept { return reads_entities; }
+    /** @brief Check if entity/archetype storage is write-accessed. */
+    bool has_entities_write() const noexcept { return writes_entities; }
+    /** @brief Check if entity/archetype storage accesses are compatible with another Access. */
+    bool is_entities_compatible(const Access& other) const noexcept;
 
     /** @brief Check if a component is used for archetype filtering. */
     bool has_archetypal(TypeId type_id) const noexcept { return archetypal.contains(type_id.get()); }
@@ -141,15 +159,17 @@ EPIX_EXPORT struct EPIX_API Access {
         read_all_resources();
     }
 
-    /** @brief Mark all components and resources as read-accessed. */
+    /** @brief Mark all components, resources, and entities as read-accessed. */
     void read_all() noexcept {
         read_all_components();
         read_all_resources();
+        read_entities();
     }
-    /** @brief Mark all components and resources as write-accessed. */
+    /** @brief Mark all components, resources, and entities as write-accessed. */
     void write_all() noexcept {
         write_all_components();
         write_all_resources();
+        write_entities();
     }
 
     /** @brief Check if all components are read-accessed. */
@@ -173,6 +193,7 @@ EPIX_EXPORT struct EPIX_API Access {
         component_writes.clear();
         writes_all_resources = false;
         resource_writes.clear();
+        writes_entities = false;
     }
     /** @brief Clear all access records. */
     void clear() noexcept {
@@ -184,6 +205,8 @@ EPIX_EXPORT struct EPIX_API Access {
         resource_read_writes.clear();
         writes_all_resources = false;
         resource_writes.clear();
+        reads_entities  = false;
+        writes_entities = false;
         archetypal.clear();
     }
 
@@ -211,6 +234,8 @@ EPIX_EXPORT struct EPIX_API Access {
 
     bool reads_all_resources  = false;
     bool writes_all_resources = false;
+    bool reads_entities       = false;
+    bool writes_entities      = false;
 
     utils::bit_vector archetypal;
 };
