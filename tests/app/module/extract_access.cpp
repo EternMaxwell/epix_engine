@@ -2,6 +2,7 @@
 #ifndef EPIX_IMPORT_STD
 #include <atomic>
 #include <chrono>
+#include <concepts>
 #include <optional>
 #include <stdexcept>
 #include <thread>
@@ -57,6 +58,31 @@ struct ExtractCompA {
 struct ExtractCompB {
     int value = 0;
 };
+
+TEST(Extract, DirectReferencesBorrowFromSourceWorld) {
+    during_extract([](World& source, World& target) {
+        auto reader = make_system_unique([&](Extract<const World&> world, Extract<const Entities&> entities) {
+            static_assert(std::same_as<decltype(world.get()), const World&>);
+            static_assert(std::same_as<decltype(entities.get()), const Entities&>);
+            EXPECT_EQ(&world.get(), &source);
+            EXPECT_EQ(&entities.get(), &source.entities());
+        });
+        auto writer = make_system_unique([&](Extract<World&> world) {
+            static_assert(std::same_as<decltype(world.get()), World&>);
+            EXPECT_EQ(&world.get(), &source);
+            world.get().insert_resource(ExtractAccessSource{42});
+        });
+
+        const auto reads = reader->initialize(target);
+        EXPECT_FALSE(reads.is_compatible(writer->initialize(target)));
+        EXPECT_FALSE(reader->is_exclusive());
+        EXPECT_TRUE(writer->is_exclusive());
+        ASSERT_TRUE(reader->run({}, target));
+        ASSERT_TRUE(writer->run({}, target));
+        EXPECT_EQ(source.resource<ExtractAccessSource>().value, 42);
+        EXPECT_FALSE(target.get_resource<ExtractAccessSource>());
+    });
+}
 
 TEST(Extract, ReadsAndWritesSourceWithSourceChangeTicks) {
     during_extract([](World& source, World& target) {

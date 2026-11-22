@@ -34,6 +34,12 @@ struct Extract : public T {
     Extract& operator=(Extract&&)      = default;
 };
 
+/** @brief Borrows the source system parameter by reference for the duration of the system call. */
+template <typename T>
+struct Extract<T&> : std::reference_wrapper<T> {
+    using std::reference_wrapper<T>::reference_wrapper;
+};
+
 EPIX_EXPORT struct EPIX_API App;
 namespace detail {
 class ExtractContext {
@@ -118,11 +124,11 @@ struct epix::ecs::SystemParam<epix::app::Extract<T>> : epix::ecs::ParamBase {
         });
     }
     static Item get_param(State& state, const SystemMeta&, World& world, Tick) {
-        auto& extracted_world       = world.resource<ExtractedWorld>().world.get();
+        auto& extracted_world      = world.resource<ExtractedWorld>().world.get();
         const Tick source_tick     = extracted_world.increment_change_tick();
-        auto item                  = Base::get_param(state.source, state.source_meta, extracted_world, source_tick);
+        Item item(Base::get_param(state.source, state.source_meta, extracted_world, source_tick));
         state.source_meta.last_run = source_tick;
-        return Item(std::move(item));
+        return item;
     }
 };
 
