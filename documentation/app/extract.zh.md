@@ -13,7 +13,7 @@
 ```cpp
 // 源 World 中的 Position 和 SceneSettings 是可复制的值；
 // PositionSnapshot 属于目标 World。
-struct Position { float x; };
+struct Position { float x; bool enabled = true; };
 struct PositionSnapshot { float x; };
 struct SceneSettings { int quality; };
 
@@ -22,23 +22,28 @@ struct epix::extract::ExtractComponent<PositionSnapshot>
     : epix::extract::ExtractComponentBase {
     using Source = epix::ecs::Ref<Position>;
 
-    static PositionSnapshot extract(const epix::ecs::QueryData<Source>::Item& source) {
-        return {source->x};
+    static std::optional<PositionSnapshot> extract(const epix::ecs::QueryItem<Source>& source) {
+        if (!source->enabled) return std::nullopt;
+        return PositionSnapshot{source->x};
     }
 
-    static void sync(epix::ecs::Mut<PositionSnapshot> target,
-                     const epix::ecs::QueryData<Source>::Item& source) {
+    static std::expected<void, epix::extract::Remove> sync(
+        epix::ecs::Mut<PositionSnapshot> target, const epix::ecs::QueryItem<Source>& source) {
+        if (!source->enabled) return std::unexpected(epix::extract::Remove{});
         if (target.get().x != source->x) target.get_mut().x = source->x;
+        return {};
     }
 };
 
 static_assert(epix::extract::extract_component<PositionSnapshot>);
 static_assert(epix::extract::extract_resource<SceneSettings>);
 
-void add_extraction(epix::app::App& target) {
+void add_extraction(epix::app::App& source, epix::app::App& target) {
     target.add_plugins(epix::extract::ExtractPlugin{},
                        epix::extract::ExtractComponentPlugin<PositionSnapshot>{},
                        epix::extract::ExtractResourcePlugin<SceneSettings>{});
+    const auto world = target.world().id();
+    source.world_mut().spawn(epix::extract::SyncToWorld{world}, Position{1.f});
 }
 ```
 
@@ -55,17 +60,19 @@ void add_extraction(epix::app::App& target) {
   接收去除引用后再加 `const&` 的 `const QueryData<Source>::Item&`（即
   `const QueryItem<Source>&`）与 `const SystemParam<Param>::Item&`；例如
   `Param` 为 `Context&` 时，两个 hook 都接收 `const Context&`。
-- 只有目标输出不存在时，插件才调用 `extract`；它按值返回独立拥有数据的 `Out`。
-  `sync` 返回 `void`，原位更新已有输出，并在需要时自行控制变更跳过。插件以
+- source 匹配、target 没有输出时，`extract` 返回 `std::optional<Out>`：有值就排队插入，
+  `nullopt` 则保持缺席。下次匹配时会再次调用，即使 source 没变。
+  已有输出时，`sync` 返回 `std::expected<void, epix::extract::Remove>`：成功则保留，
+  `std::unexpected(epix::extract::Remove{})` 则排队移除，不记错误。如果只是暂时缺数据，
+  想保留旧值，直接返回成功即可。资源 trait 仍由 `extract` 返回 `Out`，`sync` 返回 `void`。插件以
   可写包装器的左值调用 `sync`（组件用 `Mut<Out>`，资源用 `ResMut<Out>`）。通过
   `get()` 读取、用 `get_mut()` 写入，可以避免把无变化的操作标记成修改。hook 也可以
   接收 `Out&`，但隐式可写转换会在进入时将输出标记为已修改。
-- 首次建立组件配对，要求源实体匹配 trait 的查询且其必需参数有效。之后失去
-  成员资格或缺少必需参数，会排队撤回相应输出：若同一目标实体上仍有其他
-  已提取组件（或在同一应用步骤同时提取了另一个组件），配对与目标实体标识
-  会保留，输入恢复后仍在原目标实体上重新创建；当目标实体上的最后一个已提取
-  输出被撤回时，该目标实体会在应用边界自动销毁。空的可选参数仍是有效输入，
-  会传给 hook。
+- 源 entity 通过 `SyncToWorld{target.world().id()}` 选择一个目标。marker 存在即可建对，
+  不要求任何 extractor 匹配。Source、Filter 或必需 Param 失效时，只撤回该 trait
+  曾发布或同步的输出。从未匹配过的 peer 上，手工插入的 `Out` 会保留；一旦匹配，
+  已有的 `Out` 同样交给 `sync`。跳过和撤回都不会销毁 peer 或影响它的其他组件。
+  Resource 提取和自定义 `app::Extract<T>` 不受 marker 限制。
 - `target.extract(source)` 在运行 `ExtractSchedule` 前建立并修复**实体配对**，
   在调度**运行时**同步已有输出。创建和撤回输出是结构命令；默认的末尾应用会
   在 `extract` 返回前发布这些命令。若关闭末尾应用，必须在同一个目标 app 开始
@@ -83,48 +90,38 @@ void add_extraction(epix::app::App& target) {
 
 ### 读取实体配对
 
-`Query<TargetEntities>` 的 item 就是 `TargetEntities`，`Query<SourceEntity>` 的
-item 就是 `SourceEntity`。两者都只读，配对存储由 Extract 私有管理。在 source 上，
-`TargetEntities::get(WorldId)` 查一个 target，`entries()` 列出全部配对。这个 item 和它的
-span 都借用存储；如果要跨结构变化保留配对，应复制需要的条目。在 target 上，
-`SourceEntity` 按值保存来源的 WorldId 和 Entity，可以直接用作 map 的 key。
-使用 `Opt<TargetEntities>` 可让未配对的 source 也参与查询。同一个源实体可以提取到多个
-目标 World；每个目标 app 的提取调度绑定到其第一次使用的源 World。移动 app
-不会改变其 World ID。
-
-Extract 系统可以读取配对的两端，即使延后发布的输出尚不可见：
+`TargetEntity`（source 侧）与 `SourceEntity`（target 侧）是只读 QueryData。
+两者按值返回，均通过 `.world()` 和 `.id()` 读取实际配对。marker 表达意图，配对在同步时建立。
+如果希望用户添加某个 component 后自动参与同步，可以在 source 注册 required component：
 
 ```cpp
-using epix::app::Extract;
-using epix::ecs::Entity;
-using epix::ecs::Item;
-using epix::ecs::Query;
-using epix::ecs::WorldId;
+struct Renderable {};
+void setup(epix::app::App& source, epix::app::App& target) {
+    const auto world = target.world().id();
+    source.world_mut().register_required_components_with<Renderable>(
+        [world] { return epix::extract::SyncToWorld{world}; });
+    auto e = source.world_mut().spawn(Renderable{}, Position{2.f}).id();
+    auto logic = source.world_mut().spawn(Position{3.f}).id();
+    target.extract(source);
+    // 只有 e 建立配对；普通 source Query 仍可访问两者。
+}
 
-void read_pairs(
-    WorldId target_world,
-    Extract<Query<Item<Entity, epix::extract::TargetEntities>>> sources,
-    Query<epix::extract::SourceEntity> targets)
-{
-    for (auto&& [source, links] : sources.iter()) {
-        if (auto target = links.get(target_world)) {
-            std::optional<epix::extract::SourceEntity> peer = targets.get(*target);
-            // 即使提取输出还未发布，也能用 peer->id() 识别源实体。
-        }
+void read_pairs(epix::ecs::WorldId world,
+    epix::app::Extract<epix::ecs::Query<epix::extract::TargetEntity>> sources,
+    epix::ecs::Query<epix::extract::SourceEntity> targets) {
+    for (auto link : sources.iter()) {
+        if (link.world() != world) continue;
+        auto peer = targets.get(link.id());
+        // peer->world() and peer->id() identify the source.
     }
 }
 ```
 
-不带包装的 `WorldId` 是目标 World ID；如需源 World ID，使用 `Extract<WorldId>`。
-
-清空或销毁源实体后，各旧目标实体会在其各自的下一次提取边界被回收。清空 target
-时，被清空的实体继续存活，但不再属于 Extract；若仍需提取，Extract 会建立新的目标实体。销毁目标实体只会使
-对应目标 World 的条目失效；如果边界上仍有提取器匹配且参数有效，就会建立新配对。
-旧 ID 不会指向复用同一索引的新一代实体。当配对目标实体上的最后一个已提取输出被
-撤回时，该目标实体会在应用边界自动销毁并清理 `TargetEntities` 条目；仅撤回其中
-一个输出而保留其他输出（或在同一应用步骤中切换组件），或在源端仍匹配时直接在目标
-World 移除输出组件，都会保留配对。如果处理 detach 通知时 observer 抛错，Extract
-会保留当前通知和本批剩余通知，在下一次同步时继续；已处理成功的通知不会重放。
+通过 `entity.insert(SyncToWorld{other_id})` 更换目标，不要对已存储的 marker 原位赋值：
+变更通知来自 component hook。新目标可以先创建 peer，旧目标在自己的同步边界才清理；
+旧通知不会清除新配对。移除 marker、clear 或 despawn 源实体会解除配对。直接 clear
+目标实体会留下无配对的空实体；如果 marker 仍指向它所在的 World，下次同步会创建新 peer。
+若 observer 抛错，尚未处理完的 detach 通知会在下一次同步重试。
 
 ## 设置自定义子 app
 

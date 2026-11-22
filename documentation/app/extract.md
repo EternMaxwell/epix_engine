@@ -14,7 +14,7 @@ to transfer main-world state into render-owned storage.
 ```cpp
 // Position and SceneSettings are copyable values in the source world.
 // PositionSnapshot is a component owned by the target world.
-struct Position { float x; };
+struct Position { float x; bool enabled = true; };
 struct PositionSnapshot { float x; };
 struct SceneSettings { int quality; };
 
@@ -23,23 +23,28 @@ struct epix::extract::ExtractComponent<PositionSnapshot>
     : epix::extract::ExtractComponentBase {
     using Source = epix::ecs::Ref<Position>;
 
-    static PositionSnapshot extract(const epix::ecs::QueryData<Source>::Item& source) {
-        return {source->x};
+    static std::optional<PositionSnapshot> extract(const epix::ecs::QueryItem<Source>& source) {
+        if (!source->enabled) return std::nullopt;
+        return PositionSnapshot{source->x};
     }
 
-    static void sync(epix::ecs::Mut<PositionSnapshot> target,
-                     const epix::ecs::QueryData<Source>::Item& source) {
+    static std::expected<void, epix::extract::Remove> sync(
+        epix::ecs::Mut<PositionSnapshot> target, const epix::ecs::QueryItem<Source>& source) {
+        if (!source->enabled) return std::unexpected(epix::extract::Remove{});
         if (target.get().x != source->x) target.get_mut().x = source->x;
+        return {};
     }
 };
 
 static_assert(epix::extract::extract_component<PositionSnapshot>);
 static_assert(epix::extract::extract_resource<SceneSettings>);
 
-void add_extraction(epix::app::App& target) {
+void add_extraction(epix::app::App& source, epix::app::App& target) {
     target.add_plugins(epix::extract::ExtractPlugin{},
                        epix::extract::ExtractComponentPlugin<PositionSnapshot>{},
                        epix::extract::ExtractResourcePlugin<SceneSettings>{});
+    const auto world = target.world().id();
+    source.world_mut().spawn(epix::extract::SyncToWorld{world}, Position{1.f});
 }
 ```
 
@@ -61,22 +66,25 @@ and `sync`; their contracts are checked by `extract_component` and
   `const SystemParam<Param>::Item&` (stripping references before adding
   `const&`; if `Param` is `Context&`, for example, hooks receive
   `const Context&`).
-- `extract` returns an owning `Out` by value and is called only when there is no
-  target output. `sync` returns `void` and updates existing outputs in place,
-  handling any change filtering directly as needed. The plugin calls it with a
+- For a matching component row with no target output, `extract` returns
+  `std::optional<Out>`: a value queues insertion; `nullopt` leaves it absent.
+  The hook runs again on the next matching extraction, even if the source has not changed.
+  For an existing output, `sync` returns `std::expected<void, epix::extract::Remove>`:
+  success keeps the component, and `std::unexpected(epix::extract::Remove{})`
+  queues its removal without logging an error. To keep the old value while waiting
+  for an input, return success without modifying it. Resource traits still
+  return `Out` from `extract` and `void` from `sync`. The plugin calls `sync` with a
   mutable wrapper lvalue (`Mut<Out>` for components, `ResMut<Out>` for
   resources). Read through `get()` and write with `get_mut()` to avoid marking
   no-ops as changes. Accepting `Out&` also works, but its implicit mutable
   conversion marks the target changed on entry.
-- The first component pair is established only when the source matches the
-  trait's query and its required parameters validate. Losing membership or a
-  required param later queues withdrawal of that output: the pair and target
-  entity identity stay alive while another extracted component remains (or is
-  simultaneously extracted in the same apply step), and the target entity is
-  automatically despawned once its last extracted output is withdrawn. Valid
-  input returning while the pair is kept recreates the output on the same
-  target entity. An empty optional param still validates and is passed to the
-  hooks.
+- A source entity selects one destination with `SyncToWorld{target.world().id()}`.
+  The marker alone establishes a pair. Losing the Source, Filter match or required
+  Param withdraws only an output previously published or synchronized by this
+  trait. A manually inserted `Out` on a never-matched peer is left alone; once a
+  row matches, even a manually inserted `Out` goes through `sync`. Neither skipping
+  nor withdrawing an output destroys the peer or its other components.
+  Resource extraction and custom `app::Extract<T>` reads do not require a marker.
 - `target.extract(source)` establishes and repairs **entity identity** before
   running `ExtractSchedule`. It syncs existing outputs **during** the schedule.
   Output creation and withdrawal are structural commands: the default final
@@ -99,54 +107,41 @@ and `sync`; their contracts are checked by `extract_component` and
 
 ### Reading entity pairs
 
-`Query<TargetEntities>` returns a `TargetEntities` item and `Query<SourceEntity>`
-returns a `SourceEntity` item. Both read private mapping components owned by Extract.
-On a source, `TargetEntities::get(WorldId)` looks up one peer and `entries()` lists
-all peers. The item and its span borrow the mapping; copy individual pairs if you
-need them after a structural change. On a target, `SourceEntity` holds its source
-WorldId and Entity by value and can be kept as a map key. Use `Opt<TargetEntities>`
-to include unpaired sources. One source can feed several target worlds. Each target app stays
-bound to its first source world; moving an app preserves its world ID.
-
-An Extract system can read both ends, even before deferred outputs are visible:
+`TargetEntity` on the source and `SourceEntity` on the target are read-only
+QueryData. Each returns a value with `.world()` and `.id()`. The marker specifies
+the requested destination; the pair represents the last synchronization.
+A subsystem can opt its entities in using a required component:
 
 ```cpp
-using epix::app::Extract;
-using epix::ecs::Entity;
-using epix::ecs::Item;
-using epix::ecs::Query;
-using epix::ecs::WorldId;
+struct Renderable {};
+void setup(epix::app::App& source, epix::app::App& target) {
+    const auto world = target.world().id();
+    source.world_mut().register_required_components_with<Renderable>(
+        [world] { return epix::extract::SyncToWorld{world}; });
+    auto e = source.world_mut().spawn(Renderable{}, Position{2.f}).id();
+    auto logic = source.world_mut().spawn(Position{3.f}).id();
+    target.extract(source);
+    // Only e has a peer; an ordinary source Query still sees both.
+}
 
-void read_pairs(
-    WorldId target_world,
-    Extract<Query<Item<Entity, epix::extract::TargetEntities>>> sources,
-    Query<epix::extract::SourceEntity> targets)
-{
-    for (auto&& [source, links] : sources.iter()) {
-        if (auto target = links.get(target_world)) {
-            std::optional<epix::extract::SourceEntity> peer = targets.get(*target);
-            // peer->id() identifies the source even if the extracted output is pending.
-        }
+void read_pairs(epix::ecs::WorldId world,
+    epix::app::Extract<epix::ecs::Query<epix::extract::TargetEntity>> sources,
+    epix::ecs::Query<epix::extract::SourceEntity> targets) {
+    for (auto link : sources.iter()) {
+        if (link.world() != world) continue;
+        auto peer = targets.get(link.id());
+        // peer->world() and peer->id() identify the source.
     }
 }
 ```
 
-The unwrapped `WorldId` is the target world ID. Use `Extract<WorldId>` if you
-need the source world ID instead.
-
-Clearing or despawning a source retires its old target entity at each target's next
-extraction boundary. Clearing a target leaves the cleared entity alive and unpaired;
-if still needed, Extract creates a fresh peer. Target despawn invalidates only that target world's
-entry; if an extractor still matches and validates at the boundary, it can
-establish a fresh pair. A stale ID does not refer to a recycled entity. When the
-last extracted output on a paired target entity is withdrawn, that target entity
-is automatically despawned at the apply boundary and its `TargetEntities` entry
-is cleared; withdrawing only one output while another remains (or simultaneously
-swapping components in the same apply step), or removing an output component
-directly on the target world while the source still matches, preserves the pair.
-If an observer throws while a detach notification is being handled, Extract
-keeps that notification and the rest of the batch for the next synchronization.
-Already completed notifications are not replayed.
+Retarget with `entity.insert(SyncToWorld{other_id})`, not assignment through a
+mutable reference: structural replacement runs the component hooks. The new target
+may create its peer before the old target synchronizes and removes its copy.
+Late cleanup cannot erase the new mapping. Removing the marker, clearing the source
+or despawning it ends the pair. Clearing a target peer leaves the cleared entity
+alive and unpaired; if still routed there, the next synchronization creates a fresh
+peer. Interrupted detach notifications are retried at the next boundary.
 
 ## Setting up a custom sub-app
 
