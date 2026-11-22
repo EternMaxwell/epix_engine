@@ -83,11 +83,13 @@ void add_extraction(epix::app::App& target) {
 
 ### 读取实体配对
 
-`TargetEntities` 位于源实体上。`get(WorldId)` 查找该目标 World 中的实体（若已
-配对），`entries()` 返回借用的 `(WorldId, Entity)` 对的 span。`SourceEntity`
-位于目标实体上，`world()` 和 `id()` 分别返回源 World ID 和源实体。请把两个组件
-作为只读关系使用，而不要用它们手动建立或移除配对。同一个源实体可以提取到多
-个目标 World；每个目标 app 的提取调度绑定到其第一次使用的源 World。移动 app
+`Query<TargetEntities>` 的 item 就是 `TargetEntities`，`Query<SourceEntity>` 的
+item 就是 `SourceEntity`。两者都只读，配对存储由 Extract 私有管理。在 source 上，
+`TargetEntities::get(WorldId)` 查一个 target，`entries()` 列出全部配对。这个 item 和它的
+span 都借用存储；如果要跨结构变化保留配对，应复制需要的条目。在 target 上，
+`SourceEntity` 按值保存来源的 WorldId 和 Entity，可以直接用作 map 的 key。
+使用 `Opt<TargetEntities>` 可让未配对的 source 也参与查询。同一个源实体可以提取到多个
+目标 World；每个目标 app 的提取调度绑定到其第一次使用的源 World。移动 app
 不会改变其 World ID。
 
 Extract 系统可以读取配对的两端，即使延后发布的输出尚不可见：
@@ -101,13 +103,13 @@ using epix::ecs::WorldId;
 
 void read_pairs(
     WorldId target_world,
-    Extract<Query<Item<Entity, const epix::extract::TargetEntities&>>> sources,
-    Query<const epix::extract::SourceEntity&> targets)
+    Extract<Query<Item<Entity, epix::extract::TargetEntities>>> sources,
+    Query<epix::extract::SourceEntity> targets)
 {
     for (auto&& [source, links] : sources.iter()) {
         if (auto target = links.get(target_world)) {
-            auto peer = targets.get(*target);
-            // 即使提取输出还未发布，peer 也能标识源实体。
+            std::optional<epix::extract::SourceEntity> peer = targets.get(*target);
+            // 即使提取输出还未发布，也能用 peer->id() 识别源实体。
         }
     }
 }
@@ -115,13 +117,14 @@ void read_pairs(
 
 不带包装的 `WorldId` 是目标 World ID；如需源 World ID，使用 `Extract<WorldId>`。
 
-销毁源实体后，各目标实体会在其各自的下一次提取边界被回收。销毁目标实体只会使
+清空或销毁源实体后，各旧目标实体会在其各自的下一次提取边界被回收。清空 target
+时，被清空的实体继续存活，但不再属于 Extract；若仍需提取，Extract 会建立新的目标实体。销毁目标实体只会使
 对应目标 World 的条目失效；如果边界上仍有提取器匹配且参数有效，就会建立新配对。
 旧 ID 不会指向复用同一索引的新一代实体。当配对目标实体上的最后一个已提取输出被
 撤回时，该目标实体会在应用边界自动销毁并清理 `TargetEntities` 条目；仅撤回其中
 一个输出而保留其他输出（或在同一应用步骤中切换组件），或在源端仍匹配时直接在目标
-World 移除输出组件，都会保留配对。配对在两个 World 同步时维护，不依赖全局 World
-注册表。
+World 移除输出组件，都会保留配对。如果处理 detach 通知时 observer 抛错，Extract
+会保留当前通知和本批剩余通知，在下一次同步时继续；已处理成功的通知不会重放。
 
 ## 设置自定义子 app
 

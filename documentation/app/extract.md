@@ -99,12 +99,13 @@ and `sync`; their contracts are checked by `extract_component` and
 
 ### Reading entity pairs
 
-`TargetEntities` lives on the source entity. `get(WorldId)` returns the entity
-in that target world, if paired; `entries()` is a borrowed span of all
-`(WorldId, Entity)` pairs. `SourceEntity` lives on the target entity; `world()`
-and `id()` return the source world and entity. Use these components as
-read-only links, not as commands to create or remove a pair. One source entity
-can feed several target worlds. Each target app's extraction schedule stays
+`Query<TargetEntities>` returns a `TargetEntities` item and `Query<SourceEntity>`
+returns a `SourceEntity` item. Both read private mapping components owned by Extract.
+On a source, `TargetEntities::get(WorldId)` looks up one peer and `entries()` lists
+all peers. The item and its span borrow the mapping; copy individual pairs if you
+need them after a structural change. On a target, `SourceEntity` holds its source
+WorldId and Entity by value and can be kept as a map key. Use `Opt<TargetEntities>`
+to include unpaired sources. One source can feed several target worlds. Each target app stays
 bound to its first source world; moving an app preserves its world ID.
 
 An Extract system can read both ends, even before deferred outputs are visible:
@@ -118,13 +119,13 @@ using epix::ecs::WorldId;
 
 void read_pairs(
     WorldId target_world,
-    Extract<Query<Item<Entity, const epix::extract::TargetEntities&>>> sources,
-    Query<const epix::extract::SourceEntity&> targets)
+    Extract<Query<Item<Entity, epix::extract::TargetEntities>>> sources,
+    Query<epix::extract::SourceEntity> targets)
 {
     for (auto&& [source, links] : sources.iter()) {
         if (auto target = links.get(target_world)) {
-            auto peer = targets.get(*target);
-            // peer identifies the source even if the extracted output is pending.
+            std::optional<epix::extract::SourceEntity> peer = targets.get(*target);
+            // peer->id() identifies the source even if the extracted output is pending.
         }
     }
 }
@@ -133,8 +134,9 @@ void read_pairs(
 The unwrapped `WorldId` is the target world ID. Use `Extract<WorldId>` if you
 need the source world ID instead.
 
-Source despawn retires that source's target entity at each target's next
-extraction boundary. Target despawn invalidates only that target world's
+Clearing or despawning a source retires its old target entity at each target's next
+extraction boundary. Clearing a target leaves the cleared entity alive and unpaired;
+if still needed, Extract creates a fresh peer. Target despawn invalidates only that target world's
 entry; if an extractor still matches and validates at the boundary, it can
 establish a fresh pair. A stale ID does not refer to a recycled entity. When the
 last extracted output on a paired target entity is withdrawn, that target entity
@@ -142,8 +144,9 @@ is automatically despawned at the apply boundary and its `TargetEntities` entry
 is cleared; withdrawing only one output while another remains (or simultaneously
 swapping components in the same apply step), or removing an output component
 directly on the target world while the source still matches, preserves the pair.
-Pairs are maintained when the two worlds synchronize, not by a global world
-registry.
+If an observer throws while a detach notification is being handled, Extract
+keeps that notification and the rest of the batch for the next synchronization.
+Already completed notifications are not replayed.
 
 ## Setting up a custom sub-app
 

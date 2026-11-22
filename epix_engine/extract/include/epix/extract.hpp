@@ -73,67 +73,96 @@ struct ExtractResource {
     }
 };
 
-namespace detail { struct PairAccess; }
-
-// A source can feed more than one target world. These links are maintained by
-// ExtractPlugin at the synchronization boundary; there is no second index.
-EPIX_EXPORT class EPIX_API TargetEntities {
+// Query items for the private mapping components. Only TargetEntities borrows storage.
+EPIX_EXPORT class TargetEntities {
 public:
     using value_type = std::pair<ecs::WorldId, ecs::Entity>;
-
-    TargetEntities() noexcept                        = default;
-    TargetEntities(const TargetEntities&)            = default;
-    TargetEntities& operator=(const TargetEntities&) = default;
-    ~TargetEntities()                                = default;
-
-    TargetEntities(TargetEntities&& other) noexcept
-        : inline_(other.inline_),
-          overflow_(std::move(other.overflow_)),
-          has_inline_(std::exchange(other.has_inline_, false)) {}
-    TargetEntities& operator=(TargetEntities&& other) noexcept {
-        if (this != &other) {
-            inline_     = other.inline_;
-            overflow_   = std::move(other.overflow_);
-            has_inline_ = std::exchange(other.has_inline_, false);
-        }
-        return *this;
-    }
-
-    std::optional<ecs::Entity> get(ecs::WorldId target) const noexcept;
-    std::span<const value_type> entries() const noexcept {
-        if (!overflow_.empty()) return overflow_;
-        return has_inline_ ? std::span<const value_type>{&inline_, 1} : std::span<const value_type>{};
+    std::span<const value_type> entries() const noexcept { return links_; }
+    std::optional<ecs::Entity> get(ecs::WorldId target) const noexcept {
+        for (const auto& [world, entity] : links_) if (world == target) return entity;
+        return std::nullopt;
     }
 
 private:
-    void upsert(ecs::WorldId target, ecs::Entity entity);
-    void erase(ecs::WorldId target, ecs::Entity entity) noexcept;
-    bool empty() const noexcept { return !has_inline_ && overflow_.empty(); }
-
-    value_type inline_{ecs::WorldId{0}, ecs::Entity{}};
-    std::vector<value_type> overflow_;
-    bool has_inline_ = false;
-
-    static void on_replace(ecs::World&, ecs::HookContext);
-    friend struct ecs::ComponentHooks;
-    friend struct detail::PairAccess;
+    friend struct ecs::QueryData<TargetEntities>;
+    explicit TargetEntities(std::span<const value_type> links) noexcept : links_(links) {}
+    std::span<const value_type> links_;
 };
 
-EPIX_EXPORT class EPIX_API SourceEntity {
+EPIX_EXPORT class SourceEntity {
 public:
     ecs::WorldId world() const noexcept { return world_; }
     ecs::Entity id() const noexcept { return id_; }
     bool operator==(const SourceEntity&) const noexcept = default;
 
 private:
-    SourceEntity(ecs::WorldId world, ecs::Entity id) : world_(world), id_(id) {}
+    friend struct ecs::QueryData<SourceEntity>;
+    SourceEntity(ecs::WorldId world, ecs::Entity id) noexcept : world_(world), id_(id) {}
     ecs::WorldId world_;
     ecs::Entity id_;
-    static void on_replace(ecs::World&, ecs::HookContext);
-    friend struct ecs::ComponentHooks;
-    friend struct detail::PairAccess;
 };
 
+namespace detail {
+struct PairColumn {
+    using State = ecs::TypeId;
+    using Fetch = const ecs::Dense*;
+    static Fetch init_fetch(ecs::World&, State, ecs::Tick, ecs::Tick) noexcept { return nullptr; }
+    static void set_archetype(Fetch& column, State id, const ecs::Archetype&, const ecs::Table& table) {
+        column = &table.get_dense(id).value().get();
+    }
+    static void set_access(State&, const ecs::FilteredAccess&) noexcept {}
+    static void update_access(State id, ecs::FilteredAccess& access) { access.add_component_read(id); }
+    static bool matches_component_set(State id, auto&& contains) { return contains(id); }
+};
+struct Unlinked;
+}  // namespace detail
+}  // namespace epix::extract
+
+namespace epix::ecs {
+template <>
+struct WorldQuery<extract::TargetEntities> : extract::detail::PairColumn {
+    EPIX_API static State init_state(World&);
+    EPIX_API static std::optional<State> get_state(const Components&);
+};
+template <>
+struct WorldQuery<extract::SourceEntity> : extract::detail::PairColumn {
+    EPIX_API static State init_state(World&);
+    EPIX_API static std::optional<State> get_state(const Components&);
+};
+
+template <>
+struct QueryData<extract::TargetEntities> {
+    using Item = extract::TargetEntities;
+    using ReadOnly = Item;
+    static constexpr bool readonly = true;
+    EPIX_API static Item fetch(const Dense* column, Entity, TableRow);
+};
+template <>
+struct QueryData<extract::SourceEntity> {
+    using Item = extract::SourceEntity;
+    using ReadOnly = Item;
+    static constexpr bool readonly = true;
+    EPIX_API static Item fetch(const Dense* column, Entity, TableRow);
+};
+
+// Same archetypal test as Without, using the actual private source column's ID.
+template <>
+struct WorldQuery<extract::detail::Unlinked> : WorldQuery<Filter<>> {
+    using Storage = WorldQuery<extract::TargetEntities>;
+    using State = TypeId;
+    static State init_state(World& world) { return Storage::init_state(world); }
+    static std::optional<State> get_state(const Components& components) { return Storage::get_state(components); }
+    static Fetch init_fetch(World&, State, Tick, Tick) noexcept { return {}; }
+    static void set_archetype(Fetch&, State, const Archetype&, Table&) noexcept {}
+    static void set_access(State&, const FilteredAccess&) noexcept {}
+    static void update_access(State id, FilteredAccess& access) { access.add_without(id); }
+    static bool matches_component_set(State id, auto&& contains) { return !contains(id); }
+};
+template <>
+struct QueryFilter<extract::detail::Unlinked> : QueryFilter<Filter<>> {};
+}  // namespace epix::ecs
+
+namespace epix::extract {
 // Attach to the target App before its component/resource extraction plugins.
 EPIX_EXPORT struct EPIX_API ExtractPlugin {
     void attach(app::App& target) const;
@@ -149,14 +178,13 @@ struct Binding {
 struct Discovery {
     meta::type_index key;
     std::shared_ptr<void> slot;
-    void (*collect)(void*, ecs::World&, ecs::World&, std::vector<ecs::Entity>&);
+    void (*collect)(void*, ecs::World&, ecs::World&, bool single_target, std::vector<ecs::Entity>&);
 };
 
 struct EPIX_API PairAccess {
     static void require_installed(const app::App&);
     static void register_component(app::App&, Discovery);
     static std::shared_ptr<void> discovery(const ecs::World&, meta::type_index);
-    static bool is_single_target_source(const ecs::World& source, ecs::WorldId target) noexcept;
     static void note_publication(ecs::World& target_world, const Binding& binding, bool newly_published);
     static void note_withdrawal(ecs::World& target_world, const Binding& binding);
     static void retire_empty_targets(ecs::World& target_world);
@@ -165,30 +193,28 @@ struct EPIX_API PairAccess {
                         ecs::Entity source) noexcept;
     static bool synchronize(ecs::World& target, ecs::World& source);
 };
+
+template <typename Out, typename... Params>
+concept component_hooks = requires(ecs::Mut<Out>& target,
+    const std::remove_reference_t<ecs::QueryItem<typename ExtractComponent<Out>::Source>>& source,
+    const std::remove_reference_t<Params>&... params) {
+    { ExtractComponent<Out>::extract(source, params...) } -> std::same_as<Out>;
+    { ExtractComponent<Out>::sync(target, source, params...) } -> std::same_as<void>;
+};
 }  // namespace detail
 
 // Validate the trait using the same calls as the plugins. The source SystemParam
 // also rejects deferred access during init, when ECS builds its SystemMeta.
 EPIX_EXPORT template <typename Out>
-concept extract_component = std::movable<Out> && requires(ecs::Mut<Out>& target) {
+concept extract_component = std::movable<Out> && requires {
     typename ExtractComponent<Out>::Source;
     typename ExtractComponent<Out>::Filter;
     typename ExtractComponent<Out>::Param;
     requires ecs::readonly_query_data<typename ExtractComponent<Out>::Source>;
     requires ecs::iterable_query<typename ExtractComponent<Out>::Source, typename ExtractComponent<Out>::Filter>;
     requires ecs::readonly_system_param<typename ExtractComponent<Out>::Param>;
-    requires requires(
-        const std::remove_reference_t<typename ecs::QueryData<typename ExtractComponent<Out>::Source>::Item>& source,
-        const std::remove_reference_t<typename ecs::SystemParam<typename ExtractComponent<Out>::Param>::Item>& param) {
-        requires (requires {
-                      { ExtractComponent<Out>::extract(source, param) } -> std::same_as<Out>;
-                      { ExtractComponent<Out>::sync(target, source, param) } -> std::same_as<void>;
-                  }) ||
-                 (std::same_as<typename ExtractComponent<Out>::Param, std::tuple<>> && requires {
-                      { ExtractComponent<Out>::extract(source) } -> std::same_as<Out>;
-                      { ExtractComponent<Out>::sync(target, source) } -> std::same_as<void>;
-                  });
-    };
+    requires detail::component_hooks<Out, typename ExtractComponent<Out>::Param> ||
+             (std::same_as<typename ExtractComponent<Out>::Param, std::tuple<>> && detail::component_hooks<Out>);
 };
 
 EPIX_EXPORT template <typename Out>
@@ -205,12 +231,14 @@ concept extract_resource = std::movable<Out> && requires(ecs::ResMut<Out>& targe
 namespace detail {
 template <extract_component Out>
 using ComponentQuery =
-    ecs::Query<ecs::Item<ecs::Entity, ecs::Opt<const TargetEntities&>, typename ExtractComponent<Out>::Source>,
+    ecs::Query<ecs::Item<ecs::Entity, ecs::Opt<TargetEntities>, typename ExtractComponent<Out>::Source>,
                typename ExtractComponent<Out>::Filter>;
 
 template <extract_component Out>
-using ComponentInput =
-    app::Extract<std::tuple<ComponentQuery<Out>, typename ExtractComponent<Out>::Param, ecs::WorldId>>;
+using ComponentParams = std::tuple<ComponentQuery<Out>, typename ExtractComponent<Out>::Param, ecs::WorldId>;
+
+template <extract_component Out>
+using ComponentInput = app::Extract<ComponentParams<Out>>;
 
 // Share the existing Extract state (including its source change-tick window)
 // between sequential discovery and the one scheduled system for this trait.
@@ -219,7 +247,7 @@ struct DiscoverySlot {
     using Trait = ExtractComponent<Out>;
     using UnlinkedQuery =
         ecs::QueryState<ecs::Item<ecs::Entity, typename Trait::Source>,
-                        ecs::Filter<typename Trait::Filter, ecs::Without<TargetEntities>>>;
+                        ecs::Filter<typename Trait::Filter, Unlinked>>;
     using Adapter = ecs::SystemParam<std::optional<ComponentInput<Out>>>;
 
     std::optional<typename Adapter::State> param_state;
@@ -232,31 +260,44 @@ struct DiscoverySlot {
 };
 
 template <extract_component Out>
-void collect_pairs(void* storage, ecs::World& target, ecs::World& source, std::vector<ecs::Entity>& candidates) {
+void collect_pairs(void* storage, ecs::World& target, ecs::World& source, bool single_target,
+                   std::vector<ecs::Entity>& candidates) {
     auto& slot              = *static_cast<DiscoverySlot<Out>*>(storage);
     auto& state             = slot.ensure(target);
     const auto begin        = candidates.size();
     const ecs::Tick current = source.change_tick();
-    if (PairAccess::is_single_target_source(source, target.id())) {
-        if (!slot.unlinked_query) {
-            slot.unlinked_query.emplace(
-                source.template query_filtered<ecs::Item<ecs::Entity, typename ExtractComponent<Out>::Source>,
-                                               ecs::Filter<typename ExtractComponent<Out>::Filter,
-                                                           ecs::Without<TargetEntities>>>());
-        }
-        auto query = slot.unlinked_query->query_with_ticks(source, state.source_meta.last_run, current);
-        for (auto&& [entity, data] : query.iter()) {
-            candidates.push_back(entity);
+    // Validate once, lazily: no candidates means no discovery validation or Param fetch.
+    auto accept = [&](ecs::Entity entity) {
+        if (candidates.size() == begin && !ecs::SystemParam<ComponentInput<Out>>::validate_param(state, {}, target))
+            return false;
+        candidates.push_back(entity);
+        return true;
+    };
+    if (single_target) {
+        using UnlinkedQuery = typename DiscoverySlot<Out>::UnlinkedQuery;
+        if (!slot.unlinked_query) slot.unlinked_query.emplace(UnlinkedQuery::create_uninit(source));
+        if constexpr (ecs::QueryFilter<typename ExtractComponent<Out>::Filter>::archetypal) {
+            // Membership is known for every row. Discovery only needs the IDs;
+            // leave source payload fetches to the scheduled extract/sync.
+            slot.unlinked_query->update_archetypes(source);
+            for (auto id : slot.unlinked_query->matched_archetype_ids()) {
+                for (const auto& row : source.archetypes().get(id).value().get().entities()) {
+                    if (!accept(row.entity)) return;
+                }
+            }
+        } else {
+            auto query = slot.unlinked_query->query_with_ticks(source, state.source_meta.last_run, current);
+            for (auto&& [entity, data] : query.iter()) {
+                if (!accept(entity)) return;
+            }
         }
     } else {
         auto query = std::get<0>(state.source).query_with_ticks(source, state.source_meta.last_run, current);
         for (auto&& [entity, links, data] : query.iter()) {
-            const auto peer = links ? links->get().get(target.id()) : std::nullopt;
-            if (!peer || !PairAccess::matches(target, *peer, source.id(), entity)) candidates.push_back(entity);
+            const auto peer = links ? links->get(target.id()) : std::nullopt;
+            if ((!peer || !PairAccess::matches(target, *peer, source.id(), entity)) && !accept(entity)) return;
         }
     }
-    using Input = ecs::SystemParam<ComponentInput<Out>>;
-    if (candidates.size() != begin && !Input::validate_param(state, {}, target)) candidates.resize(begin);
 }
 
 template <extract_component Out>
@@ -266,6 +307,27 @@ struct PairedInput : std::optional<ComponentInput<Out>> {
     explicit PairedInput(Base&& v) noexcept(std::is_nothrow_move_constructible_v<Base>) : Base(std::move(v)) {}
 };
 
+template <typename Inner>
+struct TrackedWriteBundle {
+    Inner bundle;
+    bool* written;
+};
+}  // namespace detail
+}  // namespace epix::extract
+
+namespace epix::ecs {
+template <is_bundle Inner>
+struct Bundle<extract::detail::TrackedWriteBundle<Inner>> : Bundle<Inner> {
+    static void get_components(extract::detail::TrackedWriteBundle<Inner>& tracked, auto&& write) noexcept {
+        Bundle<Inner>::get_components(tracked.bundle, std::forward<decltype(write)>(write));
+        // Storage has been written; OnReplace ran before this and OnInsert runs after.
+        *tracked.written = true;
+    }
+};
+}  // namespace epix::ecs
+
+namespace epix::extract {
+namespace detail {
 template <extract_component Out>
 struct ComponentBuffer {
     struct Write {
@@ -278,66 +340,76 @@ struct ComponentBuffer {
         std::vector<Binding> removals;
         std::vector<Write> writes;
         std::vector<Binding> synced;
+        std::size_t next = 0;
+        bool write_inserted = false;
 
         bool empty() const noexcept { return removals.empty() && writes.empty() && synced.empty(); }
-        void clear() noexcept {
-            removals.clear();
-            writes.clear();
-            synced.clear();
+        // Completed stages are empty; the cursor belongs to the first unfinished stage.
+        template <typename T>
+        void apply_stage(std::vector<T>& stage, auto&& apply_one) {
+            if (stage.empty()) return;
+            for (; next < stage.size(); ++next) apply_one(stage[next]);
+            stage.clear();
+            next = 0;
         }
+
         void apply(ecs::World& world) {
-            for (const auto& binding : synced) {
+            apply_stage(synced, [&](const Binding& binding) {
                 PairAccess::note_publication(world, binding, true);
-            }
-            for (auto& write : writes) {
-                if (PairAccess::matches(world, write.binding.target, write.binding.source_world,
-                                        write.binding.source)) {
-                    world.entity_mut(write.binding.target).insert(std::move(write.value));
+            });
+            apply_stage(writes, [&](Write& write) {
+                const auto& binding = write.binding;
+                if (!write_inserted && PairAccess::matches(world, binding.target, binding.source_world, binding.source)) {
+                    world.entity_mut(binding.target).insert_bundle(TrackedWriteBundle{
+                        ecs::make_bundle<Out>(std::forward_as_tuple(std::move(write.value))), &write_inserted});
                 }
-                PairAccess::note_publication(world, write.binding, write.newly_published);
-            }
-            for (const auto& binding : removals) {
+                PairAccess::note_publication(world, binding, write.newly_published);
+                write_inserted = false;
+            });
+            apply_stage(removals, [&](const Binding& binding) {
                 if (PairAccess::matches(world, binding.target, binding.source_world, binding.source)) {
                     world.entity_mut(binding.target).template remove<Out>();
                     PairAccess::note_withdrawal(world, binding);
                 }
-            }
+            });
         }
     };
 
     std::vector<std::uint64_t> published_words;
     std::vector<std::uint64_t> seen_words;
+    std::size_t active_words = 0;  // One past the last word with a published target.
     std::vector<std::uint32_t> generations;
     Ops pending;
 
     bool is_published(ecs::Entity target) const noexcept {
         const std::size_t word = static_cast<std::size_t>(target.index) >> 6;
-        if (word >= published_words.size()) return false;
+        if (word >= active_words) return false;
         const std::uint64_t mask = std::uint64_t{1} << (target.index & 63u);
         return (published_words[word] & mask) != 0 && generations[target.index] == target.generation;
     }
 
-    void mark_seen(ecs::Entity target) {
-        const std::size_t words = (static_cast<std::size_t>(target.index) >> 6) + 1;
+    void ensure_capacity(std::uint32_t index) {
+        const std::size_t words = (static_cast<std::size_t>(index) >> 6) + 1;
         if (published_words.size() < words) published_words.resize(words, 0ULL);
         if (seen_words.size() < words) seen_words.resize(words, 0ULL);
-        if (generations.size() <= target.index) generations.resize(static_cast<std::size_t>(target.index) + 1, 0);
-        const std::size_t word   = static_cast<std::size_t>(target.index) >> 6;
-        const std::uint64_t mask = std::uint64_t{1} << (target.index & 63u);
-        published_words[word] |= mask;
-        seen_words[word] |= mask;
-        generations[target.index] = target.generation;
+        if (generations.size() <= index) generations.resize(static_cast<std::size_t>(index) + 1, 0);
     }
 
-    void clear_published(std::uint32_t index) noexcept {
-        const std::size_t word = static_cast<std::size_t>(index) >> 6;
-        if (word < published_words.size()) {
-            published_words[word] &= ~(std::uint64_t{1} << (index & 63u));
+    void mark_seen(ecs::Entity target, bool was_published) noexcept {
+        const std::size_t word   = static_cast<std::size_t>(target.index) >> 6;
+        const std::uint64_t mask = std::uint64_t{1} << (target.index & 63u);
+        if (!was_published) {
+            published_words[word] |= mask;
+            generations[target.index] = target.generation;
+            active_words = std::max(active_words, word + 1);
         }
+        seen_words[word] |= mask;
     }
 };
 
-struct RetireEmptyTargetsBuffer {};
+struct RetireEmptyTargetsBuffer {
+    bool armed = false;
+};
 }  // namespace detail
 }  // namespace epix::extract
 
@@ -372,9 +444,7 @@ template <extract::extract_component Out>
 struct SystemBuffer<extract::detail::ComponentBuffer<Out>> {
     using Buffer = extract::detail::ComponentBuffer<Out>;
     static void apply(Buffer& buffer, const SystemMeta&, World& world) {
-        if (buffer.pending.empty()) return;
         buffer.pending.apply(world);
-        buffer.pending.clear();
     }
     static void queue(Buffer& buffer, const SystemMeta&, DeferredWorld deferred_world) {
         if (buffer.pending.empty()) return;
@@ -385,10 +455,15 @@ struct SystemBuffer<extract::detail::ComponentBuffer<Out>> {
 
 template <>
 struct SystemBuffer<extract::detail::RetireEmptyTargetsBuffer> {
-    static void apply(extract::detail::RetireEmptyTargetsBuffer&, const SystemMeta&, World& world) {
+    static void apply(extract::detail::RetireEmptyTargetsBuffer& buf, const SystemMeta&, World& world) {
+        if (!buf.armed) return;
         extract::detail::PairAccess::retire_empty_targets(world);
+        buf.armed = false;
     }
-    static void queue(extract::detail::RetireEmptyTargetsBuffer&, const SystemMeta&, DeferredWorld deferred_world) {
+    static void queue(extract::detail::RetireEmptyTargetsBuffer& buf,
+                      const SystemMeta&,
+                      DeferredWorld deferred_world) {
+        if (!std::exchange(buf.armed, false)) return;
         deferred_world.command_queue().push(
             [](World& world) { extract::detail::PairAccess::retire_empty_targets(world); });
     }
@@ -398,72 +473,71 @@ struct SystemBuffer<extract::detail::RetireEmptyTargetsBuffer> {
 namespace epix::extract {
 namespace detail {
 struct RetireEmptyTargetsSystem {
-    void operator()(ecs::Deferred<RetireEmptyTargetsBuffer>) const {}
+    void operator()(ecs::Deferred<RetireEmptyTargetsBuffer> buf) const { buf->armed = true; }
 };
 
 template <extract_component Out>
 void component_system(ecs::Deferred<ComponentBuffer<Out>> buffer, PairedInput<Out> paired, ecs::WorldId target_world,
-                      ecs::Query<const SourceEntity&> bindings, ecs::Query<ecs::Mut<Out>> outputs) {
+                      ecs::Query<ecs::Item<SourceEntity, ecs::Opt<ecs::Mut<Out>>>> targets) {
     using Trait = ExtractComponent<Out>;
     auto& buf   = buffer.get();
-    std::ranges::fill(buf.seen_words, 0ULL);
+    std::fill_n(buf.seen_words.begin(), buf.active_words, 0ULL);
 
     if (paired) {
-        constexpr bool takes_param = requires(
-            ecs::Mut<Out>& target,
-            const std::remove_reference_t<typename ecs::QueryData<typename Trait::Source>::Item>& src,
-            const std::remove_reference_t<typename ecs::SystemParam<typename Trait::Param>::Item>& p) {
-            Trait::extract(src, p);
-            Trait::sync(target, src, p);
-        };
-        const auto& query        = std::get<0>(std::as_const(*paired));
-        const auto& param        = std::get<1>(std::as_const(*paired));
-        const auto& source_world = std::get<2>(std::as_const(*paired));
+        constexpr bool takes_param = component_hooks<Out, typename Trait::Param>;
+        const auto& [query, param, source_world] = static_cast<const ComponentParams<Out>&>(*paired);
         for (auto&& [source, links, data] : query.iter()) {
-            const auto target = links ? links->get().get(target_world) : std::nullopt;
+            const auto target = links ? links->get(target_world) : std::nullopt;
             if (!target) continue;  // First-time pairs are only established at the synchronization boundary.
-            const auto marker = bindings.get(*target);
-            if (!marker || marker->get().world() != source_world || marker->get().id() != source) continue;
+            auto row = targets.get(*target);
+            if (!row) continue;
+            auto& [marker, existing] = *row;
+            if (marker.world() != source_world || marker.id() != source) continue;
             const bool was_published = buf.is_published(*target);
-            buf.mark_seen(*target);
-            if (auto existing = outputs.get(*target)) {
-                if (!was_published) {
-                    buf.pending.synced.push_back({*target, source_world, source});
-                }
+            if (!was_published) buf.ensure_capacity(target->index);
+            if (existing) {
                 if constexpr (takes_param) {
                     Trait::sync(*existing, std::as_const(data), std::as_const(param));
                 } else {
                     Trait::sync(*existing, std::as_const(data));
                 }
+                if (!was_published) {
+                    buf.pending.synced.push_back({*target, source_world, source});
+                }
             } else {
                 const Binding binding{*target, source_world, source};
-                if constexpr (takes_param) {
-                    buf.pending.writes.push_back(
-                        {binding, Trait::extract(std::as_const(data), std::as_const(param)), !was_published});
-                } else {
-                    buf.pending.writes.push_back({binding, Trait::extract(std::as_const(data)), !was_published});
-                }
+                auto extract_value = [&]() -> Out {
+                    if constexpr (takes_param) {
+                        return Trait::extract(std::as_const(data), std::as_const(param));
+                    } else {
+                        return Trait::extract(std::as_const(data));
+                    }
+                };
+                buf.pending.writes.push_back({binding, extract_value(), !was_published});
             }
+            buf.mark_seen(*target, was_published);
         }
     }
 
-    const std::size_t word_count = buf.published_words.size();
-    for (std::size_t w = 0; w < word_count; ++w) {
+    for (std::size_t w = 0; w < buf.active_words; ++w) {
         std::uint64_t withdrawn = buf.published_words[w] & ~buf.seen_words[w];
         while (withdrawn != 0) {
             const unsigned bit      = static_cast<unsigned>(std::countr_zero(withdrawn));
             withdrawn &= (withdrawn - 1);
             const std::uint32_t idx = static_cast<std::uint32_t>((w << 6) + bit);
             const auto old_target   = ecs::Entity::from_parts(idx, buf.generations[idx]);
-            const auto marker       = bindings.get(old_target);
-            if (!marker) {
-                buf.clear_published(idx);
-            } else if (!paired || !std::get<0>(std::as_const(*paired)).contains(marker->get().id())) {
-                buf.pending.removals.push_back({old_target, marker->get().world(), marker->get().id()});
-                buf.clear_published(idx);
+            const auto row          = targets.get(old_target);
+            if (row) {
+                const auto& marker = std::get<0>(*row);
+                if (paired && std::get<0>(std::as_const(*paired)).contains(marker.id())) continue;
+                buf.pending.removals.push_back({old_target, marker.world(), marker.id()});
             }
+            buf.published_words[w] &= ~(std::uint64_t{1} << bit);
         }
     }
+    // Cleared publication bits were also unseen, so the trimmed seen words
+    // are already zero if a later frame grows back into this prefix.
+    while (buf.active_words && !buf.published_words[buf.active_words - 1]) --buf.active_words;
 }
 
 template <extract_resource Out>
@@ -475,7 +549,7 @@ void resource_system(ecs::Commands commands,
         if (existing) commands.remove_resource<Out>();
         return;
     }
-    const auto& param = std::as_const(std::get<0>(std::as_const(*input)));
+    const auto& param = std::get<0>(*input);
     if (existing) {
         Trait::sync(*existing, param);
     } else {
