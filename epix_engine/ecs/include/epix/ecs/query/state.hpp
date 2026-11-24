@@ -146,17 +146,16 @@ struct QueryState {
     Query<D, F> query(World& world) {
         return query_with_ticks(world, internal::world_last_change_tick(world), internal::world_change_tick(world));
     }
-    /** @brief Create a Query handle without updating archetypes. */
-    Query<D, F> query_manual_with_ticks(World& world, Tick last_run, Tick this_run) {
+    /** @brief Manual queries use the cached matches; call update_archetypes to include new archetypes. */
+    Query<D, F> query_manual_with_ticks(World& world, Tick last_run, Tick this_run) const {
+        validate_world(world);
         return Query<D, F>(world, *this, last_run, this_run);
     }
     /** @brief Create a Query handle without updating archetypes, using the world's ticks. */
-    Query<D, F> query_manual(World& world) {
+    Query<D, F> query_manual(World& world) const {
         return query_manual_with_ticks(world, internal::world_last_change_tick(world),
                                        internal::world_change_tick(world));
     }
-    // Manual methods keep the existing cache/tick behavior. In particular,
-    // get_manual historically refreshes archetypes, while iter_manual does not.
     template <typename W, typename... Args>
         requires query_world<W> && internal::query_invocation<D, F, Args...>
     QueryIter<D, F> iter_with_ticks(W& world, Tick last_run, Tick this_run, Args&&... args) {
@@ -169,13 +168,14 @@ struct QueryState {
     }
     template <typename W, typename... Args>
         requires query_world<W> && internal::query_invocation<D, F, Args...>
-    QueryIter<D, F> iter_manual_with_ticks(W& world, Tick last_run, Tick this_run, Args&&... args) {
+    QueryIter<D, F> iter_manual_with_ticks(W& world, Tick last_run, Tick this_run, Args&&... args) const {
         return create_iter(world, last_run, this_run, std::forward<Args>(args)...);
     }
     template <typename W, typename... Args>
         requires query_world<W> && internal::query_invocation<D, F, Args...>
-    QueryIter<D, F> iter_manual(W& world, Args&&... args) {
-        return query_manual(world).iter(std::forward<Args>(args)...);
+    QueryIter<D, F> iter_manual(W& world, Args&&... args) const {
+        return iter_manual_with_ticks(world, internal::world_last_change_tick(world),
+                                      internal::world_change_tick(world), std::forward<Args>(args)...);
     }
     template <typename W, typename... Args>
         requires query_world<W> && internal::query_invocation<D, F, Args...>
@@ -189,13 +189,13 @@ struct QueryState {
     }
     template <typename W, typename... Args>
         requires query_world<W> && internal::query_invocation<D, F, Args...>
-    auto get_manual_with_ticks(W& world, Entity entity, Tick last_run, Tick this_run, Args&&... args) {
-        return get_with_ticks(world, entity, last_run, this_run, std::forward<Args>(args)...);
+    auto get_manual_with_ticks(W& world, Entity entity, Tick last_run, Tick this_run, Args&&... args) const {
+        return query_manual_with_ticks(world, last_run, this_run).get(entity, std::forward<Args>(args)...);
     }
     template <typename W, typename... Args>
         requires query_world<W> && internal::query_invocation<D, F, Args...>
-    auto get_manual(W& world, Entity entity, Args&&... args) {
-        return get(world, entity, std::forward<Args>(args)...);
+    auto get_manual(W& world, Entity entity, Args&&... args) const {
+        return query_manual(world).get(entity, std::forward<Args>(args)...);
     }
     /** @brief Const-world overload of query_with_ticks. */
     Query<D, F> query_with_ticks(const World& world, Tick last_run, Tick this_run)
@@ -210,13 +210,13 @@ struct QueryState {
         return query(const_cast<World&>(world));
     }
     /** @brief Const-world overload of query_manual_with_ticks. */
-    Query<D, F> query_manual_with_ticks(const World& world, Tick last_run, Tick this_run)
+    Query<D, F> query_manual_with_ticks(const World& world, Tick last_run, Tick this_run) const
         requires readonly_query_data<D>
     {
         return query_manual_with_ticks(const_cast<World&>(world), last_run, this_run);
     }
     /** @brief Const-world overload of query_manual. */
-    Query<D, F> query_manual(const World& world)
+    Query<D, F> query_manual(const World& world) const
         requires readonly_query_data<D>
     {
         return query_manual(const_cast<World&>(world));

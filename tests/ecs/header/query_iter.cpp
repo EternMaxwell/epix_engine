@@ -328,25 +328,61 @@ TEST(ecs, query_data_args_survive_readonly_conversion_and_rvalue_leaf_init) {
     EXPECT_FALSE(writable.get_ro(Entity::PLACEHOLDER, scale));
 }
 
-TEST(ecs, query_state_forwards_data_args_and_ticks_and_retains_manual_cache_behavior) {
+TEST(ecs, const_query_state_manual_access_uses_only_prepared_archetypes) {
     using namespace epix::ecs;
     World world{};
     const auto first = world.spawn(P{3}).id();
     const World& readonly = world;
     auto state = world.query<RvalueScaled>();
-    EXPECT_EQ(state.get_with_ticks(readonly, first, Tick{5}, Tick{19}, 4),
+    const auto& prepared = state;
+    EXPECT_EQ(prepared.query_manual_with_ticks(readonly, Tick{5}, Tick{19}).get(first, 4),
               std::optional(ScaledSample{12, Tick{5}, Tick{19}}));
 
     const auto new_archetype = world.spawn(P{8}, true).id();
     const auto old_rows = std::array{ScaledSample{6, Tick{2}, Tick{8}}};
-    EXPECT_TRUE(std::ranges::equal(state.iter_manual_with_ticks(readonly, Tick{2}, Tick{8}, 2), old_rows));
-    EXPECT_EQ(std::ranges::distance(state.iter_manual(readonly, 2)), 1);
-    // Manual get, unlike manual iteration, historically refreshes the archetype cache.
-    EXPECT_EQ(state.get_manual_with_ticks(readonly, new_archetype, Tick{7}, Tick{21}, 3),
+    EXPECT_FALSE(prepared.query_manual(world).get(new_archetype, 3));
+    EXPECT_FALSE(prepared.get_manual(readonly, new_archetype, 3));
+    EXPECT_FALSE(prepared.get_manual_with_ticks(world, new_archetype, Tick{7}, Tick{21}, 3));
+    EXPECT_TRUE(std::ranges::equal(prepared.iter_manual_with_ticks(readonly, Tick{2}, Tick{8}, 2), old_rows));
+    EXPECT_EQ(std::ranges::distance(prepared.iter_manual(world, 2)), 1);
+
+    state.update_archetypes(readonly);
+    EXPECT_EQ(prepared.get_manual_with_ticks(readonly, new_archetype, Tick{7}, Tick{21}, 3),
               std::optional(ScaledSample{24, Tick{7}, Tick{21}}));
-    EXPECT_EQ(std::ranges::distance(state.iter_manual(readonly, 2)), 2);
-    EXPECT_EQ(std::ranges::distance(state.iter_with_ticks(readonly, Tick{7}, Tick{21}, 3)), 2);
+    EXPECT_EQ(std::ranges::distance(prepared.iter_manual(readonly, 2)), 2);
 
     const World other{};
-    EXPECT_THROW((void)state.iter_manual_with_ticks(other, Tick{2}, Tick{8}, 2), std::runtime_error);
+    EXPECT_THROW((void)prepared.query_manual(other), std::runtime_error);
+    EXPECT_THROW((void)prepared.get_manual(other, first, 2), std::runtime_error);
+    EXPECT_THROW((void)prepared.iter_manual_with_ticks(other, Tick{2}, Tick{8}, 2), std::runtime_error);
+}
+
+TEST(ecs, ordinary_query_get_and_iter_each_refresh_new_archetypes) {
+    using namespace epix::ecs;
+    World world{};
+    world.spawn(P{3});
+    auto by_query = world.query_filtered<Entity, With<P>>();
+    auto by_id = world.query_filtered<Entity, With<P>>();
+    auto by_iter = world.query_filtered<Entity, With<P>>();
+    const auto added = world.spawn(P{8}, true).id();
+
+    const World& readonly = world;
+    EXPECT_EQ(by_query.query(readonly).get(added), std::optional{added});
+    EXPECT_EQ(by_id.get(readonly, added), std::optional{added});
+    EXPECT_EQ(std::ranges::distance(by_iter.iter(readonly)), 2);
+}
+
+TEST(ecs, const_manual_state_can_write_new_rows_in_an_already_matched_archetype) {
+    using namespace epix::ecs;
+    World world{};
+    world.spawn(P{1});
+    const auto prepared = world.query<Item<Entity, P&>>();
+    const auto added = world.spawn(P{2}).id();
+
+    auto row = prepared.get_manual(world, added);
+    ASSERT_TRUE(row);
+    std::get<1>(*row).a = 7;
+    auto observed = prepared.query_manual(world).get_ro(added);
+    ASSERT_TRUE(observed);
+    EXPECT_EQ(std::get<1>(*observed).a, 7);
 }
