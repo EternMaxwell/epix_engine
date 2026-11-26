@@ -453,7 +453,7 @@ TEST(CameraRenderPlugin, automatically_drives_each_routed_camera_in_order_with_p
     EXPECT_EQ(visits.size(), 3u);
 }
 
-TEST(FrameGraphRecording, parallel_recording_submits_shared_dependencies_and_parent_sections_in_order) {
+TEST(FrameGraphRecording, parallel_recording_consumes_gpu_slots_in_submission_order) {
     namespace graph = render::graph;
     enum class Pass { Initialize, Clear, Copy, Readback };
     using Result = std::expected<void, graph::RunError>;
@@ -473,27 +473,53 @@ TEST(FrameGraphRecording, parallel_recording_submits_shared_dependencies_and_par
         Pass operation;
         const wgpu::Buffer& source;
         const wgpu::Buffer& seed;
-        const wgpu::Buffer& scratch;
+        const wgpu::Texture& texture;
         const wgpu::Buffer& readback;
         RecordingGate& gate;
 
-        Record(Pass operation, const wgpu::Buffer& source, const wgpu::Buffer& seed, const wgpu::Buffer& scratch,
+        Record(Pass operation, const wgpu::Buffer& source, const wgpu::Buffer& seed, const wgpu::Texture& texture,
                const wgpu::Buffer& readback, RecordingGate& gate)
-            : operation(operation), source(source), seed(seed), scratch(scratch), readback(readback), gate(gate) {}
+            : operation(operation), source(source), seed(seed), texture(texture), readback(readback), gate(gate) {}
 
-        STDEXEC::task<Result> run(graph::GraphContext& ctx, graph::RenderContext& render, const World&,
+        std::vector<graph::SlotInfo> output() const override {
+            if (operation == Pass::Initialize)
+                return {{"scratch", graph::SlotType::Buffer}, {"color", graph::SlotType::TextureView}};
+            return {};
+        }
+
+        STDEXEC::task<Result> run(graph::GraphContext& ctx, graph::RenderContext& render, const World& world,
                                  std::optional<Entity>) const override {
             if (operation == Pass::Readback) {
                 render.command_encoder().copyBufferToBuffer(source, 0, seed, 0, 12);
                 auto [clear, copy] = co_await STDEXEC::when_all(ctx.run_node(Pass::Clear), ctx.run_node(Pass::Copy));
                 if (!clear) co_return std::move(clear);
                 if (!copy) co_return std::move(copy);
-                render.command_encoder().copyBufferToBuffer(scratch, 0, readback, 0, 12);
+                auto input = co_await ctx.get_slot(Pass::Initialize, "scratch");
+                if (!input) co_return std::unexpected(std::move(input).error());
+                const auto& encoder = render.command_encoder();
+                encoder.copyBufferToBuffer(std::get<wgpu::Buffer>(input->data), 0, readback, 0, 12);
+                encoder.copyTextureToBuffer(
+                    wgpu::TexelCopyTextureInfo{}.setTexture(texture),
+                    wgpu::TexelCopyBufferInfo{}.setBuffer(readback).setLayout(
+                        wgpu::TexelCopyBufferLayout{}.setOffset(12).setBytesPerRow(256).setRowsPerImage(1)),
+                    {1, 1, 1});
             } else if (operation == Pass::Initialize) {
                 ++gate.initialize_calls;
+                auto scratch = world.resource<wgpu::Device>().createBuffer(
+                    wgpu::BufferDescriptor{}.setSize(12).setUsage(wgpu::BufferUsage::eCopySrc |
+                                                                 wgpu::BufferUsage::eCopyDst));
                 render.command_encoder().copyBufferToBuffer(seed, 0, scratch, 0, 12);
+                if (auto result = ctx.set_slot("scratch", {std::move(scratch)}); !result) co_return result;
+                co_return ctx.set_slot("color", {texture.createView()});
             } else {
-                if (auto init = co_await ctx.run_node(Pass::Initialize); !init) co_return std::move(init);
+                auto input = co_await ctx.get_slot(Pass::Initialize, "scratch");
+                if (!input) co_return std::unexpected(std::move(input).error());
+                std::expected<graph::SlotValue, graph::RunError> color;
+                if (operation == Pass::Clear) {
+                    color = co_await ctx.get_slot(Pass::Initialize, "color");
+                    if (!color) co_return std::unexpected(std::move(color).error());
+                }
+                const auto& buffer = std::get<wgpu::Buffer>(input->data);
                 const auto& encoder = render.command_encoder();
                 EXPECT_EQ(&encoder, &render.command_encoder());
                 auto pass = encoder.beginComputePass();
@@ -502,10 +528,19 @@ TEST(FrameGraphRecording, parallel_recording_submits_shared_dependencies_and_par
                     throw std::runtime_error("both branches must be able to record at once");
                 }
                 pass.end();
-                if (operation == Pass::Clear)
-                    encoder.clearBuffer(scratch, 4, 4);
-                else
-                    encoder.copyBufferToBuffer(source, 0, scratch, 8, 4);
+                if (operation == Pass::Clear) {
+                    encoder.clearBuffer(buffer, 4, 4);
+                    const auto attachment = wgpu::RenderPassColorAttachment{}
+                                                .setView(std::get<wgpu::TextureView>(color->data))
+                                                .setDepthSlice(~0u)
+                                                .setLoadOp(wgpu::LoadOp::eClear)
+                                                .setStoreOp(wgpu::StoreOp::eStore)
+                                                .setClearValue({0.0, 1.0, 0.0, 1.0});
+                    encoder.beginRenderPass(
+                        wgpu::RenderPassDescriptor{}.setColorAttachments(std::span{&attachment, 1})).end();
+                } else {
+                    encoder.copyBufferToBuffer(source, 0, buffer, 8, 4);
+                }
             }
             co_return Result{};
         }
@@ -527,15 +562,17 @@ TEST(FrameGraphRecording, parallel_recording_submits_shared_dependencies_and_par
         wgpu::BufferDescriptor{}.setSize(12).setUsage(wgpu::BufferUsage::eCopySrc | wgpu::BufferUsage::eCopyDst);
     const auto source = device.createBuffer(copy_desc);
     const auto seed = device.createBuffer(copy_desc);
-    const auto scratch = device.createBuffer(copy_desc);
+    const auto texture = device.createTexture(
+        wgpu::TextureDescriptor{}.setSize({1, 1, 1}).setFormat(wgpu::TextureFormat::eRGBA8Unorm).setUsage(
+            wgpu::TextureUsage::eRenderAttachment | wgpu::TextureUsage::eCopySrc));
     const auto readback = device.createBuffer(
-        wgpu::BufferDescriptor{}.setSize(12).setUsage(wgpu::BufferUsage::eMapRead | wgpu::BufferUsage::eCopyDst));
+        wgpu::BufferDescriptor{}.setSize(16).setUsage(wgpu::BufferUsage::eMapRead | wgpu::BufferUsage::eCopyDst));
     const std::array<std::uint32_t, 3> input{7, 9, 13};
     queue.writeBuffer(source, 0, input.data(), sizeof(input));
 
     graph::FrameGraph root;
     for (auto operation : {Pass::Initialize, Pass::Clear, Pass::Copy, Pass::Readback})
-        ASSERT_TRUE(root.add_node<Record>(operation, operation, source, seed, scratch, readback, gate));
+        ASSERT_TRUE(root.add_node<Record>(operation, operation, source, seed, texture, readback, gate));
     graph::RunnerContext runner(root, world);
     ASSERT_TRUE(runner.run_node(Pass::Readback));
     EXPECT_EQ(gate.initialize_calls.load(), 1u);
@@ -545,7 +582,7 @@ TEST(FrameGraphRecording, parallel_recording_submits_shared_dependencies_and_par
     EXPECT_TRUE(runner.finish_commands().empty());
     queue.submit(commands);
 
-    std::array<std::uint32_t, 3> actual{};
+    std::array<std::uint32_t, 4> actual{};
     std::optional<wgpu::MapAsyncStatus> status;
     readback.mapAsync(wgpu::MapMode::eRead, 0, sizeof(actual),
                       wgpu::BufferMapCallbackInfo{}
@@ -560,7 +597,7 @@ TEST(FrameGraphRecording, parallel_recording_submits_shared_dependencies_and_par
                           }));
     device.poll(wgpu::Bool{true});
     ASSERT_EQ(status, wgpu::MapAsyncStatus::eSuccess);
-    EXPECT_EQ(actual, (std::array<std::uint32_t, 3>{7, 0, 7}));
+    EXPECT_EQ(actual, (std::array<std::uint32_t, 4>{7, 0, 7, 0xff00ff00}));
 }
 
 TEST(CameraRenderPlugin, real_manual_and_image_targets_share_resolve_swap_resize_and_withdraw) {

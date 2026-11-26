@@ -83,15 +83,6 @@ struct Lookup;
 struct Execution;
 }  // namespace detail
 
-// These IDs name frame-owned versions, never a native buffer or texture.
-EPIX_EXPORT struct BufferVersion {
-    std::size_t id;
-    friend bool operator==(BufferVersion, BufferVersion) = default;
-};
-EPIX_EXPORT struct TextureVersion {
-    std::size_t id;
-    friend bool operator==(TextureVersion, TextureVersion) = default;
-};
 EPIX_EXPORT enum class SlotType { Buffer, TextureView, Entity };
 EPIX_EXPORT enum class NodeLifetime { Retained, Transient };
 EPIX_EXPORT struct SlotInfo {
@@ -99,8 +90,10 @@ EPIX_EXPORT struct SlotInfo {
     SlotType type;
     bool optional = false;
 };
+/** A published value owns its handle. Fetching it orders producer recording before
+ * consumer recording; it does not wait for the GPU or freeze the resource contents. */
 EPIX_EXPORT struct SlotValue {
-    using Variant = std::variant<std::monostate, BufferVersion, TextureVersion, ecs::Entity>;
+    using Variant = std::variant<std::monostate, wgpu::Buffer, wgpu::TextureView, ecs::Entity>;
     Variant data;
     static SlotValue absent() noexcept { return {}; }
     bool is_absent() const noexcept { return std::holds_alternative<std::monostate>(data); }
@@ -122,7 +115,7 @@ EPIX_EXPORT struct RunError {
     };
     struct MissingNode {};
     struct InvalidSlot {
-        enum class Reason { Unknown, AlreadySet, WrongType, RequiredAbsent, Unpublished };
+        enum class Reason { Unknown, AlreadySet, WrongType, RequiredAbsent, Unpublished, NullResource };
         Reason reason;
         std::string name;
     };

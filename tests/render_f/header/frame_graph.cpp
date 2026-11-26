@@ -498,13 +498,13 @@ TEST(frame_graph_retained, move_assignment_can_promote_a_child) {
 TEST_F(GraphTest, pull_two_outputs_once_per_runner_and_only_on_the_taken_branch) {
     auto& child    = root.add_sub_graph(SceneGraph::PostProcess)->get();
     unsigned seeds = 0, relays = 0, copies = 0, unused = 0;
-    add(root, PassNode::Lead, {{"a", fg::SlotType::Buffer}, {"b", fg::SlotType::Buffer}},
+    add(root, PassNode::Lead, {{"a", fg::SlotType::Entity}, {"b", fg::SlotType::Entity}},
         [&](fg::GraphContext& ctx, View) -> Task {
             ++seeds;
-            if (auto r = ctx.set_slot("a", {fg::BufferVersion{11}}); !r) co_return r;
-            co_return ctx.set_slot("b", {fg::BufferVersion{22}});
+            if (auto r = ctx.set_slot("a", {epix::ecs::Entity::from_index(11)}); !r) co_return r;
+            co_return ctx.set_slot("b", {epix::ecs::Entity::from_index(22)});
         });
-    add(child, PassNode::Color, {{"first", fg::SlotType::Buffer}, {"second", fg::SlotType::Buffer}},
+    add(child, PassNode::Color, {{"first", fg::SlotType::Entity}, {"second", fg::SlotType::Entity}},
         [&](fg::GraphContext& ctx, View) -> Task {
             ++relays;
             for (auto [src, dst] : {std::pair{"b", "first"}, std::pair{"a", "second"}}) {
@@ -523,7 +523,7 @@ TEST_F(GraphTest, pull_two_outputs_once_per_runner_and_only_on_the_taken_branch)
                 ctx.subgraph(SceneGraph::PostProcess, std::nullopt).get_slot(PassNode::Color, std::move(name));
             auto result = co_await std::move(pending);
             if (!result) co_return std::unexpected(result.error());
-            observed.push_back(std::get<fg::BufferVersion>(result->data).id);
+            observed.push_back(std::get<epix::ecs::Entity>(result->data).index);
         }
         co_return Status{};
     });
@@ -535,7 +535,7 @@ TEST_F(GraphTest, pull_two_outputs_once_per_runner_and_only_on_the_taken_branch)
     EXPECT_EQ(seeds, 0u);
     auto slot = first.subgraph(SceneGraph::PostProcess, {}).get_slot(PassNode::Color, "first");
     ASSERT_TRUE(slot);
-    EXPECT_EQ(std::get<fg::BufferVersion>(slot->data).id, 22u);
+    EXPECT_EQ(std::get<epix::ecs::Entity>(slot->data).index, 22u);
     EXPECT_EQ(copies, 0u);
     ASSERT_TRUE(first.run_node(PassNode::Tail));
     ASSERT_TRUE(first.get_slot(PassNode::Lead, "a"));
@@ -926,24 +926,28 @@ TEST_F(GraphTest, existing_edges_survive_growth_and_replacement_does_not_restore
 TEST_F(GraphTest, rejected_draft_never_publishes_even_the_successfully_assigned_slots) {
     using Reason = fg::RunError::InvalidSlot::Reason;
     for (auto reason :
-         {Reason::Unknown, Reason::AlreadySet, Reason::WrongType, Reason::RequiredAbsent, Reason::Unpublished}) {
+         {Reason::Unknown, Reason::AlreadySet, Reason::WrongType, Reason::RequiredAbsent, Reason::Unpublished,
+          Reason::NullResource}) {
         int calls = 0;
-        add(root, PassNode::Probe, {{"ok", fg::SlotType::TextureView}, {"required", fg::SlotType::Buffer}},
+        add(root, PassNode::Probe, {{"ok", fg::SlotType::Entity}, {"required", fg::SlotType::Buffer}},
             [&, reason](auto& ctx, View) -> Task {
                 ++calls;
-                auto wrote = ctx.set_slot("ok", {fg::TextureVersion{9}});
+                const auto entity = epix::ecs::Entity::from_index(9);
+                auto wrote = ctx.set_slot("ok", {entity});
                 if (!wrote) co_return wrote;
                 switch (reason) {
                     case Reason::Unknown:
-                        co_return ctx.set_slot("typo", {fg::BufferVersion{1}});
+                        co_return ctx.set_slot("typo", {entity});
                     case Reason::AlreadySet:
-                        co_return ctx.set_slot("ok", {fg::TextureVersion{2}});
+                        co_return ctx.set_slot("ok", {entity});
                     case Reason::WrongType:
-                        co_return ctx.set_slot("required", {fg::TextureVersion{2}});
+                        co_return ctx.set_slot("required", {entity});
                     case Reason::RequiredAbsent:
                         co_return ctx.set_slot("required", fg::SlotValue::absent());
                     case Reason::Unpublished:
                         co_return Status{};
+                    case Reason::NullResource:
+                        co_return ctx.set_slot("required", {wgpu::Buffer{}});
                 }
                 std::unreachable();
             });
@@ -967,11 +971,11 @@ TEST_F(GraphTest, optional_absence_is_data_and_subgraph_selection_cannot_redirec
     add(root, PassNode::Probe,
         {{"explicit", fg::SlotType::Buffer, true},
          {"implicit", fg::SlotType::Entity, true},
-         {"tex", fg::SlotType::TextureView}},
+         {"value", fg::SlotType::Entity}},
         [](auto& ctx, View) -> Task {
             auto scoped = ctx.subgraph(SceneGraph::Preview, std::nullopt);
             if (auto done = scoped.set_slot("explicit", fg::SlotValue::absent()); !done) co_return done;
-            co_return scoped.set_slot("tex", {fg::TextureVersion{6}});
+            co_return scoped.set_slot("value", {epix::ecs::Entity::from_index(6)});
         });
     auto run = runner();
     for (auto s : {"implicit", "explicit"}) {
@@ -979,9 +983,9 @@ TEST_F(GraphTest, optional_absence_is_data_and_subgraph_selection_cannot_redirec
         ASSERT_TRUE(v);
         EXPECT_TRUE(v->is_absent());
     }
-    auto tex = run.get_slot(PassNode::Probe, "tex");
-    ASSERT_TRUE(tex);
-    EXPECT_EQ(std::get<fg::TextureVersion>(tex->data).id, 6u);
+    auto value = run.get_slot(PassNode::Probe, "value");
+    ASSERT_TRUE(value);
+    EXPECT_EQ(std::get<epix::ecs::Entity>(value->data).index, 6u);
 }
 
 TEST_F(GraphTest, local_failure_keeps_original_producer_and_diagnostics_through_a_consumer) {
@@ -1082,11 +1086,11 @@ TEST_F(GraphTest, stopped_and_thrown_tasks_do_not_leave_spurious_active_cycles) 
 }
 
 TEST_F(GraphTest, first_await_selects_the_next_producer_and_a_rejected_write_can_be_handled) {
-    std::size_t choice = 0;
+    std::uint32_t choice = 0;
     std::vector<PassNode> effects;
-    add(root, PassNode::Probe, {{"selection", fg::SlotType::Buffer}}, [&](auto& ctx, View) -> Task {
-        if (auto first = ctx.set_slot("selection", {fg::BufferVersion{choice}}); !first) co_return first;
-        auto duplicate = ctx.set_slot("selection", {fg::BufferVersion{1 - choice}});
+    add(root, PassNode::Probe, {{"selection", fg::SlotType::Entity}}, [&](auto& ctx, View) -> Task {
+        if (auto first = ctx.set_slot("selection", {epix::ecs::Entity::from_index(choice)}); !first) co_return first;
+        auto duplicate = ctx.set_slot("selection", {epix::ecs::Entity::from_index(1 - choice)});
         EXPECT_FALSE(duplicate);  // handled locally: publication must retain the original value
         co_return Status{};
     });
@@ -1100,7 +1104,7 @@ TEST_F(GraphTest, first_await_selects_the_next_producer_and_a_rejected_write_can
         auto depth = ctx.run_node(PassNode::Depth);
         auto pick = co_await ctx.get_slot(PassNode::Probe, "selection");
         if (!pick) co_return std::unexpected(pick.error());
-        if (std::get<fg::BufferVersion>(pick->data).id == 0) co_return co_await std::move(lead);
+        if (std::get<epix::ecs::Entity>(pick->data).index == 0) co_return co_await std::move(lead);
         co_return co_await std::move(depth);
     });
     ASSERT_TRUE(runner().run_node(PassNode::Tail));

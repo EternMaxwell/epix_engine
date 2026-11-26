@@ -369,12 +369,16 @@ std::expected<void, RunError> GraphContext::set_slot(std::string_view name, Slot
     if (target) return std::unexpected(r.slot_error(Reason::AlreadySet, name));
     if (value.is_absent()) {
         if (!it->optional) return std::unexpected(r.slot_error(Reason::RequiredAbsent, name));
-    } else if (!((it->type == SlotType::Buffer && std::holds_alternative<BufferVersion>(value.data)) ||
-                 (it->type == SlotType::TextureView && std::holds_alternative<TextureVersion>(value.data)) ||
+    } else if (!((it->type == SlotType::Buffer && std::holds_alternative<wgpu::Buffer>(value.data)) ||
+                 (it->type == SlotType::TextureView && std::holds_alternative<wgpu::TextureView>(value.data)) ||
                  (it->type == SlotType::Entity && std::holds_alternative<ecs::Entity>(value.data)))) {
         return std::unexpected(r.slot_error(Reason::WrongType, name));
     }
-    target = value;
+    const auto* buffer = std::get_if<wgpu::Buffer>(&value.data);
+    const auto* texture = std::get_if<wgpu::TextureView>(&value.data);
+    if ((buffer && !*buffer) || (texture && !*texture))
+        return std::unexpected(r.slot_error(Reason::NullResource, name));
+    target = std::move(value);
     return {};
 }
 
@@ -409,6 +413,8 @@ std::string to_string(const RunError& error) {
                         return "required output was set absent: " + e.name;
                     case R::Unpublished:
                         return "required output not published: " + e.name;
+                    case R::NullResource:
+                        return "output resource handle is null: " + e.name;
                 }
                 std::unreachable();
             } else if constexpr (std::same_as<E, RunError::Cycle>) {
