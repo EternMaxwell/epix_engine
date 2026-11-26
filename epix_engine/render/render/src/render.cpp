@@ -375,6 +375,10 @@ void apply_extract_deferred(World& world) {
         schedules.schedule_mut(epix::extract::ExtractSchedule).apply_deferred(inner_world);
     });
 }
+
+struct FrameExecution {
+    bool needs_retirement = false;
+};
 }  // namespace
 
 void RenderPlugin::attach(App& app) {
@@ -386,6 +390,8 @@ void RenderPlugin::attach(App& app) {
     extract_config.auto_insert_apply_deferred = false;
     extract_config.apply_final_deferred = false;
     target.add_schedule(RenderT::render_schedule());
+    target.world_mut().init_resource<graph::FrameGraph>();
+    target.world_mut().init_resource<FrameExecution>();
     target.schedule_order().insert_begin(Render);
     target.configure_sets(extract::ExtractSchedule, ecs::sets(AssetExtractionSystems{}));
 
@@ -658,6 +664,20 @@ void RenderPlugin::attach(App& app) {
         render_app.world_mut().insert_resource(limits);
         render_app.world_mut().init_resource<RenderAssetBytesPerFrameLimiter>();
         render_app.world_mut().insert_resource(PipelineServer(device.clone(), synchronous_pipeline_compilation));
+
+        auto begin_graph_frame = [](ResMut<FrameExecution> frame, ResMut<graph::FrameGraph> graph) {
+            // If the previous schedule skipped Cleanup, retire its transient nodes before Edit reuses labels.
+            if (frame->needs_retirement) graph->clear_transient_nodes();
+            frame->needs_retirement = true;
+        };
+        auto prepare_frame_graph = [](World& world) {
+            if (auto root = world.get_resource_mut<graph::FrameGraph>()) root->get().prepare(world);
+        };
+        auto retire_graph_frame = [](ResMut<FrameExecution> frame, ResMut<graph::FrameGraph> graph) {
+            graph->clear_transient_nodes();
+            frame->needs_retirement = false;
+        };
+
         render_app
             .add_systems(extract::ExtractSchedule, into(extract_render_asset_bytes_per_frame))
             .add_systems(extract::ExtractSchedule, into(PipelineServer::extract_shaders))
@@ -665,8 +685,17 @@ void RenderPlugin::attach(App& app) {
                                      .in_set(RenderSystems::ApplyExtractCommands)
                                      .set_name("apply extract commands"))
             .add_systems(Render, into(PipelineServer::process_pipeline_system)
-                                     .in_set(RenderSystems::Allocate)
+                                     .in_set(DeclareSystems::InstallPipelines)
                                      .set_name("process pipelines"))
+            .add_systems(Render, into(begin_graph_frame).in_set(RenderSystems::Begin).set_name("begin frame graph"))
+            .add_systems(Render, into(prepare_frame_graph)
+                                     .in_set(RenderSystems::Declare)
+                                     .after(DeclareSystems::RefreshDrawers)
+                                     .before(DeclareSystems::VisitGraph)
+                                     .set_name("prepare frame graph"))
+            .add_systems(Render, into(retire_graph_frame)
+                                     .in_set(RenderSystems::Cleanup)
+                                     .set_name("retire transient graph nodes"))
             .add_systems(Render, into(reset_render_asset_bytes_per_frame).in_set(RenderSystems::Cleanup))
             .add_systems(Render, into([](Res<wgpu::Device> dev) { dev->poll(false); })
                                      .in_set(RenderSystems::Cleanup)

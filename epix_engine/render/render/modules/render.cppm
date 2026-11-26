@@ -7,6 +7,7 @@ module;
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <expected>
 #include <functional>
 #include <future>
@@ -20,6 +21,7 @@ module;
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -28,6 +30,7 @@ module;
 #include <vector>
 #endif
 #include <spdlog/spdlog.h>
+#include <stdexec/execution.hpp>
 
 #include <glm/ext.hpp>
 #include <glm/glm.hpp>

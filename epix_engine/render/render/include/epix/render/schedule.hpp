@@ -18,4 +18,12 @@ EPIX_EXPORT enum class RenderSystems {
     ApplyExtractCommands, Begin, PrepareAssets, Create, Gather, Bake, Edit, Declare, Allocate, Prepare, Encode, Cleanup,
 };
 
+/** @brief Ordered sub-sets inside `RenderSystems::Declare`. */
+EPIX_EXPORT enum class DeclareSystems {
+    InstallPipelines,
+    KnownBindings,
+    RefreshDrawers,
+    VisitGraph,
+};
+
 }  // namespace epix::render

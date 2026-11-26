@@ -8,6 +8,10 @@ ecs::Schedule RenderT::render_schedule() {
                                       RenderSystems::Bake, RenderSystems::Edit, RenderSystems::Declare,
                                       RenderSystems::Allocate, RenderSystems::Prepare, RenderSystems::Encode,
                                       RenderSystems::Cleanup).chain());
+    schedule.configure_sets(ecs::sets(DeclareSystems::InstallPipelines, DeclareSystems::KnownBindings,
+                                      DeclareSystems::RefreshDrawers, DeclareSystems::VisitGraph)
+                                .chain()
+                                .in_set(RenderSystems::Declare));
     return schedule;
 }
 }  // namespace epix::render
