@@ -140,6 +140,33 @@ TEST(ecs, query_iter_ranges_and_archetypal_fast_path) {
     EXPECT_EQ(DynamicProbe::filter_calls, 15u);
 }
 
+TEST(ecs, query_archetype_follows_structural_moves) {
+    using namespace epix::ecs;
+    World world{};
+    const auto moved = world.spawn(P{1}).id();
+    const auto other = world.spawn(P{2}).id();
+    const auto before = world.entity(moved).archetype().id();
+
+    auto query = world.query<Item<Entity, const Archetype&, const P&>>();
+    world.entity_mut(moved).insert(42);
+    const auto after = world.entity(moved).archetype().id();
+    ASSERT_NE(before, after);
+
+    const World& readonly = world;
+    auto archetypes = world.query<const Archetype&>();
+    const auto entry = archetypes.get(readonly, moved);
+    ASSERT_TRUE(entry);
+    EXPECT_EQ(entry->get().id(), after);
+
+    std::size_t count = 0;
+    for (auto [entity, archetype, value] : query.iter(readonly)) {
+        ++count;
+        EXPECT_EQ(entity, value.a == 1 ? moved : other);
+        EXPECT_EQ(archetype.id(), entity == moved ? after : before);
+    }
+    EXPECT_EQ(count, 2u);
+}
+
 namespace {
 struct AtLeast {};
 struct Scaled {};

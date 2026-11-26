@@ -181,22 +181,11 @@ static_assert(query_data<EntityLocation>);
 
 // implements for const Archetype&
 template <>
-struct WorldQuery<const Archetype&> {
-    struct Fetch {
-        const Entities* entities     = nullptr;
-        const Archetypes* archetypes = nullptr;
-    };
-    using State = std::tuple<>;
-    static Fetch init_fetch(World&, const State&, Tick, Tick) noexcept { return Fetch{}; }
-    static void set_archetype(Fetch&, const State&, const Archetype&, Table&) noexcept {}
-    // static void set_table(Fetch&, State&, const Table&) {}
-    static void set_access(State&, const FilteredAccess&) noexcept {}
-    static void update_access(const State&, FilteredAccess&) noexcept {}
-    static State init_state(World&) noexcept { return State{}; }
-    static std::optional<State> get_state(const Components&) noexcept { return State{}; }
-    static bool matches_component_set(const State&,
-                                      internal::contains_component_fn auto&& contains_component) noexcept {
-        return true;
+struct WorldQuery<const Archetype&> : WorldQuery<Entity> {
+    using Fetch = const Archetype*;
+    static Fetch init_fetch(World&, const State&, Tick, Tick) noexcept { return nullptr; }
+    static void set_archetype(Fetch& fetch, const State&, const Archetype& archetype, Table&) noexcept {
+        fetch = &archetype;
     }
 };
 static_assert(internal::world_query<const Archetype&>);
@@ -205,9 +194,7 @@ struct QueryData<const Archetype&> {
     using Item                            = const Archetype&;
     using ReadOnly                        = const Archetype&;
     static inline constexpr bool readonly = true;
-    static Item fetch(WorldQuery<const Archetype&>::Fetch& fetch, Entity entity, TableRow) {
-        return fetch.archetypes->get(fetch.entities->get(entity).value().archetype_id).value().get();
-    }
+    static Item fetch(WorldQuery<const Archetype&>::Fetch fetch, Entity, TableRow) noexcept { return *fetch; }
 };
 static_assert(query_data<const Archetype&>);
 

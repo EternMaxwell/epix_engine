@@ -15,7 +15,20 @@ EPIX_EXPORT inline constexpr RenderT Render;
 
 // Independent subsystems publish ordinary components/resources in these sets.
 EPIX_EXPORT enum class RenderSystems {
-    ApplyExtractCommands, Begin, PrepareAssets, Create, Gather, Bake, Edit, Declare, Allocate, Prepare, Encode, Cleanup,
+    ApplyExtractCommands,
+    Begin,
+    PrepareAssets,
+    Create,
+    Gather,
+    CaptureRetained,
+    Bake,
+    Edit,
+    Declare,
+    Allocate,
+    Prepare,
+    Encode,
+    Cleanup,
+    PostCleanup,
 };
 
 /** @brief Ordered sub-sets inside `RenderSystems::Declare`. */

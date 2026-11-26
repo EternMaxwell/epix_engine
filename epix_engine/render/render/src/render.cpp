@@ -1,6 +1,8 @@
 
 #include <spdlog/spdlog.h>
 
+#include "entity_lifetime.hpp"
+
 // include header to deal with partial specialization problem in MSVC
 #include <algorithm>
 #include <array>
@@ -392,6 +394,7 @@ void RenderPlugin::attach(App& app) {
     target.add_schedule(RenderT::render_schedule());
     target.world_mut().init_resource<graph::FrameGraph>();
     target.world_mut().init_resource<FrameExecution>();
+    epix::render::detail::install_entity_lifetime(target);
     target.schedule_order().insert_begin(Render);
     target.configure_sets(extract::ExtractSchedule, ecs::sets(AssetExtractionSystems{}));
 

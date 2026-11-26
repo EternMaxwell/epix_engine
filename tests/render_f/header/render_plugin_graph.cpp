@@ -3,6 +3,7 @@
 #include <array>
 #include <epix/app.hpp>
 #include <epix/assets.hpp>
+#include <epix/extract.hpp>
 #include <epix/render.hpp>
 #include <epix/shader.hpp>
 #include <epix/task.hpp>
@@ -190,7 +191,35 @@ struct ControlledNode final : fg::Node {
 static_assert(std::is_enum_v<DeclareSystems>);
 static_assert(!std::same_as<DeclareSystems, RenderSystems>);
 
+struct ExtractedProbe {
+    int value;
+};
+struct PersistentValue {
+    int value;
+};
+struct LifetimeResource {
+    int value;
+};
+struct GatheredValue {};
+struct RemovedValue {};
+struct ScratchValue {};
+struct SparseScratch {};
+
+struct DemoteOnRemove {
+    ecs::Entity target;
+
+    static void on_remove(ecs::World& world, ecs::HookContext ctx) {
+        const auto target = world.entity(ctx.entity).get<DemoteOnRemove>()->get().target;
+        world.command_queue().push([target](ecs::World& w) {
+            if (auto row = w.get_entity_mut(target)) row->remove<RetainedRenderEntity>();
+        });
+    }
+};
+
 }  // namespace
+
+template <>
+struct epix::ecs::sparse_component<SparseScratch> : std::true_type {};
 
 TEST(render_plugin_graph, b01_two_frame_host_runs_retained_root_node_via_render_plugin) {
     CounterState state;
@@ -211,8 +240,12 @@ TEST(render_plugin_graph, b01_two_frame_host_runs_retained_root_node_via_render_
                                    }).in_set(RenderSystems::Edit));
     visit(render_app, TestNode::Counter);
     ASSERT_TRUE(render_app.world().get_resource<fg::FrameGraph>().has_value());
-    render_app.world_mut().add_observer([&](ecs::On<ecs::Add, fg::FrameGraph>) { ++graph_add_events; });
-    render_app.world_mut().add_observer([&](ecs::On<ecs::Remove, fg::FrameGraph>) { ++graph_remove_events; });
+    render_app.world_mut()
+        .add_observer([&](ecs::On<ecs::Add, fg::FrameGraph>) { ++graph_add_events; })
+        .insert(RetainedRenderEntity{});
+    render_app.world_mut()
+        .add_observer([&](ecs::On<ecs::Remove, fg::FrameGraph>) { ++graph_remove_events; })
+        .insert(RetainedRenderEntity{});
     {
         auto& graph = render_app.world_mut().resource_mut<fg::FrameGraph>();
         auto reg    = graph.add_node<CounterNode>(TestNode::Counter, state);
@@ -364,6 +397,7 @@ TEST(render_plugin_graph, node_error_and_runner_cycle_run_cleanup_and_recover_ne
     EXPECT_EQ(state.cleanup_runs, 1u);
 
     // Frame 2: Lead returns NodeRunError. Tail is skipped and Cleanup still executes.
+    const auto temporary = render_app.world_mut().spawn(PreparedGraphRow{}).id();
     state.fail_lead_run = true;
     step_frame();
     EXPECT_EQ(state.lead_prepares, 2u);
@@ -371,6 +405,7 @@ TEST(render_plugin_graph, node_error_and_runner_cycle_run_cleanup_and_recover_ne
     EXPECT_EQ(state.tail_prepares, 2u);
     EXPECT_EQ(state.tail_runs, 1u);
     EXPECT_EQ(state.cleanup_runs, 2u);
+    EXPECT_FALSE(render_app.world().get_entity(temporary));
     ASSERT_TRUE(render_app.world().get_resource<fg::FrameGraph>().has_value());
 
     // Frame 3: Next healthy frame succeeds on the retained graph.
@@ -558,4 +593,184 @@ TEST(render_plugin_graph, cleanup_retires_transient_nodes_and_preserves_retained
         EXPECT_EQ(retained[i].lead_runs, 2u);
         EXPECT_EQ(retained[i].tail_runs, 2u);
     }
+}
+
+TEST(render_plugin_graph, retained_layout_preserves_extracted_peers_and_resource_rows) {
+    using namespace ecs;
+    using extract::SyncToWorld;
+    auto app_opt = make_render_test_app(false);
+    if (!app_opt) GTEST_SKIP() << "Failed to request WebGPU adapter";
+    auto& main   = *app_opt;
+    auto& target = main.sub_app_mut(Render);
+    auto& world  = target.world_mut();
+    target.add_plugins(extract::ExtractComponentPlugin<ExtractedProbe>{});
+
+    const auto routed       = main.world_mut().spawn(SyncToWorld{world.id()}, ExtractedProbe{17}).id();
+    const auto bare         = main.world_mut().spawn(SyncToWorld{world.id()}).id();
+    const auto never_routed = main.world_mut().spawn(ExtractedProbe{42}).id();
+    const auto retained     = world.spawn(RetainedRenderEntity{}, PersistentValue{1}, RemovedValue{}).id();
+    const auto unmarked     = world.spawn(PersistentValue{1}).id();
+    world.insert_resource(LifetimeResource{1});
+    const auto resource_row = *world.resource_entity<LifetimeResource>();
+    auto peer_query         = world.query<Item<Entity, extract::SourceEntity>>();
+    auto peer_for           = [&](Entity source) -> std::optional<Entity> {
+        for (auto [peer, link] : peer_query.iter(world))
+            if (link.id() == source) return peer;
+        return std::nullopt;
+    };
+
+    target.add_systems(Render, into([=](Commands commands,
+                                        Query<Item<Entity, extract::SourceEntity, Has<RetainedRenderEntity>>> peers) {
+                                   for (auto [id, link, is_retained] : peers.iter()) {
+                                       EXPECT_TRUE(is_retained);
+                                       commands.entity(id).insert_if_new(GatheredValue{});
+                                   }
+                                   commands.entity(retained).insert_if_new(GatheredValue{});
+                               }).in_set(RenderSystems::Gather));
+
+    Entity cleanup_spawn{};
+    unsigned frames = 0;
+    target.add_systems(Render, into([&](World& w) {
+                                   ++frames;
+                                   auto row = w.entity_mut(retained);
+                                   EXPECT_TRUE(row.contains<GatheredValue>());
+                                   // Replacing the marker must not reset the layout. Replacing a retained
+                                   // value persists, while a removed type is never reconstructed.
+                                   row.remove<PersistentValue, RemovedValue>();
+                                   row.insert(RetainedRenderEntity{}, PersistentValue{static_cast<int>(frames + 1)},
+                                              ScratchValue{});
+                               }).in_set(RenderSystems::Bake));
+    target.add_systems(Render, into([&](Commands commands) {
+                                   cleanup_spawn = commands.spawn(ScratchValue{}).id();
+                                   commands.entity(retained).insert(SparseScratch{});
+                                   if (frames == 1) {
+                                       commands.remove_resource<LifetimeResource>();
+                                       commands.entity(resource_row).insert(ScratchValue{});
+                                   } else {
+                                       commands.insert_resource(LifetimeResource{2});
+                                   }
+                               }).in_set(RenderSystems::Cleanup));
+
+    target.extract(main);
+    const auto peer      = peer_for(routed);
+    const auto bare_peer = peer_for(bare);
+    ASSERT_TRUE(peer);
+    ASSERT_TRUE(bare_peer);
+    ASSERT_FALSE(peer_for(never_routed));
+
+    target.update();
+    EXPECT_FALSE(world.get_entity(unmarked));
+    EXPECT_FALSE(world.get_entity(cleanup_spawn));
+    ASSERT_TRUE(world.get_entity(retained));
+    EXPECT_EQ(world.entity(retained).get<PersistentValue>()->get().value, 2);
+    EXPECT_TRUE(world.entity(retained).contains<GatheredValue>());
+    EXPECT_FALSE(world.entity(retained).contains<RemovedValue>());
+    EXPECT_FALSE(world.entity(retained).contains<ScratchValue>());
+    EXPECT_FALSE(world.entity(retained).contains<SparseScratch>());
+    EXPECT_TRUE(world.entity(*peer).contains<RetainedRenderEntity>());
+    EXPECT_EQ(world.entity(*peer).get<ExtractedProbe>()->get().value, 17);
+    EXPECT_TRUE(world.entity(*bare_peer).contains<RetainedRenderEntity>());
+    EXPECT_FALSE(world.entity(*bare_peer).contains<ExtractedProbe>());
+    EXPECT_FALSE(world.get_resource<LifetimeResource>());
+    EXPECT_TRUE(world.entity(resource_row).contains<IsResource>());
+    EXPECT_TRUE(world.entity(resource_row).contains<ScratchValue>());
+
+    main.world_mut().entity_mut(routed).remove<SyncToWorld>();
+    target.extract(main);
+    target.update();
+    EXPECT_FALSE(world.get_entity(*peer));
+    EXPECT_EQ(peer_for(bare), bare_peer);
+    EXPECT_TRUE(world.entity(*bare_peer).contains<GatheredValue>());
+    EXPECT_EQ(world.entity(retained).get<PersistentValue>()->get().value, 3);
+    EXPECT_FALSE(world.entity(retained).contains<SparseScratch>());
+    EXPECT_FALSE(world.get_entity(cleanup_spawn));
+    EXPECT_EQ(world.resource_entity<LifetimeResource>(), resource_row);
+    EXPECT_EQ(world.resource<LifetimeResource>().value, 2);
+    EXPECT_TRUE(world.entity(resource_row).contains<ScratchValue>());
+}
+
+TEST(render_plugin_graph, frame_cleanup_detaches_children_and_drains_hook_demotions) {
+    using namespace ecs;
+    auto app_opt = make_render_test_app(false);
+    if (!app_opt) GTEST_SKIP() << "Failed to request WebGPU adapter";
+    auto& main   = *app_opt;
+    auto& target = main.sub_app_mut(Render);
+    auto& world  = target.world_mut();
+
+    const auto parent          = world.spawn().id();
+    const auto retained_child  = world.spawn(Parent{parent}, RetainedRenderEntity{}, PersistentValue{3}).id();
+    const auto temporary_child = world.spawn(Parent{parent}).id();
+    world.insert_resource(LifetimeResource{4});
+    const auto resource_child = *world.resource_entity<LifetimeResource>();
+    world.entity_mut(resource_child).insert(Parent{parent});
+
+    auto demotable = world.spawn(RetainedRenderEntity{});
+    const auto demoted_by_despawn = demotable.id();
+    // Pre-create the unmarked archetype so cleanup visits it before the trigger runs.
+    demotable.remove<RetainedRenderEntity>();
+    const auto unmarked_archetype = demotable.archetype().id();
+    demotable.insert(RetainedRenderEntity{});
+
+    const auto demoted_by_trim = world.spawn(RetainedRenderEntity{}).id();
+    const auto trigger         = world.spawn(DemoteOnRemove{demoted_by_despawn}).id();
+    ASSERT_LT(unmarked_archetype.get(), world.entity(trigger).archetype().id().get());
+    const auto retained = world.spawn(RetainedRenderEntity{}).id();
+    target.add_systems(Render, into([=](Commands commands) {
+                                   commands.entity(retained).insert(DemoteOnRemove{demoted_by_trim});
+                               }).in_set(RenderSystems::Cleanup));
+
+    target.extract(main);
+    target.update();
+    EXPECT_FALSE(world.get_entity(parent));
+    EXPECT_FALSE(world.get_entity(temporary_child));
+    EXPECT_FALSE(world.get_entity(trigger));
+    EXPECT_FALSE(world.get_entity(demoted_by_despawn));
+    EXPECT_FALSE(world.get_entity(demoted_by_trim));
+    ASSERT_TRUE(world.get_entity(retained_child));
+    EXPECT_FALSE(world.entity(retained_child).contains<Parent>());
+    EXPECT_EQ(world.entity(retained_child).get<PersistentValue>()->get().value, 3);
+    ASSERT_TRUE(world.get_entity(resource_child));
+    EXPECT_FALSE(world.entity(resource_child).contains<Parent>());
+    EXPECT_EQ(world.resource<LifetimeResource>().value, 4);
+    ASSERT_TRUE(world.get_entity(retained));
+    EXPECT_FALSE(world.entity(retained).contains<DemoteOnRemove>());
+}
+
+TEST(render_plugin_graph, late_mark_and_reused_index_do_not_inherit_retained_layout) {
+    using namespace ecs;
+    auto app_opt = make_render_test_app(false);
+    if (!app_opt) GTEST_SKIP() << "Failed to request WebGPU adapter";
+    auto& main          = *app_opt;
+    auto& target        = main.sub_app_mut(Render);
+    auto& world         = target.world_mut();
+    const auto replaced = world.spawn(RetainedRenderEntity{}, PersistentValue{1}).id();
+    const auto late     = world.spawn(PersistentValue{1}).id();
+
+    Entity replacement{};
+    unsigned frames = 0;
+    target.add_systems(Render, into([&](World& w) {
+                                   if (frames++ != 0) return;
+                                   w.entity_mut(replaced).despawn();
+                                   replacement = w.spawn(RetainedRenderEntity{}, PersistentValue{2}).id();
+                                   w.entity_mut(late).insert(RetainedRenderEntity{});
+                               }).in_set(RenderSystems::Bake));
+    target.add_systems(Render, into([&](Commands commands) {
+                                   if (frames == 1) commands.entity(late).insert(PersistentValue{3});
+                               }).in_set(RenderSystems::Gather));
+
+    target.extract(main);
+    target.update();
+    EXPECT_EQ(replacement.index, replaced.index);
+    EXPECT_NE(replacement, replaced);
+    EXPECT_FALSE(world.get_entity(replaced));
+    ASSERT_TRUE(world.get_entity(replacement));
+    EXPECT_TRUE(world.entity(replacement).contains<RetainedRenderEntity>());
+    EXPECT_FALSE(world.entity(replacement).contains<PersistentValue>());
+    EXPECT_TRUE(world.entity(late).contains<RetainedRenderEntity>());
+    EXPECT_FALSE(world.entity(late).contains<PersistentValue>());
+
+    target.extract(main);
+    target.update();
+    EXPECT_EQ(world.entity(late).get<PersistentValue>()->get().value, 3);
+    EXPECT_TRUE(world.entity(replacement).contains<RetainedRenderEntity>());
 }
