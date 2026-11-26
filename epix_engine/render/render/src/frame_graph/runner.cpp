@@ -1,7 +1,13 @@
 #include <algorithm>
+#include <atomic>
+#include <deque>
 #include <exception>
+#include <exec/split.hpp>
+#include <exec/static_thread_pool.hpp>
 #include <format>
 #include <memory_resource>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -38,22 +44,39 @@ struct Lookup {
 
     NodeLocation location(NodeLabel node) const { return {path(), view, node}; }
 };
-struct Execution {
-    enum class State { Pending, Running, Complete };
+auto graph_scheduler(std::size_t worker) {
+    static exec::static_thread_pool workers{std::clamp(std::thread::hardware_concurrency(), 2u, 8u)};
+    return workers.get_scheduler_on_thread(worker);
+}
 
+auto share_execution(STDEXEC::task<void> task, std::size_t worker) {
+    return exec::split(STDEXEC::starts_on(graph_scheduler(worker), std::move(task)),
+                       STDEXEC::prop{STDEXEC::get_start_scheduler, STDEXEC::inline_scheduler{}});
+}
+using SharedExecution = decltype(share_execution(std::declval<STDEXEC::task<void>>(), 0));
+
+struct Wait;
+
+struct Execution {
     const Lookup& scope;
     const NodeState& definition;
-    std::pmr::vector<std::optional<SlotValue>> slots;
+    const std::size_t worker;
+    std::vector<std::optional<SlotValue>> slots;
     std::expected<void, RunError> result;
     std::exception_ptr exception;
-    State state = State::Pending;
+    // Only the node acquires an encoder. Parallel graph requests can all end the same section.
+    std::atomic<wgpu::CommandEncoder*> encoder{nullptr};
+    // These fields are protected by Evaluation::mutex.
+    std::optional<SharedExecution> work;
+    Wait* waits = nullptr;
+    bool complete = false;
 
-    Execution(const Lookup& scope, const NodeState& definition, std::pmr::memory_resource* memory)
-        : scope(scope), definition(definition), slots(memory) {}
-
-    bool pending() const noexcept { return state == State::Pending; }
+    Execution(const Lookup& scope, const NodeState& definition, std::size_t worker)
+        : scope(scope), definition(definition), worker(worker) {}
 
     NodeLocation location() const { return scope.location(definition.label); }
+    SlotValue slot_value(std::size_t index) const { return slots[index].value_or(SlotValue::absent()); }
+
     RunError slot_error(RunError::InvalidSlot::Reason reason, std::string_view name) const {
         return {RunError::InvalidSlot{reason, std::string(name)}, location()};
     }
@@ -73,9 +96,40 @@ struct Execution {
     }
 };
 
-// Serial demand: each live consumer can have one outstanding dependency. The stack is
-// exactly that chain, including explicit predecessors. No locks or graph-wide prepass.
+// A wait lives in its calling coroutine. Keeping it linked there avoids an
+// allocation and lets duplicate requests to the same producer unlink independently.
+struct Wait {
+    explicit Wait(std::mutex& mutex) : mutex(mutex) {}
+    Wait(const Wait&) = delete;
+    Wait& operator=(const Wait&) = delete;
+
+    void link(Execution& caller, Execution& producer) noexcept {
+        dependency = &producer;
+        previous = &caller.waits;
+        next = caller.waits;
+        if (next) next->previous = &this->next;
+        caller.waits = this;
+    }
+
+    ~Wait() {
+        if (!dependency) return;
+        std::lock_guard lock(mutex);
+        *previous = next;
+        if (next) next->previous = previous;
+    }
+
+    std::mutex& mutex;
+    Execution* dependency = nullptr;
+    Wait* next = nullptr;
+    Wait** previous = nullptr;
+};
+
 struct Evaluation {
+    struct NodeRef {
+        const Lookup& scope;
+        const NodeState& definition;
+    };
+
     struct Key {
         const NodeState* definition;
         std::optional<ecs::Entity> view;
@@ -88,24 +142,32 @@ struct Evaluation {
         }
     };
     Evaluation(const FrameGraph& graph, const ecs::World& world)
-        : render(world), world(world), root{nullptr, {}, std::nullopt, &graph} {}
+        : world(world), root{nullptr, {}, std::nullopt, &graph} {}
 
-    RenderContext render;
     const ecs::World& world;
     Lookup root;
-    // Scopes, records, and their slot arrays all live until the evaluation ends.
+    // Protects the arena, the live wait graph, and insertion into the recording list.
+    // Start senders and make GPU calls outside the lock.
+    std::mutex mutex;
     std::pmr::monotonic_buffer_resource memory;
     std::pmr::unordered_set<Lookup, Lookup::Hash> children{&memory};
     std::pmr::unordered_map<Key, Execution, Hash> records{&memory};
-    // Each link lives in the coroutine executing that node.
-    struct Call {
-        Execution& record;
-        const Call* parent;
-    };
-    const Call* active = nullptr;
+    // Insertion orders the sections. The deque keeps borrowed encoder references stable
+    // while other nodes append, and the host drains it after joining all work.
+    std::pmr::deque<wgpu::CommandEncoder> encoders{&memory};
+
+    const wgpu::CommandEncoder& acquire_encoder(Execution& execution) {
+        if (const auto* encoder = execution.encoder.load(std::memory_order_relaxed)) return *encoder;
+        auto encoder = world.resource<wgpu::Device>().createCommandEncoder();
+        std::lock_guard lock(mutex);
+        auto& section = encoders.emplace_back(std::move(encoder));
+        execution.encoder.store(&section, std::memory_order_relaxed);
+        return section;
+    }
 
     const Lookup& child(const Lookup& parent, GraphLabel label, std::optional<ecs::Entity> view) {
         // References remain valid across rehash while scopes and tasks borrow them.
+        std::lock_guard lock(mutex);
         const auto [it, inserted] = children.insert(Lookup{&parent, label, view});
         if (inserted && parent.graph) {
             if (auto graph = parent.graph->get_sub_graph(label)) it->graph = &graph->get();
@@ -113,45 +175,81 @@ struct Evaluation {
         return *it;
     }
 
-    std::expected<Execution*, RunError> request(const Lookup& scope, const NodeState& def) {
-        // Records keep their addresses while dependencies insert more records.
-        auto& r = records.try_emplace({&def, scope.view}, scope, def, &memory).first->second;
-        if (r.state != Execution::State::Running) return &r;
+    // The caller holds mutex, or is making a host request with no work in flight.
+    Execution& record(NodeRef target) {
+        const auto& [scope, def] = target;
+        return records.try_emplace({&def, scope.view}, scope, def, records.size()).first->second;
+    }
 
-        RunError::Cycle cycle;
-        for (auto* p = active; p; p = p->parent) {
-            cycle.path.push_back(p->record.location());
-            if (&p->record == &r) break;
+    // Existing waits form a DAG. A new caller -> dependency edge is a cycle only
+    // if the dependency already reaches the caller; a shared producer is normal.
+    static std::optional<RunError> find_cycle(Execution& caller, Execution& dependency) {
+        if (&caller != &dependency && !dependency.waits) return std::nullopt;
+        std::vector<Execution*> pending{&dependency};
+        std::unordered_map<Execution*, Execution*> previous{{&dependency, nullptr}};
+        for (std::size_t i = 0; i < pending.size(); ++i) {
+            auto* current = pending[i];
+            if (current == &caller) {
+                RunError::Cycle cycle;
+                for (auto* node = current; node; node = previous.at(node))
+                    cycle.path.push_back(node->location());
+                std::ranges::reverse(cycle.path);
+                auto location = dependency.location();
+                cycle.path.push_back(location);
+                return RunError{std::move(cycle), std::move(location)};
+            }
+            for (auto* wait = current->waits; wait; wait = wait->next) {
+                auto* next = wait->dependency;
+                if (!next->complete && previous.try_emplace(next, current).second) pending.push_back(next);
+            }
         }
-        std::ranges::reverse(cycle.path);
-        auto location = r.location();
-        cycle.path.push_back(location);
-        return std::unexpected(RunError{std::move(cycle), std::move(location)});
+        return std::nullopt;
+    }
+
+    template <typename T = void>
+    STDEXEC::task<std::expected<T, RunError>>
+    await_node(std::expected<NodeRef, RunError> target, Execution& caller, std::size_t slot = 0) {
+        caller.encoder.store(nullptr, std::memory_order_relaxed);
+        if (!target) co_return std::unexpected(std::move(target).error());
+
+        Wait wait{mutex};
+        std::optional<SharedExecution> work;
+        Execution* dependency;
+        {
+            std::lock_guard lock(mutex);
+            dependency = &record(*target);
+            if (!dependency->complete) {
+                if (auto cycle = find_cycle(caller, *dependency)) co_return std::unexpected(std::move(*cycle));
+                if (!dependency->work)
+                    dependency->work.emplace(share_execution(execute(*dependency), dependency->worker));
+                wait.link(caller, *dependency);
+                work = dependency->work;
+            }
+        }
+        if (work) {
+            // A task already resumes on its start scheduler. Do not queue a second hop here.
+            co_await STDEXEC::unstoppable(std::move(*work));
+        }
+        if (const auto& status = dependency->status(); !status) co_return std::unexpected(status.error());
+        if constexpr (std::same_as<T, void>)
+            co_return std::expected<void, RunError>{};
+        else
+            co_return dependency->slot_value(slot);
     }
 
     STDEXEC::task<void> execute(Execution& r) {
-        // Creating the task can fail before execution starts; such a record is still pending.
-        r.state = Execution::State::Running;
-        const Call call{r, active};
-        active = &call;
         try {
             for (const auto* predecessor : r.definition.predecessors) {
-                Execution* dependency;
-                if (auto requested = request(r.scope, *predecessor); requested) {
-                    dependency = *requested;
-                } else {
-                    r.result = std::unexpected(std::move(requested).error());
-                    break;
-                }
-                if (dependency->pending()) co_await execute(*dependency);
-                if (const auto& done = dependency->status(); !done) {
-                    r.result = done;
+                auto done = co_await await_node(NodeRef{r.scope, *predecessor}, r);
+                if (!done) {
+                    r.result = std::unexpected(std::move(done).error());
                     break;
                 }
             }
             if (r.result) {
                 r.slots.resize(r.definition.outputs.size());
                 GraphContext context{*this, r.scope, r};
+                RenderContext render{*this, r};
                 auto done = co_await STDEXEC::stopped_as_optional(
                     std::as_const(*r.definition.node).run(context, render, world, r.scope.view));
                 if (!done) {
@@ -168,14 +266,10 @@ struct Evaluation {
             // Subsequent requests must see the original exception, just as with a returned error.
             r.exception = std::current_exception();
         }
-        active  = call.parent;
-        r.state = Execution::State::Complete;
+        r.encoder.store(nullptr, std::memory_order_relaxed);
+        std::lock_guard lock(mutex);
+        r.complete = true;
     }
-
-    struct NodeRef {
-        const Lookup& scope;
-        const NodeState& definition;
-    };
 
     std::expected<NodeRef, RunError> resolve(const Lookup& start, NodeLabel node) const {
         if (!start.graph) {
@@ -191,20 +285,12 @@ struct Evaluation {
         return std::unexpected(RunError{RunError::MissingNode{}, start.location(node)});
     }
 
-    std::expected<Execution*, RunError> request_node(const Lookup& start, NodeLabel node) {
-        auto target = resolve(start, node);
-        if (!target) return std::unexpected(std::move(target).error());
-        return request(target->scope, target->definition);
-    }
-
     struct SlotRequest {
-        Execution* producer;
+        NodeRef producer;
         std::size_t index;
-
-        SlotValue value() const { return producer->slots[index].value_or(SlotValue::absent()); }
     };
 
-    std::expected<SlotRequest, RunError> request_slot(const Lookup& start, NodeLabel node, std::string_view slot) {
+    std::expected<SlotRequest, RunError> resolve_slot(const Lookup& start, NodeLabel node, std::string_view slot) const {
         auto target = resolve(start, node);
         if (!target) return std::unexpected(std::move(target).error());
         const auto& [scope, def] = *target;
@@ -213,48 +299,30 @@ struct Evaluation {
             return std::unexpected(
                 RunError{RunError::InvalidSlot{RunError::InvalidSlot::Reason::Unknown, std::string(slot)},
                          scope.location(node)});
-        auto record = request(scope, def);
-        if (!record) return std::unexpected(std::move(record).error());
-        return SlotRequest{*record, static_cast<std::size_t>(output - def.outputs.begin())};
+        return SlotRequest{*target, static_cast<std::size_t>(output - def.outputs.begin())};
     }
 
     std::expected<void, RunError> run_sync(Execution& execution) {
-        // A completed request needs neither a coroutine frame nor a sync_wait loop.
-        if (execution.pending() && !STDEXEC::sync_wait(execute(execution)))
+        // Host requests are sequential. Keep the entry point on the caller; only
+        // demanded producers need a worker and a sender shared by their waiters.
+        if (!execution.complete && !STDEXEC::sync_wait(execute(execution)))
             return std::unexpected(RunError{RunError::Stopped{}});
         return execution.status();
-    }
-
-    STDEXEC::task<std::expected<void, RunError>> run_node(const Lookup& start, NodeLabel node) {
-        // Keep the record pointer across suspension; the lookup error is no longer needed.
-        Execution* execution;
-        if (auto record = request_node(start, node); record)
-            execution = *record;
-        else
-            co_return std::unexpected(std::move(record).error());
-        if (execution->pending()) co_await execute(*execution);
-        co_return execution->status();
-    }
-
-    STDEXEC::task<std::expected<SlotValue, RunError>> get_slot(const Lookup& start, NodeLabel node, std::string slot) {
-        SlotRequest request;
-        if (auto found = request_slot(start, node, slot); found)
-            request = *found;
-        else
-            co_return std::unexpected(std::move(found).error());
-        if (request.producer->pending()) co_await execute(*request.producer);
-        co_return request.producer->status().transform([&] { return request.value(); });
     }
 };
 }  // namespace detail
 
+const wgpu::CommandEncoder& RenderContext::command_encoder() { return eval_.acquire_encoder(execution_); }
+
 RunnerContext::RunnerContext(const FrameGraph& graph, const ecs::World& world)
     : eval_(std::make_unique<detail::Evaluation>(graph, world)) {}
 RunnerContext::~RunnerContext() = default;
-wgpu::CommandBuffer RunnerContext::finish_commands() {
-    auto encoder = std::exchange(eval_->render.encoder_, {});
-    if (!encoder) return {};
-    return encoder.finish();
+std::vector<wgpu::CommandBuffer> RunnerContext::finish_commands() {
+    std::vector<wgpu::CommandBuffer> commands;
+    commands.reserve(eval_->encoders.size());
+    for (auto& encoder : eval_->encoders) commands.push_back(encoder.finish());
+    eval_->encoders.clear();
+    return commands;
 }
 
 RunnerContext::Scope RunnerContext::subgraph(GraphLabel g, std::optional<ecs::Entity> v) & {
@@ -268,24 +336,28 @@ RunnerContext::Scope RunnerContext::Scope::subgraph(GraphLabel g, std::optional<
     return {eval_, eval_.child(lookup_, g, v)};
 }
 std::expected<void, RunError> RunnerContext::Scope::run_node(NodeLabel n) const {
-    auto record = eval_.request_node(lookup_, n);
-    if (!record) return std::unexpected(std::move(record).error());
-    return eval_.run_sync(**record);
+    auto node = eval_.resolve(lookup_, n);
+    if (!node) return std::unexpected(std::move(node).error());
+    return eval_.run_sync(eval_.record(*node));
 }
 std::expected<SlotValue, RunError> RunnerContext::Scope::get_slot(NodeLabel n, std::string s) const {
-    auto request = eval_.request_slot(lookup_, n, s);
+    auto request = eval_.resolve_slot(lookup_, n, s);
     if (!request) return std::unexpected(std::move(request).error());
-    return eval_.run_sync(*request->producer).transform([&] { return request->value(); });
+    auto& producer = eval_.record(request->producer);
+    return eval_.run_sync(producer).transform([&] { return producer.slot_value(request->index); });
 }
 GraphContext GraphContext::subgraph(GraphLabel g, std::optional<ecs::Entity> v) const {
     return {eval_, eval_.child(lookup_, g, v), execution_};
 }
 // Ordinary forwarding functions: the task does not borrow the temporary GraphContext's this.
 STDEXEC::task<std::expected<void, RunError>> GraphContext::run_node(NodeLabel n) const {
-    return eval_.run_node(lookup_, n);
+    return eval_.await_node(eval_.resolve(lookup_, n), execution_);
 }
 STDEXEC::task<std::expected<SlotValue, RunError>> GraphContext::get_slot(NodeLabel n, std::string s) const {
-    return eval_.get_slot(lookup_, n, std::move(s));
+    // Resolve the slot name now; the task only needs the index and stable node definition.
+    auto request = eval_.resolve_slot(lookup_, n, s);
+    if (!request) return eval_.await_node<SlotValue>(std::unexpected(std::move(request).error()), execution_);
+    return eval_.await_node<SlotValue>(request->producer, execution_, request->index);
 }
 std::expected<void, RunError> GraphContext::set_slot(std::string_view name, SlotValue value) {
     using Reason        = RunError::InvalidSlot::Reason;

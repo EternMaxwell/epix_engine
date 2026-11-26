@@ -61,7 +61,7 @@ void encode_cameras(World& world) {
             spdlog::error("[render.camera] {}", graph::to_string(result.error()));
             return;
         }
-        if (auto commands = runner.finish_commands()) read.resource<wgpu::Queue>().submit(commands);
+        if (auto commands = runner.finish_commands(); !commands.empty()) read.resource<wgpu::Queue>().submit(commands);
         status.failed = false;
     } catch (const std::exception& error) {
         spdlog::error("[render.camera] Camera recording threw: {}", error.what());

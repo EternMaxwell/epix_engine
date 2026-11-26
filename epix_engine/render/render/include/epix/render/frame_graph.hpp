@@ -138,25 +138,27 @@ EPIX_EXPORT struct RunError {
 };
 EPIX_EXPORT [[nodiscard]] EPIX_API std::string to_string(const RunError& error);
 
-/** Render-frame services borrowed by all nodes in an evaluation. CPU evaluation does not submit. */
+/** Recording services local to one Node::run. Independent nodes may record in parallel. */
 EPIX_EXPORT class EPIX_API RenderContext {
    public:
     RenderContext(const RenderContext&)            = delete;
     RenderContext& operator=(const RenderContext&) = delete;
 
-    /** Lazily creates the shared encoder using the Render world's device. */
+    /** Lazily acquires this node's encoder for the current recording section.
+     * End all passes before awaiting graph requests and acquire the encoder again afterward.
+     * Parallel recording must use separate nodes. */
     const wgpu::CommandEncoder& command_encoder();
 
    private:
     friend struct detail::Evaluation;
-    friend class RunnerContext;
-
-    explicit RenderContext(const ecs::World& world) noexcept : world_(world) {}
-    const ecs::World& world_;
-    wgpu::CommandEncoder encoder_;
+    RenderContext(detail::Evaluation& eval, detail::Execution& execution) noexcept
+        : eval_(eval), execution_(execution) {}
+    detail::Evaluation& eval_;
+    detail::Execution& execution_;
 };
 
-/** prepare may update ECS queries. run receives a read-only World and can demand other nodes. */
+/** prepare may update ECS queries. run receives a read-only World and can demand other nodes.
+ * Runs of this node for different views can overlap. */
 EPIX_EXPORT struct Node {
     virtual ~Node() = default;
     virtual std::vector<SlotInfo> output() const { return {}; }
@@ -287,8 +289,8 @@ EPIX_EXPORT class EPIX_API FrameGraph {
     std::unique_ptr<Impl> impl_;
 };
 
-/** Owns a single evaluation on the calling thread. In Render, create this in Encode after
- * the schedule prepares the nodes. Its scopes borrow the evaluation and must not outlive it.
+/** Owns one evaluation. Host requests block and must be made one at a time; nodes may run on workers.
+ * In Render, create this in Encode after prepare. Scopes must not outlive the runner.
  * The graph and World must outlive the runner. Keep topology and World stable
  * for the runner's lifetime. */
 EPIX_EXPORT class EPIX_API RunnerContext {
@@ -323,8 +325,9 @@ EPIX_EXPORT class EPIX_API RunnerContext {
     [[nodiscard]] Scope subgraph(GraphLabel, std::optional<ecs::Entity> view) &;
     [[nodiscard]] std::expected<void, RunError> run_node(NodeLabel);
     [[nodiscard]] std::expected<SlotValue, RunError> get_slot(NodeLabel, std::string slot);
-    /** Finish recorded work without submitting. Empty when no node requested an encoder. */
-    [[nodiscard]] wgpu::CommandBuffer finish_commands();
+    /** Drain recorded work in submission order. Returns an empty vector if there is no new work.
+     * Submit the buffers in this order. The runner still caches the evaluated nodes. */
+    [[nodiscard]] std::vector<wgpu::CommandBuffer> finish_commands();
 
    private:
     std::unique_ptr<detail::Evaluation> eval_;
@@ -332,7 +335,8 @@ EPIX_EXPORT class EPIX_API RunnerContext {
 
 /** A copy borrows the same lookup scope and executing node, only during that Node::run.
  * Subgraph selection changes lookup, not publication ownership.
- * Await requests sequentially, with no open native pass. A temporary lookup handle is safe. */
+ * Await sequentially to order effects or use when_all for independent requests.
+ * Publish outputs from the node after joining parallel requests. A temporary lookup handle is safe. */
 EPIX_EXPORT class EPIX_API GraphContext {
    public:
     GraphContext(const GraphContext&) noexcept    = default;

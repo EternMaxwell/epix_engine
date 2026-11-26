@@ -1,8 +1,12 @@
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <epix/assets.hpp>
 #include <epix/camera.hpp>
 #include <epix/extract.hpp>
@@ -16,6 +20,7 @@
 #include <epix/sdl3/render.hpp>
 #include <epix/task.hpp>
 #include <epix/time.hpp>
+#include <mutex>
 #include <stdexcept>
 
 namespace {
@@ -446,6 +451,116 @@ TEST(CameraRenderPlugin, automatically_drives_each_routed_camera_in_order_with_p
     ASSERT_NO_THROW(target.update());
     EXPECT_EQ(cleanups, 3u);
     EXPECT_EQ(visits.size(), 3u);
+}
+
+TEST(FrameGraphRecording, parallel_recording_submits_shared_dependencies_and_parent_sections_in_order) {
+    namespace graph = render::graph;
+    enum class Pass { Initialize, Clear, Copy, Readback };
+    using Result = std::expected<void, graph::RunError>;
+    struct RecordingGate {
+        std::mutex mutex;
+        std::condition_variable ready;
+        unsigned arrived = 0;
+        std::atomic<unsigned> initialize_calls{0};
+
+        bool meet() {
+            std::unique_lock lock(mutex);
+            if (++arrived == 2) ready.notify_all();
+            return ready.wait_for(lock, std::chrono::seconds(3), [&] { return arrived == 2; });
+        }
+    } gate;
+    struct Record final : graph::Node {
+        Pass operation;
+        const wgpu::Buffer& source;
+        const wgpu::Buffer& seed;
+        const wgpu::Buffer& scratch;
+        const wgpu::Buffer& readback;
+        RecordingGate& gate;
+
+        Record(Pass operation, const wgpu::Buffer& source, const wgpu::Buffer& seed, const wgpu::Buffer& scratch,
+               const wgpu::Buffer& readback, RecordingGate& gate)
+            : operation(operation), source(source), seed(seed), scratch(scratch), readback(readback), gate(gate) {}
+
+        STDEXEC::task<Result> run(graph::GraphContext& ctx, graph::RenderContext& render, const World&,
+                                 std::optional<Entity>) const override {
+            if (operation == Pass::Readback) {
+                render.command_encoder().copyBufferToBuffer(source, 0, seed, 0, 12);
+                auto [clear, copy] = co_await STDEXEC::when_all(ctx.run_node(Pass::Clear), ctx.run_node(Pass::Copy));
+                if (!clear) co_return std::move(clear);
+                if (!copy) co_return std::move(copy);
+                render.command_encoder().copyBufferToBuffer(scratch, 0, readback, 0, 12);
+            } else if (operation == Pass::Initialize) {
+                ++gate.initialize_calls;
+                render.command_encoder().copyBufferToBuffer(seed, 0, scratch, 0, 12);
+            } else {
+                if (auto init = co_await ctx.run_node(Pass::Initialize); !init) co_return std::move(init);
+                const auto& encoder = render.command_encoder();
+                EXPECT_EQ(&encoder, &render.command_encoder());
+                auto pass = encoder.beginComputePass();
+                if (!gate.meet()) {
+                    pass.end();
+                    throw std::runtime_error("both branches must be able to record at once");
+                }
+                pass.end();
+                if (operation == Pass::Clear)
+                    encoder.clearBuffer(scratch, 4, 4);
+                else
+                    encoder.copyBufferToBuffer(source, 0, scratch, 8, 4);
+            }
+            co_return Result{};
+        }
+    };
+
+    task::IoTaskPool::get_or_init(task::TaskPoolBuilder{}.num_threads(4).build());
+    auto main = app::App::create();
+    main.add_plugins(time::TimePlugin{}, assets::AssetPlugin{});
+    try {
+        main.add_plugins(render::RenderPlugin{});
+    } catch (const std::runtime_error& e) {
+        if (std::string_view(e.what()) != "Failed to request WebGPU adapter") throw;
+        GTEST_SKIP() << e.what();
+    }
+    const auto& world = main.sub_app(render::Render).world();
+    const auto& device = world.resource<wgpu::Device>();
+    const auto& queue = world.resource<wgpu::Queue>();
+    const auto copy_desc =
+        wgpu::BufferDescriptor{}.setSize(12).setUsage(wgpu::BufferUsage::eCopySrc | wgpu::BufferUsage::eCopyDst);
+    const auto source = device.createBuffer(copy_desc);
+    const auto seed = device.createBuffer(copy_desc);
+    const auto scratch = device.createBuffer(copy_desc);
+    const auto readback = device.createBuffer(
+        wgpu::BufferDescriptor{}.setSize(12).setUsage(wgpu::BufferUsage::eMapRead | wgpu::BufferUsage::eCopyDst));
+    const std::array<std::uint32_t, 3> input{7, 9, 13};
+    queue.writeBuffer(source, 0, input.data(), sizeof(input));
+
+    graph::FrameGraph root;
+    for (auto operation : {Pass::Initialize, Pass::Clear, Pass::Copy, Pass::Readback})
+        ASSERT_TRUE(root.add_node<Record>(operation, operation, source, seed, scratch, readback, gate));
+    graph::RunnerContext runner(root, world);
+    ASSERT_TRUE(runner.run_node(Pass::Readback));
+    EXPECT_EQ(gate.initialize_calls.load(), 1u);
+    auto commands = runner.finish_commands();
+    ASSERT_EQ(commands.size(), 5u);
+    ASSERT_TRUE(runner.run_node(Pass::Initialize));
+    EXPECT_TRUE(runner.finish_commands().empty());
+    queue.submit(commands);
+
+    std::array<std::uint32_t, 3> actual{};
+    std::optional<wgpu::MapAsyncStatus> status;
+    readback.mapAsync(wgpu::MapMode::eRead, 0, sizeof(actual),
+                      wgpu::BufferMapCallbackInfo{}
+                          .setMode(wgpu::CallbackMode::eAllowProcessEvents)
+                          .setCallback([&](wgpu::MapAsyncStatus result, wgpu::StringView) {
+                              if (result == wgpu::MapAsyncStatus::eSuccess) {
+                                   std::memcpy(actual.data(), readback.getConstMappedRange(0, sizeof(actual)),
+                                               sizeof(actual));
+                                  readback.unmap();
+                              }
+                              status = result;
+                          }));
+    device.poll(wgpu::Bool{true});
+    ASSERT_EQ(status, wgpu::MapAsyncStatus::eSuccess);
+    EXPECT_EQ(actual, (std::array<std::uint32_t, 3>{7, 0, 7}));
 }
 
 TEST(CameraRenderPlugin, real_manual_and_image_targets_share_resolve_swap_resize_and_withdraw) {
