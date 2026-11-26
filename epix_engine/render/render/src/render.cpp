@@ -395,6 +395,7 @@ void RenderPlugin::attach(App& app) {
     extract_config.apply_final_deferred = false;
     target.add_schedule(RenderT::render_schedule());
     target.world_mut().init_resource<graph::FrameGraph>();
+    target.world_mut().init_resource<phase::DrawFunctions>();
     target.world_mut().init_resource<FrameExecution>();
     epix::render::detail::install_entity_lifetime(target);
     if (camera_views) {
@@ -681,8 +682,9 @@ void RenderPlugin::attach(App& app) {
             if (frame->needs_retirement) graph->clear_transient_nodes();
             frame->needs_retirement = true;
         };
-        auto prepare_frame_graph = [](World& world) {
+        auto prepare_recording = [](World& world) {
             if (auto root = world.get_resource_mut<graph::FrameGraph>()) root->get().prepare(world);
+            if (auto registry = world.get_resource_mut<phase::DrawFunctions>()) registry->get().prepare(world);
         };
         auto retire_graph_frame = [](ResMut<FrameExecution> frame, ResMut<graph::FrameGraph> graph) {
             graph->clear_transient_nodes();
@@ -700,10 +702,10 @@ void RenderPlugin::attach(App& app) {
                                      .before(RenderSystems::Prepare)
                                      .set_name("process pipelines"))
             .add_systems(Render, into(begin_graph_frame).in_set(RenderSystems::Begin).set_name("begin frame graph"))
-            .add_systems(Render, into(prepare_frame_graph)
+            .add_systems(Render, into(prepare_recording)
                                      .after(RenderSystems::Prepare)
                                      .before(RenderSystems::Encode)
-                                     .set_name("prepare frame graph"))
+                                     .set_name("prepare frame graph and draws"))
             .add_systems(Render, into(retire_graph_frame)
                                      .in_set(RenderSystems::Cleanup)
                                      .set_name("retire transient graph nodes"))

@@ -20,6 +20,7 @@
 #include <epix/render/frame_graph.hpp>
 #include <epix/render/manual_texture_view.hpp>
 #include <epix/render/pipeline_server.hpp>
+#include <epix/render/render_phase.hpp>
 #include <epix/render/retained_render_entity.hpp>
 #include <epix/render/schedule.hpp>
 #include <epix/render/shader_arguments.hpp>

@@ -656,6 +656,118 @@ TEST(render_plugin_graph, prepare_refreshes_manual_query_in_an_unvisited_subgrap
     EXPECT_EQ(observed, 42u);
 }
 
+TEST(render_plugin_graph, prepares_a_shared_drawer_once_per_frame_for_both_phases) {
+    using namespace ecs;
+    using namespace epix::render::phase;
+    struct Color {};
+    struct Depth {};
+    struct Row {
+        int value;
+    };
+    struct SecondFrame {};
+    struct Trace {
+        int prepares = 0;
+        std::vector<std::pair<Entity, int>> draws;
+    };
+    struct Reader final : DrawFunction {
+        std::optional<QueryState<const Row&>> query;
+        Trace& trace;
+
+        explicit Reader(Trace& trace) : trace(trace) {}
+
+        void prepare(World& world) override {
+            ++trace.prepares;
+            if (query)
+                query->update_archetypes(world);
+            else
+                query.emplace(world.query<const Row&>());
+        }
+
+        std::expected<void, DrawError> draw(const DrawCall& call) const override {
+            const auto row = query->get_manual(call.world, call.entity);
+            if (!row) return std::unexpected(DrawError{DrawError::Skip{}});
+            trace.draws.emplace_back(call.view, row->get().value);
+            return {};
+        }
+    };
+    struct ConsumePhases final : fg::Node {
+        STDEXEC::task<std::expected<void, fg::RunError>> run(
+            fg::GraphContext&, fg::RenderContext&, const World& world, std::optional<Entity> view) const override {
+            if (!view) co_return std::unexpected(fg::NodeRunError{fg::NodeRunError::MissingView{}});
+            const auto row = world.entity(*view);
+            const wgpu::RenderPassEncoder pass;  // The probe drawer only reads ECS.
+            const auto color = row.get<RenderPhase<Color>>();
+            const auto depth = row.get<RenderPhase<Depth>>();
+            EXPECT_TRUE(color);
+            if (color) {
+                EXPECT_TRUE(color->get().render(pass, world, *view));
+            }
+            if (depth) {
+                EXPECT_TRUE(depth->get().render(pass, world, *view));
+            }
+            co_return std::expected<void, fg::RunError>{};
+        }
+    };
+
+    Trace trace;
+    Trace unused;
+    auto main = make_render_test_app(false, false);
+    if (!main) GTEST_SKIP() << "Failed to request WebGPU adapter";
+    auto& target = main->sub_app_mut(Render);
+    target.add_plugins(RenderPhasePlugin<Color>{}, RenderPhasePlugin<Depth>{});
+    auto& world = target.world_mut();
+    const auto left  = world.spawn(RetainedRenderEntity{}, RenderPhase<Color>{}, RenderPhase<Depth>{}).id();
+    const auto right = world.spawn(RetainedRenderEntity{}, RenderPhase<Color>{}).id();
+    const auto source = world.spawn(RetainedRenderEntity{}).id();
+
+    const auto& registry = target.world().resource<DrawFunctions>();
+    registry.add<Reader>(unused);
+    const auto id = registry.add<Reader>(trace);
+    auto child = world.resource_mut<fg::FrameGraph>().add_sub_graph(TestGraph::View);
+    ASSERT_TRUE(child);
+    ASSERT_TRUE(child->get().add_node<ConsumePhases>(TestNode::Counter));
+
+    target.add_systems(
+        Render, into([=](Query<Mut<RenderPhase<Color>>> colors, Query<Mut<RenderPhase<Depth>>> depths) {
+                   for (auto color : colors.iter()) {
+                       EXPECT_TRUE(color.get().items.empty());
+                       color->items.push_back({id, source});
+                   }
+                   for (auto depth : depths.iter()) {
+                       EXPECT_TRUE(depth.get().items.empty());
+                       depth->items.push_back({id, source});
+                   }
+               }).in_set(RenderSystems::Queue));
+    int frame = 0;
+    target.add_systems(Render, into([&](Commands commands) {
+                               // Both values appear in new archetypes, via deferred edits.
+                               if (++frame == 1) {
+                                   commands.entity(source).insert(Row{11});
+                               } else {
+                                   commands.entity(source).insert(Row{22}, SecondFrame{});
+                               }
+                           }).in_set(RenderSystems::Prepare));
+    target.add_systems(Render, into([=](const World& world) {
+                               fg::RunnerContext runner{world.resource<fg::FrameGraph>(), world};
+                               for (const auto view : {left, right}) {
+                                   const auto done = runner.subgraph(TestGraph::View, view).run_node(TestNode::Counter);
+                                   ASSERT_TRUE(done) << fg::to_string(done.error());
+                               }
+                           }).in_set(RenderSystems::Encode));
+
+    for (const int i : {1, 2}) {
+        main->update();
+        target.extract(*main);
+        ASSERT_TRUE(target.run_schedule(Render));
+        EXPECT_EQ(trace.prepares, i);
+        EXPECT_EQ(unused.prepares, i);
+        EXPECT_TRUE(unused.draws.empty());
+        const auto value = i * 11;
+        EXPECT_EQ(trace.draws, (std::vector{std::pair{left, value}, std::pair{left, value}, std::pair{right, value}}));
+        trace.draws.clear();
+    }
+}
+
 TEST(render_plugin_graph, cleanup_retires_transient_nodes_and_preserves_retained_edges_in_subgraphs) {
     // The root and child visitors can run in parallel.
     std::array<FailureControlState, 2> retained;
