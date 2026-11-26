@@ -5,6 +5,12 @@
 #include "graph_impl.hpp"
 
 namespace epix::render::graph {
+
+const wgpu::CommandEncoder& RenderContext::command_encoder() {
+    if (!encoder_) encoder_ = world_.resource<wgpu::Device>().createCommandEncoder();
+    return encoder_;
+}
+
 std::string to_string(const TopologyError& error) {
     return std::visit(
         [](const auto& err) -> std::string {

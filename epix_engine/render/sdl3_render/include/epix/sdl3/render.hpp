@@ -3,7 +3,6 @@
 #ifndef EPIX_CXX_MODULE
 #include <epix/app.hpp>
 #include <epix/common.hpp>
-#include <epix/ecs.hpp>
 #include <webgpu/webgpu.hpp>
 #endif
 

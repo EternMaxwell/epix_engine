@@ -5,6 +5,7 @@
 #include <epix/assets.hpp>
 #include <epix/extract.hpp>
 #include <epix/render.hpp>
+#include <epix/render/window.hpp>
 #include <epix/shader.hpp>
 #include <epix/task.hpp>
 #include <epix/time.hpp>
@@ -54,8 +55,7 @@ struct CounterNode final : fg::Node {
 // The host owns the request. Merely installing a node must never make it run.
 void visit(app::App& target, TestNode endpoint, std::vector<fg::RunError>* errors = nullptr) {
     target.add_systems(Render, ecs::into([endpoint, errors](const ecs::World& world) {
-                                   fg::RenderContext render;
-                                   fg::RunnerContext runner{world.resource<fg::FrameGraph>(), render, world};
+                                   fg::RunnerContext runner{world.resource<fg::FrameGraph>(), world};
                                    if (auto done = runner.run_node(endpoint); !done) {
                                        if (errors)
                                            errors->push_back(std::move(done).error());
@@ -76,12 +76,12 @@ struct TwoFrames final : app::AppRunner {
     void exit(app::App& main) override { main.run_schedules(app::PreExit, app::Exit, app::PostExit); }
 };
 
-std::optional<app::App> make_render_test_app(bool synchronous) {
+std::optional<app::App> make_render_test_app(bool synchronous, bool camera_views = true) {
     task::IoTaskPool::get_or_init(task::TaskPoolBuilder{}.num_threads(4).build());
     auto app = app::App::create();
     try {
         app.add_plugins(time::TimePlugin{}, assets::AssetPlugin{},
-                        RenderPlugin{.synchronous_pipeline_compilation = synchronous});
+                        RenderPlugin{.synchronous_pipeline_compilation = synchronous, .camera_views = camera_views});
     } catch (const std::runtime_error& e) {
         if (std::string_view(e.what()) != "Failed to request WebGPU adapter") throw;
         return std::nullopt;
@@ -224,17 +224,26 @@ struct DemoteOnRemove {
 template <>
 struct epix::ecs::sparse_component<SparseScratch> : std::true_type {};
 
-TEST(render_plugin_graph, b01_two_frame_host_runs_retained_root_node_via_render_plugin) {
+TEST(render_plugin_graph, b01_two_frame_host_runs_retained_root_without_camera_integration) {
     CounterState state;
     std::vector<unsigned> runs_seen_in_cleanup;
     unsigned graph_add_events    = 0;
     unsigned graph_remove_events = 0;
 
-    auto app_opt = make_render_test_app(false);
+    auto app_opt = make_render_test_app(false, false);
     if (!app_opt) GTEST_SKIP() << "Failed to request WebGPU adapter";
     auto& main = *app_opt;
 
     auto& render_app = main.sub_app_mut(Render);
+    const auto camera = main.world_mut().spawn(epix::camera::Camera{}, transform::GlobalTransform{}).id();
+    EXPECT_FALSE(main.world().entity(camera).contains<extract::SyncToWorld>());
+    EXPECT_FALSE(main.world().entity(camera).contains<view::Msaa>());
+    EXPECT_FALSE(main.world().get_resource<texture::ManualTextureViews>());
+    EXPECT_FALSE(render_app.world().get_resource<render::camera::SortedCameras>());
+    EXPECT_FALSE(render_app.world().get_resource<render::window::ExtractedWindows>());
+    EXPECT_FALSE(render_app.world().get_resource<view::ViewTargetAttachments>());
+    EXPECT_TRUE(render_app.world().get_resource<wgpu::Device>());
+    EXPECT_TRUE(render_app.world().get_resource<PipelineServer>());
     render_app.add_systems(Render, ecs::into([](ecs::World& w) {
                                        // Structural edits precede every node's QueryState refresh.
                                        const auto owner = w.resource_entity<fg::FrameGraph>();
@@ -268,6 +277,116 @@ TEST(render_plugin_graph, b01_two_frame_host_runs_retained_root_node_via_render_
     EXPECT_EQ(graph_add_events, 0u);
     EXPECT_EQ(graph_remove_events, 0u);
     EXPECT_TRUE(render_app.world().get_resource<fg::FrameGraph>().has_value());
+    EXPECT_FALSE(render_app.world().try_query<const render::camera::ExtractedCamera&>());
+    EXPECT_FALSE(render_app.world().try_query<const InViews&>());
+}
+
+TEST(texture_cache, loans_are_exclusive_per_frame_and_idle_entries_expire) {
+    auto main = make_render_test_app(false, false);
+    if (!main) GTEST_SKIP() << "Failed to request WebGPU adapter";
+    auto& app = main->sub_app_mut(Render);
+    using render_resource::CachedTexture;
+    using render_resource::TextureCache;
+
+    const auto descriptor = wgpu::TextureDescriptor{}
+                                .setLabel("pool reuse")
+                                .setSize({8, 8, 1})
+                                .setFormat(wgpu::TextureFormat::eRGBA8Unorm)
+                                .setUsage(wgpu::TextureUsage::eRenderAttachment);
+    std::array<CachedTexture, 2> loans;
+    std::size_t requested = 2;
+    app.add_systems(Render, ecs::into([&](ecs::ResMut<TextureCache> cache) {
+                            for (std::size_t i = 0; i < requested; ++i) loans[i] = cache->get(descriptor);
+                        }).in_set(RenderSystems::Prepare));
+    const auto frame = [&] { return app.run_schedule(Render); };
+    const auto& cache = app.world().resource<TextureCache>();
+
+    EXPECT_TRUE(cache.is_empty());
+    ASSERT_TRUE(frame());
+    const auto [first, spare] = loans;
+    ASSERT_TRUE(first.texture && first.default_view);
+    ASSERT_TRUE(spare.texture && spare.default_view);
+    EXPECT_NE(first.texture.raw(), spare.texture.raw());
+    EXPECT_NE(first.default_view.raw(), spare.default_view.raw());
+
+    requested = 1;
+    ASSERT_TRUE(frame());
+    EXPECT_EQ(loans[0].texture.raw(), first.texture.raw());
+    EXPECT_EQ(loans[0].default_view.raw(), first.default_view.raw());
+
+    // Borrow the spare again just before it would expire, resetting its age.
+    requested = 2;
+    ASSERT_TRUE(frame());
+    EXPECT_EQ(loans[1].texture.raw(), spare.texture.raw());
+    EXPECT_EQ(loans[1].default_view.raw(), spare.default_view.raw());
+
+    requested = 1;
+    ASSERT_TRUE(frame());
+    ASSERT_TRUE(frame());
+
+    requested = 2;
+    ASSERT_TRUE(frame());
+    EXPECT_EQ(loans[0].texture.raw(), first.texture.raw());
+    ASSERT_TRUE(loans[1].texture && loans[1].default_view);
+    EXPECT_NE(loans[1].texture.raw(), spare.texture.raw());
+    EXPECT_NE(loans[1].texture.raw(), first.texture.raw());
+
+    requested = 0;
+    ASSERT_TRUE(frame());
+    EXPECT_FALSE(cache.is_empty());
+    ASSERT_TRUE(frame());
+    EXPECT_TRUE(cache.is_empty());
+}
+
+TEST(texture_cache, descriptor_variants_reuse_only_matching_texture_and_view) {
+    auto main = make_render_test_app(false, false);
+    if (!main) GTEST_SKIP() << "Failed to request WebGPU adapter";
+    auto& app = main->sub_app_mut(Render);
+    using render_resource::CachedTexture;
+    using render_resource::TextureCache;
+    using Format = wgpu::TextureFormat;
+    using Usage = wgpu::TextureUsage;
+
+    const auto base = wgpu::TextureDescriptor{}
+                          .setLabel("pool identity")
+                          .setSize({8, 8, 1})
+                          .setDimension(wgpu::TextureDimension::e2D)
+                          .setFormat(Format::eRGBA8Unorm)
+                          .setUsage(Usage::eRenderAttachment);
+    const std::array descriptors{
+        base,
+        wgpu::TextureDescriptor(base).setSize({16, 8, 1}),
+        wgpu::TextureDescriptor(base).setSize({8, 16, 1}),
+        wgpu::TextureDescriptor(base).setSize({8, 8, 2}),
+        wgpu::TextureDescriptor(base).setMipLevelCount(2),
+        wgpu::TextureDescriptor(base).setSampleCount(4),
+        wgpu::TextureDescriptor(base).setFormat(Format::eBGRA8Unorm),
+        wgpu::TextureDescriptor(base).setUsage(Usage::eCopySrc),
+        wgpu::TextureDescriptor(base).setUsage(Usage::eCopySrc).setDimension(wgpu::TextureDimension::e3D),
+        wgpu::TextureDescriptor(base).setLabel("other label"),
+        wgpu::TextureDescriptor(base).setViewFormats(std::array{Format::eRGBA8UnormSrgb}),
+    };
+    std::array<CachedTexture, descriptors.size()> loans;
+    bool reverse = false;
+    app.add_systems(Render, ecs::into([&](ecs::ResMut<TextureCache> cache) {
+                            for (std::size_t i = 0; i < descriptors.size(); ++i) {
+                                const auto index = reverse ? descriptors.size() - 1 - i : i;
+                                loans[index] = cache->get(descriptors[index]);
+                            }
+                        }).in_set(RenderSystems::Prepare));
+
+    ASSERT_TRUE(app.run_schedule(Render));
+    const auto first_frame = loans;
+    // Reverse the loan order: an omitted field in the cache key would swap the
+    // texture identities for any descriptors that collide.
+    reverse = true;
+    ASSERT_TRUE(app.run_schedule(Render));
+    for (std::size_t i = 0; i < descriptors.size(); ++i) {
+        SCOPED_TRACE(i);
+        ASSERT_TRUE(first_frame[i].texture && first_frame[i].default_view);
+        EXPECT_EQ(loans[i].texture.raw(), first_frame[i].texture.raw());
+        EXPECT_EQ(loans[i].default_view.raw(), first_frame[i].default_view.raw());
+    }
 }
 
 TEST(render_plugin_graph, queue_prepare_encode_apply_commands_and_publish_pipelines_in_order) {
@@ -524,8 +643,7 @@ TEST(render_plugin_graph, prepare_refreshes_manual_query_in_an_unvisited_subgrap
                            }).in_set(RenderSystems::Queue));
     render_app.add_systems(Render, ecs::into([&](const ecs::World& world) {
                                if (frame != 2) return;
-                               fg::RenderContext render;
-                               fg::RunnerContext runner{world.resource<fg::FrameGraph>(), render, world};
+                               fg::RunnerContext runner{world.resource<fg::FrameGraph>(), world};
                                auto done = runner.subgraph(TestGraph::View, {}).run_node(TestNode::Counter);
                                ASSERT_TRUE(done) << fg::to_string(done.error());
                            }).in_set(RenderSystems::Encode));
@@ -560,8 +678,7 @@ TEST(render_plugin_graph, cleanup_retires_transient_nodes_and_preserves_retained
     }
     visit(render_app, TestNode::Tail);
     render_app.add_systems(Render, ecs::into([](const ecs::World& world) {
-                               fg::RenderContext render;
-                               fg::RunnerContext runner{world.resource<fg::FrameGraph>(), render, world};
+                               fg::RunnerContext runner{world.resource<fg::FrameGraph>(), world};
                                auto done = runner.subgraph(TestGraph::View, {}).run_node(TestNode::Tail);
                                ASSERT_TRUE(done) << fg::to_string(done.error());
                            }).in_set(RenderSystems::Encode));

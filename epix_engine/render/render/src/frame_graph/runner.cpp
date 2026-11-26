@@ -87,7 +87,10 @@ struct Evaluation {
                    (std::hash<std::optional<ecs::Entity>>{}(key.view) << 1);
         }
     };
-    RenderContext& render;
+    Evaluation(const FrameGraph& graph, const ecs::World& world)
+        : render(world), world(world), root{nullptr, {}, std::nullopt, &graph} {}
+
+    RenderContext render;
     const ecs::World& world;
     Lookup root;
     // Scopes, records, and their slot arrays all live until the evaluation ends.
@@ -245,9 +248,15 @@ struct Evaluation {
 };
 }  // namespace detail
 
-RunnerContext::RunnerContext(const FrameGraph& graph, RenderContext& render, const ecs::World& world)
-    : eval_(std::make_unique<detail::Evaluation>(render, world, detail::Lookup{nullptr, {}, std::nullopt, &graph})) {}
+RunnerContext::RunnerContext(const FrameGraph& graph, const ecs::World& world)
+    : eval_(std::make_unique<detail::Evaluation>(graph, world)) {}
 RunnerContext::~RunnerContext() = default;
+wgpu::CommandBuffer RunnerContext::finish_commands() {
+    auto encoder = std::exchange(eval_->render.encoder_, {});
+    if (!encoder) return {};
+    return encoder.finish();
+}
+
 RunnerContext::Scope RunnerContext::subgraph(GraphLabel g, std::optional<ecs::Entity> v) & {
     return {*eval_, eval_->child(eval_->root, g, v)};
 }

@@ -144,15 +144,15 @@ static_assert(!std::is_move_constructible_v<fg::RunnerContext>);
 static_assert(!std::is_copy_assignable_v<fg::RunnerContext>);
 static_assert(!std::is_move_assignable_v<fg::RunnerContext>);
 
-static_assert(std::constructible_from<fg::RunnerContext, const fg::FrameGraph&, fg::RenderContext&,
+static_assert(std::constructible_from<fg::RunnerContext, const fg::FrameGraph&,
                                       const epix::ecs::World&>);
-static_assert(!std::constructible_from<fg::RunnerContext, fg::FrameGraph&&, fg::RenderContext&,
+static_assert(!std::constructible_from<fg::RunnerContext, fg::FrameGraph&&,
                                        const epix::ecs::World&>);
-static_assert(!std::constructible_from<fg::RunnerContext, const fg::FrameGraph&&, fg::RenderContext&,
+static_assert(!std::constructible_from<fg::RunnerContext, const fg::FrameGraph&&,
                                        const epix::ecs::World&>);
-static_assert(!std::constructible_from<fg::RunnerContext, const fg::FrameGraph&, fg::RenderContext&,
+static_assert(!std::constructible_from<fg::RunnerContext, const fg::FrameGraph&,
                                        epix::ecs::World&&>);
-static_assert(!std::constructible_from<fg::RunnerContext, const fg::FrameGraph&, fg::RenderContext&,
+static_assert(!std::constructible_from<fg::RunnerContext, const fg::FrameGraph&,
                                        const epix::ecs::World&&>);
 
 static_assert(!std::default_initializable<fg::RunnerContext::Scope>);
@@ -167,7 +167,8 @@ static_assert(std::is_nothrow_move_constructible_v<fg::GraphContext>);
 static_assert(!std::is_copy_assignable_v<fg::GraphContext>);
 static_assert(!std::is_move_assignable_v<fg::GraphContext>);
 
-static_assert(std::default_initializable<fg::RenderContext>);
+static_assert(!std::default_initializable<fg::RenderContext>);
+static_assert(!std::constructible_from<fg::RenderContext, const epix::ecs::World&>);
 static_assert(!std::copy_constructible<fg::RenderContext>);
 
 static_assert(std::movable<fg::FrameGraph>);
@@ -237,9 +238,8 @@ struct Probe : fg::Node {
 struct GraphTest : testing::Test {
     epix::ecs::World world;
     fg::FrameGraph root;
-    fg::RenderContext rc;
 
-    fg::RunnerContext runner() { return {root, rc, world}; }
+    fg::RunnerContext runner() { return {root, world}; }
     static void add(fg::FrameGraph& graph,
                     PassNode label,
                     std::vector<fg::SlotInfo> outputs,
@@ -248,8 +248,7 @@ struct GraphTest : testing::Test {
     }
 };
 Status evaluate(const fg::FrameGraph& graph, const epix::ecs::World& world, PassNode endpoint) {
-    fg::RenderContext rc;
-    return fg::RunnerContext{graph, rc, world}.run_node(endpoint);
+    return fg::RunnerContext{graph, world}.run_node(endpoint);
 }
 }  // namespace
 TEST(frame_graph_retained, edge_editing_node_removal_and_replacement) {

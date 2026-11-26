@@ -8,19 +8,9 @@
 #include <functional>
 #include <optional>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <webgpu/webgpu.hpp>
 #endif
-
-namespace epix::render::camera {
-/** @brief Forward declaration (window.hpp is included by view.hpp). */
-struct ExtractedCamera;
-}  // namespace epix::render::camera
-namespace epix::render::view {
-/** @brief Forward declaration (window.hpp is included by view.hpp). */
-struct ViewTarget;
-}  // namespace epix::render::view
 
 namespace epix::render::window {
 /**
@@ -50,8 +40,8 @@ EPIX_EXPORT struct ExtractedWindow {
     wgpu::TextureView swapchain_texture_view;
     /** @brief Surface texture of the current swapchain frame. */
     wgpu::SurfaceTexture swapchain_texture;
-    /** @brief Texture format of the swapchain surface. */
-    wgpu::TextureFormat swapchain_texture_format;
+    /** @brief Native format configured on the surface, which can differ from its view format. */
+    wgpu::TextureFormat swapchain_texture_format{};
     /** @brief Format of the swapchain texture VIEW: the sRGB-suffixed twin of
      * the surface format so the final output attachment always writes through
      * hardware sRGB encoding (Bevy `swap_chain_texture_view_format`). */
@@ -91,59 +81,6 @@ EPIX_EXPORT struct ExtractedWindows {
     std::optional<ecs::Entity> primary;
     std::unordered_map<ecs::Entity, ExtractedWindow> windows;
 };
-struct SurfaceData {
-    SurfaceData(wgpu::Surface surface, wgpu::SurfaceConfiguration config)
-        : surface(std::move(surface)), config(std::move(config)) {}
-    SurfaceData(const SurfaceData&)            = delete;
-    SurfaceData& operator=(const SurfaceData&) = delete;
-    SurfaceData(SurfaceData&&)                 = default;
-    SurfaceData& operator=(SurfaceData&&)      = default;
-
-    wgpu::Surface surface;
-    wgpu::SurfaceConfiguration config;
-};
-struct EPIX_API WindowSurfaces {
-    WindowSurfaces()                                 = default;
-    WindowSurfaces(const WindowSurfaces&)            = delete;
-    WindowSurfaces& operator=(const WindowSurfaces&) = delete;
-    WindowSurfaces(WindowSurfaces&&)                 = default;
-    WindowSurfaces& operator=(WindowSurfaces&&)      = default;
-
-    std::unordered_map<ecs::Entity, SurfaceData> surfaces;
-    std::unordered_set<ecs::Entity> configured_windows;
-
-    void remove(const ecs::Entity& entity);
-};
-
-/**
- * @brief System for extracting windows.
- */
-EPIX_EXPORT EPIX_API void extract_windows(
-    ecs::ResMut<ExtractedWindows> extracted_windows,
-    app::Extract<ecs::Query<ecs::Item<ecs::Entity,
-                                      const epix::window::Window&,
-                                      const SurfaceCreation&,
-                                      ecs::Has<epix::window::PrimaryWindow>>>> windows,
-    ecs::ResMut<WindowSurfaces> window_surfaces,
-    app::Extract<ecs::EventReader<epix::window::WindowClosed>> closed);
-/**
- * @brief System for making swapchain texture and texture view available.
- */
-EPIX_EXPORT EPIX_API void prepare_windows(ecs::ResMut<ExtractedWindows> windows,
-                                          ecs::ResMut<WindowSurfaces> window_surfaces,
-                                          ecs::Res<wgpu::Device> device,
-                                          ecs::Res<wgpu::Instance> instance);
-EPIX_API void create_surfaces(ecs::ResMut<ExtractedWindows> windows,
-                              ecs::ResMut<WindowSurfaces> window_surfaces,
-                              ecs::Res<wgpu::Instance> instance,
-                              ecs::Res<wgpu::Adapter> adapter,
-                              ecs::Res<wgpu::Device> device);
-
-/** @brief Present completed surface frames. Called by render_system immediately
- * after graph submission, matching
- * Bevy renderer::render_system. */
-EPIX_API void present_windows(ecs::World& world);
-
 /** @brief Plugin that registers window surface creation, extraction,
  * preparation, and presentation systems. */
 EPIX_EXPORT struct EPIX_API WindowRenderPlugin {

@@ -36,12 +36,15 @@ epix_add_module(mesh)
 epix_add_module(camera)
 epix_add_module(color)
 epix_add_module(sprite)
-# Core F renderer only. Other modules are disabled on disk until Step 2+
-# reactivates them or they are rebuilt as extensions.
-epix_add_module(render/render
-  EXCLUDE_SOURCE_REGEX "/(view|views_f|window)\\.cpp$")
+# F renderer and its SDL surface adapter. Higher-level renderers are migrated separately.
+epix_add_module(render/render)
+epix_add_module(render/sdl3_render)
+if(APPLE)
+  # The Cocoa surface factory attaches a CAMetalLayer to the SDL window.
+  set_source_files_properties(render/sdl3_render/src/sdl3_render.cpp PROPERTIES COMPILE_OPTIONS "-x;objective-c++")
+  target_link_libraries(${EPIX_ENGINE_TARGET} PRIVATE "-framework AppKit" "-framework QuartzCore")
+endif()
 # Disabled higher-level and extension modules:
-# epix_add_module(render/sdl3_render)
 # epix_add_module(render/core_graph)
 # epix_add_module(render/imgui)
 # epix_add_module(sprite_render)

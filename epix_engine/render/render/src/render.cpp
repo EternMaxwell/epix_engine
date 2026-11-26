@@ -1,5 +1,6 @@
 
 #include <spdlog/spdlog.h>
+#include "camera_systems.hpp"
 
 #include "entity_lifetime.hpp"
 
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <epix/extract.hpp>
 #include <epix/render.hpp>
+#include <epix/render/window.hpp>
 #include <format>
 #include <memory>
 #include <stacktrace>
@@ -395,6 +397,11 @@ void RenderPlugin::attach(App& app) {
     target.world_mut().init_resource<graph::FrameGraph>();
     target.world_mut().init_resource<FrameExecution>();
     epix::render::detail::install_entity_lifetime(target);
+    if (camera_views) {
+        app.add_plugins(epix::render::camera::CameraPlugin{}, epix::render::window::WindowRenderPlugin{});
+        view::detail::install_view_targets(target);
+        detail::install_camera_driver(target);
+    }
     target.schedule_order().insert_begin(Render);
     target.configure_sets(extract::ExtractSchedule, ecs::sets(AssetExtractionSystems{}));
 
@@ -665,6 +672,7 @@ void RenderPlugin::attach(App& app) {
         render_app.world_mut().insert_resource(device.clone());
         render_app.world_mut().insert_resource(queue.clone());
         render_app.world_mut().insert_resource(limits);
+        render_app.world_mut().insert_resource(render_resource::TextureCache{device.clone()});
         render_app.world_mut().init_resource<RenderAssetBytesPerFrameLimiter>();
         render_app.world_mut().insert_resource(PipelineServer(device.clone(), synchronous_pipeline_compilation));
 
@@ -700,6 +708,9 @@ void RenderPlugin::attach(App& app) {
                                      .in_set(RenderSystems::Cleanup)
                                      .set_name("retire transient graph nodes"))
             .add_systems(Render, into(reset_render_asset_bytes_per_frame).in_set(RenderSystems::Cleanup))
+            .add_systems(Render, into([](ResMut<render_resource::TextureCache> textures) { textures->end_frame(); })
+                                     .after(RenderSystems::Cleanup)
+                                     .set_name("release cached textures"))
             .add_systems(Render, into([](Res<wgpu::Device> dev) { dev->poll(false); })
                                      .in_set(RenderSystems::Cleanup)
                                      .set_name("device poll"));
@@ -711,5 +722,6 @@ void RenderPlugin::attach(App& app) {
                                    .set_names(std::array{"sync main pipeline shaders", "process main pipeline"}));
 
     app.add_plugins(shader::ShaderPlugin{});
+    if (camera_views) view::detail::install_view_uniforms(app, target);
 }
 void RenderPlugin::detach(App&) noexcept {}

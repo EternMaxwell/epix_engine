@@ -1,0 +1,662 @@
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <cstdint>
+#include <cstdlib>
+#include <epix/assets.hpp>
+#include <epix/camera.hpp>
+#include <epix/extract.hpp>
+#include <epix/input.hpp>
+#include <epix/mesh.hpp>
+#include <epix/render.hpp>
+#include <epix/render/schedule.hpp>
+#include <epix/render/views.hpp>
+#include <epix/render/window.hpp>
+#include <epix/sdl3/core.hpp>
+#include <epix/sdl3/render.hpp>
+#include <epix/task.hpp>
+#include <epix/time.hpp>
+#include <stdexcept>
+
+namespace {
+using namespace epix;
+using namespace epix::ecs;
+using camera::RenderLayers;
+using render::camera::ExtractedCamera;
+using render::view::ExtractedView;
+
+class CameraViews : public ::testing::Test {
+   protected:
+    app::App main    = app::App::create();
+    app::App& target = main.add_sub_app(render::Render).sub_app_mut(render::Render);
+    World& src       = main.world_mut();
+    World& dst       = target.world_mut();
+
+    void SetUp() override {
+        target.add_plugins(extract::ExtractPlugin{});
+        target.add_schedule(render::RenderT::render_schedule());
+        main.add_plugins(render::camera::CameraPlugin{});
+    }
+    void frame() {
+        target.extract(main);
+        ASSERT_TRUE(target.run_schedule(render::Render));
+    }
+    std::optional<Entity> peer(Entity entity) {
+        return src.try_query<extract::TargetEntity>()
+            .and_then([&](auto&& state) { return state.query(src).get(entity); })
+            .transform([](auto mapping) { return mapping.id(); });
+    }
+    Entity camera_source() {
+        camera::Camera c;
+        c.computed.target_info = camera::RenderTargetInfo{{640, 480}};
+        return src.spawn(c, transform::GlobalTransform{}).id();
+    }
+    template <class T>
+    const T& read(Entity id) {
+        return dst.entity(id).get<T>().value().get();
+    }
+};
+
+TEST_F(CameraViews, independent_outputs_share_the_camera_peer_and_follow_readiness) {
+    const auto source               = camera_source();
+    auto edit                       = [&] { return src.entity_mut(source).get_mut<camera::Camera>().value(); };
+    edit()->viewport                = camera::Viewport{{4, 8}, {120, 90}};
+    edit()->invert_culling          = true;
+    edit()->computed.clip_from_view = glm::mat4(2.f);
+    src.entity_mut(source).insert(render::view::Hdr{}, render::view::NoIndirectDrawing{}, camera::Exposure::SUNLIGHT);
+    const auto unrouted = src.spawn(transform::GlobalTransform{}).id();
+    frame();
+    ASSERT_TRUE(peer(source));
+    EXPECT_FALSE(peer(unrouted));
+    auto id = *peer(source);
+    EXPECT_FALSE(read<ExtractedCamera>(id).target);
+    EXPECT_EQ(read<ExtractedCamera>(id).physical_target_size, glm::uvec2(640, 480));
+    EXPECT_EQ(read<ExtractedCamera>(id).exposure, camera::Exposure::SUNLIGHT.exposure());
+    EXPECT_TRUE(read<ExtractedCamera>(id).hdr);
+    EXPECT_TRUE(read<ExtractedView>(id).hdr);
+    EXPECT_TRUE(read<ExtractedView>(id).invert_culling);
+    EXPECT_EQ(read<ExtractedView>(id).viewport, glm::uvec4(4, 8, 120, 90));
+    EXPECT_EQ(read<ExtractedView>(id).clip_from_world_or_derived(), glm::mat4(2.f));
+    EXPECT_TRUE(dst.entity(id).contains<render::view::NoIndirectDrawing>());
+    EXPECT_TRUE(dst.entity(id).contains<render::ViewEntities>());
+
+    dst.entity_mut(id).get_mut<ExtractedCamera>().value()->sorted_camera_index_for_target = 12;
+    dst.entity_mut(id).get_mut<ExtractedView>().value()->clip_from_world                  = glm::mat4(3.f);
+    const auto window = src.spawn(window::Window{}, window::PrimaryWindow{}).id();
+    target.extract(main);  // The primary window changed, even though the camera did not.
+    ASSERT_TRUE(read<ExtractedCamera>(id).target);
+    EXPECT_EQ(std::get<window::NormalizedWindowRef>(*read<ExtractedCamera>(id).target).entity(), window);
+    EXPECT_EQ(read<ExtractedCamera>(id).sorted_camera_index_for_target, 12);
+    EXPECT_EQ(read<ExtractedView>(id).clip_from_world_or_derived(), glm::mat4(3.f));
+
+    ASSERT_TRUE(target.run_schedule(render::Render));
+    EXPECT_EQ(read<ExtractedCamera>(id).sorted_camera_index_for_target, 0);
+    const auto camera_tick = dst.entity(id).get_ref<ExtractedCamera>()->last_modified();
+    const auto view_tick   = dst.entity(id).get_ref<ExtractedView>()->last_modified();
+    frame();
+    EXPECT_EQ(dst.entity(id).get_ref<ExtractedCamera>()->last_modified(), camera_tick);
+    EXPECT_EQ(dst.entity(id).get_ref<ExtractedView>()->last_modified(), view_tick);
+    edit()->computed.target_info.reset();
+    edit()->order = 9;
+    frame();
+    EXPECT_NE(read<ExtractedCamera>(id).order, 9);
+    EXPECT_EQ(read<ExtractedView>(id).viewport, glm::uvec4(4, 8, 120, 90));
+    edit()->computed.target_info = camera::RenderTargetInfo{{0, 480}};
+    frame();
+    EXPECT_FALSE(dst.entity(id).contains<ExtractedCamera>());
+    EXPECT_FALSE(dst.entity(id).contains<ExtractedView>());
+    EXPECT_FALSE(dst.entity(id).contains<render::ViewEntities>());
+
+    src.entity_mut(source).remove<render::view::Hdr, render::view::NoIndirectDrawing, camera::Exposure>();
+    edit()->computed.target_info = camera::RenderTargetInfo{{256, 256}};
+    frame();
+    EXPECT_EQ(peer(source), id);
+    EXPECT_EQ(read<ExtractedCamera>(id).order, 9);
+    EXPECT_FALSE(read<ExtractedView>(id).hdr);
+    EXPECT_EQ(read<ExtractedCamera>(id).exposure, camera::Exposure{}.exposure());
+    EXPECT_FALSE(dst.entity(id).contains<render::view::NoIndirectDrawing>());
+    edit()->is_active = false;
+    frame();
+    EXPECT_EQ(peer(source), id);
+    EXPECT_FALSE(dst.entity(id).contains<ExtractedView>());
+    EXPECT_FALSE(dst.entity(id).contains<ExtractedCamera>());
+}
+
+TEST_F(CameraViews, graph_route_follows_its_own_component_even_without_new_dimensions) {
+    enum class Scene { Left, Right };
+    const auto source = camera_source();
+    src.entity_mut(source).insert(render::camera::CameraRenderGraph{Scene::Left});
+    frame();
+    ASSERT_TRUE(peer(source));
+    const auto id = *peer(source);
+    EXPECT_EQ(read<ExtractedCamera>(id).render_graph, render::graph::GraphLabel{Scene::Left});
+
+    src.entity_mut(source).get_mut<camera::Camera>().value()->computed.target_info.reset();
+    src.entity_mut(source).insert(render::camera::CameraRenderGraph{Scene::Right});
+    frame();
+    EXPECT_EQ(read<ExtractedCamera>(id).render_graph, render::graph::GraphLabel{Scene::Right});
+    EXPECT_EQ(read<ExtractedCamera>(id).physical_target_size, glm::uvec2(640, 480));
+
+    src.entity_mut(source).remove<render::camera::CameraRenderGraph>();
+    frame();
+    EXPECT_EQ(peer(source), id);
+    EXPECT_FALSE(read<ExtractedCamera>(id).render_graph);
+}
+
+TEST_F(CameraViews, camera_subsystems_can_query_and_track_the_original_component_types) {
+    using camera::CameraMainTextureUsages;
+    using camera::Frustum;
+    using camera::Projection;
+    const auto source = camera_source();
+    frame();
+    ASSERT_TRUE(peer(source));
+    const auto id = *peer(source);
+    ASSERT_TRUE(dst.entity(id).contains<Frustum>());
+    ASSERT_TRUE(dst.entity(id).contains<CameraMainTextureUsages>());
+    EXPECT_FALSE(dst.entity(id).contains<Projection>());  // A bare Camera does not require one.
+
+    auto projection = Projection::orthographic(camera::OrthographicProjection::default_2d());
+    src.entity_mut(source).insert(projection);
+    auto plane = camera::HalfSpace::from_normal_d({1.f, 0.f, 0.f, 12.f});
+    src.entity_mut(source).get_mut<Frustum>().value()->planes[0] = plane;
+    auto usage = wgpu::TextureUsage::eCopyDst | wgpu::TextureUsage::eRenderAttachment;
+    src.entity_mut(source).get_mut<CameraMainTextureUsages>().value()->usage = usage;
+    frame();
+    auto query =
+        dst.query<Item<const ExtractedView&, const Frustum&, const Projection&, const CameraMainTextureUsages&>>();
+    auto row = query.query(dst).get(id);
+    ASSERT_TRUE(row);
+    EXPECT_EQ(std::get<1>(*row).planes[0], plane);
+    EXPECT_TRUE(std::holds_alternative<camera::OrthographicProjection>(std::get<2>(*row).projection));
+    EXPECT_EQ(std::get<3>(*row).usage, usage);
+
+    const auto frustum_tick = dst.entity(id).get_ref<Frustum>()->last_modified();
+    const auto usage_tick   = dst.entity(id).get_ref<CameraMainTextureUsages>()->last_modified();
+    src.entity_mut(source).insert(Projection::perspective());
+    frame();
+    EXPECT_TRUE(std::holds_alternative<camera::PerspectiveProjection>(read<Projection>(id).projection));
+    EXPECT_EQ(dst.entity(id).get_ref<Frustum>()->last_modified(), frustum_tick);
+    EXPECT_EQ(dst.entity(id).get_ref<CameraMainTextureUsages>()->last_modified(), usage_tick);
+    src.entity_mut(source).remove<Projection>();
+    frame();
+    EXPECT_FALSE(query.query(dst).get(id));
+    EXPECT_TRUE(dst.entity(id).contains<ExtractedView>());
+    EXPECT_TRUE(dst.entity(id).contains<Frustum>());
+    EXPECT_TRUE(dst.entity(id).contains<CameraMainTextureUsages>());
+}
+
+TEST_F(CameraViews, create_gather_bake_use_render_entities_and_layer_changes) {
+    struct Procedural {};
+    const auto left_src = camera_source(), right_src = camera_source();
+    src.entity_mut(right_src).insert(RenderLayers::layer(7));
+    const auto actor  = src.spawn(extract::SyncToWorld{dst.id()}, RenderLayers::layer(7)).id();
+    const auto half_a = dst.spawn(ExtractedCamera{}).id();
+    const auto half_b = dst.spawn(ExtractedView{}).id();
+    Entity procedural = Entity::PLACEHOLDER;
+    target.add_systems(render::Render, into([&](Commands commands) {
+                                           if (procedural == Entity::PLACEHOLDER)
+                                               procedural = commands.spawn(Procedural{}).id();
+                                       }).in_set(render::RenderSystems::Create));
+    std::vector<Entity> seen;
+    target.add_systems(render::Render, into([&](Query<Item<Entity, const render::ViewEntities&>> views,
+                                                Query<Item<Entity, const Procedural&>, render::InView> sources) {
+                                           seen.clear();
+                                           for (auto&& [id, _] : views.iter())
+                                               for (auto&& [e, tag] : sources.iter(id))
+                                                   if (e == procedural) seen.push_back(id);
+                                       }).in_set(render::RenderSystems::Queue));
+    frame();
+    ASSERT_TRUE(peer(left_src));
+    ASSERT_TRUE(peer(right_src));
+    ASSERT_TRUE(peer(actor));
+    const auto left = *peer(left_src), right = *peer(right_src), actor_peer = *peer(actor);
+    EXPECT_EQ(seen, (std::vector<Entity>{left}));
+    EXPECT_FALSE(dst.entity(half_a).contains<render::ViewEntities>());
+    EXPECT_FALSE(dst.entity(half_b).contains<render::ViewEntities>());
+    EXPECT_TRUE(read<render::ViewEntities>(right).contains(actor_peer));
+    EXPECT_FALSE(read<render::InViews>(actor_peer).contains(left));
+    src.entity_mut(actor).remove<RenderLayers>();
+    frame();
+    EXPECT_FALSE(dst.entity(actor_peer).contains<RenderLayers>());
+    EXPECT_TRUE(read<render::InViews>(actor_peer).contains(left));
+    EXPECT_FALSE(read<render::ViewEntities>(right).contains(actor_peer));
+
+    dst.entity_mut(left).insert(render::ViewEntities{});  // One frame of editor overrides.
+    EXPECT_FALSE(read<render::InViews>(procedural).contains(left));
+    frame();
+    EXPECT_EQ(seen, (std::vector<Entity>{left}));
+    EXPECT_TRUE(read<render::InViews>(actor_peer).contains(left));
+    src.entity_mut(right_src).remove<RenderLayers>();
+    frame();
+    EXPECT_TRUE(read<render::InViews>(procedural).contains(right));
+    src.entity_mut(right_src).despawn();
+    frame();
+    EXPECT_FALSE(dst.get_entity(right));
+    EXPECT_FALSE(read<render::InViews>(procedural).contains(right));
+}
+TEST_F(CameraViews, main_camera_systems_publish_bounds_settings_and_sorted_peers) {
+    main.add_plugins(transform::TransformPlugin{}, camera::CameraPlugin{});
+    src.init_resource<assets::Assets<mesh::Mesh>>();
+    const auto a = src.spawn(camera::Camera3d{}, camera::RenderTarget::none({256, 128}), render::camera::MipBias{0.5f},
+                             render::camera::TemporalJitter{{1.f, -1.f}}, camera::MainPassResolutionOverride{{64, 32}})
+                       .id();
+    camera::Camera earlier;
+    earlier.order     = -2;
+    const auto b      = src.spawn(camera::Camera2d{}, earlier, camera::RenderTarget::none({256, 128})).id();
+    const auto bounds = camera::Aabb::from_min_max(glm::vec3(-1), glm::vec3(3));
+    const auto routed = src.spawn(extract::SyncToWorld{dst.id()}, bounds).id();
+    const auto other  = src.spawn(bounds).id();
+    main.update();
+    frame();
+    ASSERT_TRUE(peer(a));
+    ASSERT_TRUE(peer(b));
+    ASSERT_TRUE(peer(routed));
+    const auto id = *peer(a);
+    EXPECT_FALSE(peer(other));
+    ASSERT_TRUE(src.entity(a).contains<camera::Exposure>());
+    EXPECT_TRUE(dst.entity(id).contains<camera::Camera3d>());
+    EXPECT_TRUE(dst.entity(*peer(b)).contains<camera::Camera2d>());
+    EXPECT_EQ(read<ExtractedView>(id).viewport, glm::uvec4(0, 0, 256, 128));
+    EXPECT_EQ(read<ExtractedView>(id).clip_from_view,
+              src.entity(a).get<camera::Projection>()->get().get_clip_from_view());
+    EXPECT_EQ(read<camera::Frustum>(id).planes, src.entity(a).get<camera::Frustum>()->get().planes);
+    EXPECT_EQ(read<render::view::Msaa>(id), render::view::Msaa::Sample4);
+    EXPECT_EQ(read<render::camera::MipBias>(id).bias, 0.5f);
+    EXPECT_EQ(read<render::camera::TemporalJitter>(id).offset, glm::vec2(1, -1));
+    EXPECT_EQ(read<camera::MainPassResolutionOverride>(id).size, glm::uvec2(64, 32));
+    EXPECT_EQ(read<camera::Aabb>(*peer(routed)).center, bounds.center);
+    EXPECT_TRUE(read<render::ViewEntities>(id).contains(*peer(routed)));
+    ASSERT_EQ(dst.resource<render::camera::SortedCameras>().cameras.size(), 2u);
+    EXPECT_EQ(dst.resource<render::camera::SortedCameras>().cameras.front(), *peer(b));
+    EXPECT_EQ(read<ExtractedCamera>(id).sorted_camera_index_for_target, 1u);
+    src.entity_mut(a)
+        .remove<render::camera::MipBias, render::camera::TemporalJitter, camera::MainPassResolutionOverride>();
+    src.entity_mut(routed).remove<camera::Aabb>();
+    frame();
+    EXPECT_FALSE(dst.entity(id).contains<render::camera::MipBias>());
+    EXPECT_FALSE(dst.entity(id).contains<render::camera::TemporalJitter>());
+    EXPECT_FALSE(dst.entity(id).contains<camera::MainPassResolutionOverride>());
+    EXPECT_FALSE(dst.entity(*peer(routed)).contains<camera::Aabb>());
+    EXPECT_TRUE(read<render::ViewEntities>(id).contains(*peer(routed)));
+
+    // Cameras can share a target and still have independent HDR and SDR indices.
+    const auto earlier_peer = *peer(b);
+    src.entity_mut(a).insert(render::view::Hdr{});
+    frame();
+    EXPECT_EQ(read<ExtractedCamera>(id).sorted_camera_index_for_target, 0u);
+    EXPECT_EQ(read<ExtractedCamera>(earlier_peer).sorted_camera_index_for_target, 0u);
+
+    src.entity_mut(a).remove<render::view::Hdr>();
+    src.entity_mut(a).get_mut<camera::Camera>().value()->order = -3;
+    frame();
+    EXPECT_EQ(dst.resource<render::camera::SortedCameras>().cameras, (std::vector<Entity>{id, earlier_peer}));
+    EXPECT_EQ(read<ExtractedCamera>(id).sorted_camera_index_for_target, 0u);
+    EXPECT_EQ(read<ExtractedCamera>(earlier_peer).sorted_camera_index_for_target, 1u);
+}
+
+TEST(CameraRenderPlugin, deferred_extraction_is_published_before_gather_and_bake) {
+    task::IoTaskPool::get_or_init(task::TaskPoolBuilder{}.num_threads(4).build());
+    auto main = app::App::create();
+    main.add_events<window::WindowClosed>();
+    main.add_plugins(time::TimePlugin{}, assets::AssetPlugin{});
+    try {
+        main.add_plugins(render::RenderPlugin{});
+    } catch (const std::runtime_error& e) {
+        if (std::string_view(e.what()) != "Failed to request WebGPU adapter") throw;
+        GTEST_SKIP() << e.what();
+    }
+    auto& target = main.sub_app_mut(render::Render);
+    camera::Camera c;
+    c.computed.target_info = camera::RenderTargetInfo{{320, 200}};
+    const auto source      = main.world_mut().spawn(c, transform::GlobalTransform{}).id();
+    const auto actor       = target.world_mut().spawn().id();
+    std::vector<Entity> baked;
+    target.add_systems(render::Render, into([&](Query<Item<extract::SourceEntity, const ExtractedCamera&,
+                                                           const ExtractedView&, const render::ViewEntities&>> views) {
+                                           for (auto&& [origin, camera, view, members] : views.iter())
+                                               if (members.contains(actor)) baked.push_back(origin.id());
+                                       }).in_set(render::RenderSystems::Queue));
+    main.update();
+    target.extract(main);
+    EXPECT_TRUE(target.schedules().schedule_mut(extract::ExtractSchedule).needs_apply_deferred());
+    target.update();
+    EXPECT_FALSE(target.schedules().schedule_mut(extract::ExtractSchedule).needs_apply_deferred());
+    EXPECT_EQ(baked, (std::vector<Entity>{source}));
+}
+TEST(CameraRenderPlugin, automatically_drives_each_routed_camera_in_order_with_prepared_uniforms) {
+    namespace graph = render::graph;
+    using render::camera::CameraNode;
+    using render::camera::CameraRenderGraph;
+    using render::view::ViewUniformOffset;
+    using render::view::ViewUniforms;
+    enum class Scene { Main, Overlay, Missing, Empty, Throwing };
+    struct Visit {
+        Scene graph;
+        Entity entity;
+        std::uint32_t uniform_offset;
+    };
+    struct Output final : graph::Node {
+        Scene label;
+        std::vector<Visit>& visits;
+
+        Output(Scene label, std::vector<Visit>& visits) : label(label), visits(visits) {}
+
+        STDEXEC::task<std::expected<void, graph::RunError>> run(
+            graph::GraphContext&, graph::RenderContext&, const World& world, std::optional<Entity> view) const override {
+            if (label == Scene::Throwing) throw std::runtime_error("camera output failed");
+            if (!view) co_return std::unexpected(graph::RunError{graph::NodeRunError::MissingView{}});
+            auto offset = world.entity(*view).get<ViewUniformOffset>();
+            EXPECT_TRUE(offset);
+            EXPECT_TRUE(world.resource<ViewUniforms>().buffer);
+            if (offset) visits.push_back({label, *view, offset->get().offset});
+            co_return std::expected<void, graph::RunError>{};
+        }
+    };
+
+    task::IoTaskPool::get_or_init(task::TaskPoolBuilder{}.num_threads(4).build());
+    auto main = app::App::create();
+    main.add_plugins(time::TimePlugin{}, assets::AssetPlugin{});
+    try {
+        main.add_plugins(render::RenderPlugin{});
+    } catch (const std::runtime_error& e) {
+        if (std::string_view(e.what()) != "Failed to request WebGPU adapter") throw;
+        GTEST_SKIP() << e.what();
+    }
+    auto& target = main.sub_app_mut(render::Render);
+    auto& root = target.world_mut().resource_mut<graph::FrameGraph>();
+    std::vector<Visit> visits;
+    for (auto label : {Scene::Main, Scene::Overlay, Scene::Throwing}) {
+        auto child = root.add_sub_graph(label);
+        ASSERT_TRUE(child);
+        ASSERT_TRUE(child->get().add_node<Output>(CameraNode::Output, label, visits));
+    }
+    ASSERT_TRUE(root.add_sub_graph(Scene::Empty));
+    // A child with no local entry point must not fall back to this root node.
+    ASSERT_TRUE(root.add_node<Output>(CameraNode::Output, Scene::Empty, visits));
+    unsigned cleanups = 0;
+    target.add_systems(render::Render, into([&] { ++cleanups; }).in_set(render::RenderSystems::Cleanup));
+
+    auto& source = main.world_mut();
+    auto spawn = [&](std::ptrdiff_t order, std::optional<Scene> route) {
+        camera::Camera camera;
+        camera.order = order;
+        camera.computed.target_info = camera::RenderTargetInfo{{320, 240}};
+        auto row = source.spawn(camera, transform::GlobalTransform{});
+        if (route) row.insert(CameraRenderGraph{*route});
+        return row.id();
+    };
+    const auto last = spawn(4, Scene::Main);
+    spawn(1, std::nullopt);
+    const auto first = spawn(0, Scene::Main);
+    spawn(2, Scene::Missing);
+    spawn(2, Scene::Empty);
+    const auto middle = spawn(3, Scene::Overlay);
+
+    main.update();
+    target.extract(main);
+    ASSERT_TRUE(target.run_schedule(render::Render));
+    ASSERT_EQ(visits.size(), 3u);
+
+    auto peers = source.query<extract::TargetEntity>();
+    auto peer = [&](Entity entity) { return peers.get(source, entity).value().id(); };
+    EXPECT_EQ(visits[0].entity, peer(first));
+    EXPECT_EQ(visits[1].entity, peer(middle));
+    EXPECT_EQ(visits[2].entity, peer(last));
+    EXPECT_EQ(visits[0].graph, Scene::Main);
+    EXPECT_EQ(visits[1].graph, Scene::Overlay);
+    EXPECT_EQ(visits[2].graph, Scene::Main);
+    const auto& world = target.world();
+    const auto alignment = world.resource<wgpu::Limits>().minUniformBufferOffsetAlignment;
+    EXPECT_NE(visits[0].uniform_offset, visits[2].uniform_offset);
+    for (auto visit : visits) {
+        EXPECT_EQ(visit.uniform_offset % alignment, 0u);
+        EXPECT_FALSE(world.entity(visit.entity).contains<ViewUniformOffset>());
+    }
+
+    ASSERT_EQ(cleanups, 1u);
+    source.entity_mut(middle).insert(CameraRenderGraph{Scene::Throwing});
+    visits.clear();
+    main.update();
+    target.extract(main);
+    ASSERT_NO_THROW(target.update());
+    EXPECT_EQ(cleanups, 2u);
+    ASSERT_EQ(visits.size(), 1u);
+    EXPECT_EQ(visits.front().entity, peer(first));
+    EXPECT_FALSE(world.entity(peer(first)).contains<ViewUniformOffset>());
+
+    source.entity_mut(middle).insert(CameraRenderGraph{Scene::Overlay});
+    visits.clear();
+    main.update();
+    target.extract(main);
+    ASSERT_NO_THROW(target.update());
+    EXPECT_EQ(cleanups, 3u);
+    EXPECT_EQ(visits.size(), 3u);
+}
+
+TEST(CameraRenderPlugin, real_manual_and_image_targets_share_resolve_swap_resize_and_withdraw) {
+    task::IoTaskPool::get_or_init(task::TaskPoolBuilder{}.num_threads(4).build());
+    auto main = app::App::create();
+    main.add_plugins(time::TimePlugin{}, assets::AssetPlugin{}, transform::TransformPlugin{}, camera::CameraPlugin{});
+    auto& source = main.world_mut();
+    source.init_resource<assets::Assets<mesh::Mesh>>();
+    try {
+        main.add_plugins(render::RenderPlugin{});
+    } catch (const std::runtime_error& e) {
+        if (std::string_view(e.what()) != "Failed to request WebGPU adapter") throw;
+        GTEST_SKIP() << e.what();
+    }
+    auto& app         = main.sub_app_mut(render::Render);
+    auto& world       = app.world_mut();
+    const auto device = world.resource<wgpu::Device>();
+    const auto& queue = world.resource<wgpu::Queue>();
+    const auto make   = [&](uint32_t width) {
+        return device.createTexture(wgpu::TextureDescriptor{}
+                                        .setSize({width, 24, 1})
+                                        .setFormat(wgpu::TextureFormat::eRGBA8Unorm)
+                                        .setUsage(wgpu::TextureUsage::eRenderAttachment));
+    };
+    camera::ManualTextureViewHandle handle{3};
+    const auto set_manual = [&](uint32_t width) {
+        source.resource_mut<render::texture::ManualTextureViews>()[handle] = {
+            make(width).createView(), {width, 24}, wgpu::TextureFormat::eRGBA8Unorm};
+    };
+    set_manual(48);
+    auto spec = camera::RenderTarget::from_manual_texture_view(handle);
+    camera::Camera upper;
+    upper.order     = 1;
+    upper.viewport  = camera::Viewport{{1, 1}, {12, 12}};
+    camera::Camera lower;
+    lower.clear_color = camera::ClearColorConfig::None{};
+    const auto a    = source.spawn(camera::Camera2d{}, spec, lower).id();
+    const auto b    = source.spawn(camera::Camera2d{}, spec, upper).id();
+    const auto peer = [&](Entity id) {
+        return source.query<extract::TargetEntity>().query(source).get(id).value().id();
+    };
+    const auto frame = [&] {
+        main.update();
+        app.extract(main);
+        app.update();
+    };
+    using T           = render::view::ViewTarget;
+    const auto target = [&](Entity id) -> const T& { return world.entity(peer(id)).get<T>().value().get(); };
+    frame();
+    ASSERT_TRUE(world.entity(peer(a)).contains<T>());
+    ASSERT_TRUE(world.entity(peer(b)).contains<T>());
+    auto old = target(a).main_texture();
+    EXPECT_EQ(old.raw(), target(b).main_texture().raw());
+    EXPECT_EQ(old.getWidth(), 48u);
+    EXPECT_EQ(target(b).color_attachment_sample_count(), 4u);
+    EXPECT_EQ(old.getSampleCount(), 1u);
+    auto lower_attachment = target(a).get_color_attachment();
+    auto main_attachment  = target(b).get_color_attachment();
+    EXPECT_EQ(lower_attachment.loadOp, wgpu::LoadOp::eLoad);
+    EXPECT_EQ(main_attachment.loadOp, wgpu::LoadOp::eClear);
+    EXPECT_EQ(lower_attachment.view.raw(), main_attachment.view.raw());
+    EXPECT_EQ(main_attachment.resolveTarget.raw(), target(a).main_texture_view().raw());
+    EXPECT_NE(main_attachment.view.raw(), main_attachment.resolveTarget.raw());
+    auto output          = target(a).output().color_attachment(glm::vec4(0, 1, 0, 1));
+    EXPECT_EQ(output.loadOp, wgpu::LoadOp::eClear);
+    EXPECT_EQ(target(b).output().color_attachment(glm::vec4(1)).loadOp, wgpu::LoadOp::eLoad);
+    auto encoder = device.createCommandEncoder();
+    encoder.beginRenderPass(wgpu::RenderPassDescriptor{}.setColorAttachments(std::span{&main_attachment, 1})).end();
+    encoder.beginRenderPass(wgpu::RenderPassDescriptor{}.setColorAttachments(std::span{&output, 1})).end();
+    queue.submit(encoder.finish());
+    auto swap = target(b).post_process_write();
+    EXPECT_EQ(swap.source.texture.raw(), old.raw());
+    EXPECT_EQ(swap.destination.texture.raw(), target(a).main_texture().raw());
+    EXPECT_EQ(swap.destination.default_view.raw(), target(b).main_texture_view().raw());
+    EXPECT_EQ(target(b).get_unsampled_color_attachment().loadOp, wgpu::LoadOp::eLoad);
+    frame();
+    EXPECT_EQ(target(a).main_texture().raw(), old.raw());
+    EXPECT_FALSE(target(b).output().was_written());
+    EXPECT_EQ(target(a).output().color_attachment(std::nullopt).loadOp, wgpu::LoadOp::eLoad);
+    EXPECT_TRUE(target(b).output().was_written());
+    EXPECT_EQ(target(b).output().color_attachment(glm::vec4(1)).loadOp, wgpu::LoadOp::eLoad);
+    EXPECT_EQ(target(a).get_color_attachment().loadOp, wgpu::LoadOp::eLoad);
+    EXPECT_EQ(target(b).get_color_attachment().loadOp, wgpu::LoadOp::eClear);
+    set_manual(64);
+    frame();
+    EXPECT_EQ(target(a).main_texture().getWidth(), 64u);
+    EXPECT_NE(target(a).main_texture().raw(), old.raw());
+
+    auto resized_msaa = target(a).get_color_attachment().view;
+    auto resized      = target(a).post_process_write();
+    const camera::ManualTextureViewHandle other{4};
+    auto& manual = source.resource_mut<render::texture::ManualTextureViews>();
+    manual[other] = {make(64).createView(), {64, 24}, wgpu::TextureFormat::eRGBA8Unorm};
+    source.entity_mut(b).insert(camera::RenderTarget::from_manual_texture_view(other));
+    frame();
+    const auto attachment_a = target(a).get_color_attachment();
+    const auto attachment_b = target(b).get_color_attachment();
+    EXPECT_NE(attachment_a.view.raw(), attachment_b.view.raw());
+    EXPECT_NE(attachment_a.resolveTarget.raw(), attachment_b.resolveTarget.raw());
+    EXPECT_NE(target(a).output().view().raw(), target(b).output().view().raw());
+    EXPECT_NE(target(a).post_process_write().destination.texture.raw(),
+              target(b).post_process_write().destination.texture.raw());
+
+    source.resource_mut<render::texture::ManualTextureViews>().erase(handle);
+    frame();
+    EXPECT_FALSE(world.entity(peer(a)).contains<T>());
+    ASSERT_TRUE(world.entity(peer(b)).contains<T>());
+    EXPECT_EQ(target(b).main_texture().raw(), resized.source.texture.raw());
+    EXPECT_EQ(target(b).get_color_attachment().view.raw(), resized_msaa.raw());
+    EXPECT_EQ(target(b).post_process_write().destination.texture.raw(), resized.destination.texture.raw());
+
+    auto image = make(32);
+    source.entity_mut(b).insert(camera::RenderTarget::from_texture(image), render::view::Msaa::Off,
+                                render::view::Hdr{});
+    frame();
+    EXPECT_FALSE(world.entity(peer(a)).contains<T>());
+    ASSERT_TRUE(world.entity(peer(b)).contains<T>());
+    EXPECT_TRUE(target(b).is_hdr());
+    EXPECT_EQ(target(b).main_texture().getWidth(), 32u);
+    EXPECT_EQ(target(b).color_attachment_sample_count(), 1u);
+    EXPECT_EQ(target(b).output().format(), image.getFormat());
+
+    // Losing only one required input must also withdraw the old target.
+    world.entity_mut(peer(b)).remove<ExtractedView>();
+    ASSERT_TRUE(app.run_schedule(render::Render));
+    EXPECT_TRUE(world.entity(peer(b)).contains<ExtractedCamera>());
+    EXPECT_FALSE(world.entity(peer(b)).contains<T>());
+    frame();
+    ASSERT_TRUE(world.entity(peer(b)).contains<T>());
+
+    source.entity_mut(b).get_mut<camera::Camera>().value()->is_active = false;
+    frame();
+    EXPECT_FALSE(world.entity(peer(b)).contains<T>());
+}
+// A real SDL video driver is required. Enable explicitly on a window-capable test host.
+TEST(CameraRenderPlugin, hidden_sdl_window_redirects_resizes_and_presents_native_output) {
+    if (!std::getenv("EPIX_TEST_SDL_PRESENT")) GTEST_SKIP() << "Set EPIX_TEST_SDL_PRESENT=1 on a desktop";
+    std::atomic_uint presented{0};
+    std::atomic_bool checked_redirect{false};
+    std::atomic_bool resized_presented{false};
+    bool redirecting = false;
+    glm::ivec2 redirected_extent{};
+    auto main = app::App::create();
+    window::Window win;
+    win.visible = false;
+    win.size    = {64, 48};
+    win.title   = "F camera test";
+    main.add_plugins(app::TaskPoolPlugin{}, window::WindowPlugin{.primary_window = win}, input::InputPlugin{},
+                     time::TimePlugin{}, sdl3::SDL3Plugin{}, sdl3::SDL3RenderPlugin{}, assets::AssetPlugin{},
+                     transform::TransformPlugin{}, camera::CameraPlugin{});
+    main.world_mut().init_resource<assets::Assets<mesh::Mesh>>();
+    main.world_mut().init_resource<assets::Assets<image::Image>>();
+    main.add_plugins(render::RenderPlugin{});
+    main.world_mut().spawn(camera::Camera2d{});
+    auto& target = main.sub_app_mut(render::Render);
+    target.add_systems(
+        render::Render,
+        into([&](Res<render::window::ExtractedWindows> windows, Res<wgpu::Device> device,
+                 ResMut<render::view::ViewTargetAttachments> outputs) {
+            if (presented.load() != 1 || checked_redirect.load()) return;
+            ASSERT_TRUE(windows->primary);
+            const auto& window = windows->windows.at(*windows->primary);
+            ASSERT_TRUE(window.has_swapchain_texture());
+            redirected_extent  = {window.physical_width, window.physical_height};
+            const auto native_format = window.swapchain_texture.texture.getFormat();
+            EXPECT_EQ(window.swapchain_texture_format, native_format);
+            const auto format  = window.swapchain_texture_view_format;
+            const auto texture = device->createTexture(wgpu::TextureDescriptor{}
+                                                           .setSize({static_cast<uint32_t>(redirected_extent.x),
+                                                                     static_cast<uint32_t>(redirected_extent.y), 1})
+                                                           .setFormat(format)
+                                                           .setUsage(wgpu::TextureUsage::eRenderAttachment));
+            const auto id = camera::NormalizedRenderTarget{epix::window::NormalizedWindowRef{window.entity}}.identity();
+            outputs->attachments.insert_or_assign(id,
+                                                  render::view::OutputColorAttachment{texture.createView(), format});
+            redirecting = true;
+        }).in_set(render::RenderSystems::Create));
+    target.add_systems(
+        render::Render,
+        into([](Query<const render::view::ViewTarget&> targets, Res<wgpu::Device> device, Res<wgpu::Queue> queue) {
+            for (const auto& view : targets.iter()) {
+                const auto color   = view.output().color_attachment(glm::vec4(0, 1, 0, 1));
+                const auto encoder = device->createCommandEncoder();
+                encoder.beginRenderPass(wgpu::RenderPassDescriptor{}.setColorAttachments(std::span{&color, 1})).end();
+                queue->submit(encoder.finish());
+            }
+        }).in_set(render::RenderSystems::Encode));
+    target.add_systems(
+        render::Render,
+        into([&](Res<render::window::ExtractedWindows> windows, Query<const render::view::ViewTarget&> targets) {
+            if (!windows->primary) return;
+            const auto& window = windows->windows.at(*windows->primary);
+            for (const auto& view : targets.iter()) {
+                if (!view.output().was_written()) continue;
+                if (redirecting) {
+                    EXPECT_TRUE(window.has_swapchain_texture());
+                    EXPECT_NE(window.swapchain_texture_view.raw(), view.output().view().raw());
+                    checked_redirect.store(true);
+                    redirecting = false;
+                } else if (!window.needs_initial_present && !window.has_swapchain_texture()) {
+                    ++presented;
+                    if (checked_redirect.load() &&
+                        glm::ivec2(window.physical_width, window.physical_height) != redirected_extent) {
+                        EXPECT_EQ(view.main_texture().getWidth(), static_cast<unsigned>(window.physical_width));
+                        EXPECT_EQ(view.main_texture().getHeight(), static_cast<unsigned>(window.physical_height));
+                        resized_presented.store(true);
+                    }
+                }
+            }
+        }).after(render::RenderSystems::Cleanup));
+    unsigned frames       = 0;
+    bool requested_resize = false;
+    main.add_systems(app::Update, into([&](Query<Mut<window::Window>, With<window::PrimaryWindow>> windows,
+                                           EventWriter<app::AppExit> exit) {
+                         if (!requested_resize && checked_redirect.load()) {
+                             for (auto window : windows.iter()) {
+                                 const auto [width, height] = window.get().size;
+                                 window->size               = {width + 128, height + 96};
+                             }
+                             requested_resize = true;
+                         }
+                         if (++frames == 80 || resized_presented.load()) exit.write(app::AppExit{});
+                     }));
+    main.run();
+    EXPECT_GE(presented.load(), 2u);
+    EXPECT_TRUE(checked_redirect.load());
+    EXPECT_TRUE(resized_presented.load());
+}
+}  // namespace

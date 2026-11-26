@@ -19,6 +19,7 @@
 #include <utility>
 #include <variant>
 #include <vector>
+#include <webgpu/webgpu.hpp>
 #endif
 
 namespace epix::render {
@@ -140,9 +141,19 @@ EPIX_EXPORT [[nodiscard]] EPIX_API std::string to_string(const RunError& error);
 /** Render-frame services borrowed by all nodes in an evaluation. CPU evaluation does not submit. */
 EPIX_EXPORT class EPIX_API RenderContext {
    public:
-    RenderContext() noexcept                       = default;
     RenderContext(const RenderContext&)            = delete;
     RenderContext& operator=(const RenderContext&) = delete;
+
+    /** Lazily creates the shared encoder using the Render world's device. */
+    const wgpu::CommandEncoder& command_encoder();
+
+   private:
+    friend struct detail::Evaluation;
+    friend class RunnerContext;
+
+    explicit RenderContext(const ecs::World& world) noexcept : world_(world) {}
+    const ecs::World& world_;
+    wgpu::CommandEncoder encoder_;
 };
 
 /** prepare may update ECS queries. run receives a read-only World and can demand other nodes. */
@@ -276,15 +287,15 @@ EPIX_EXPORT class EPIX_API FrameGraph {
     std::unique_ptr<Impl> impl_;
 };
 
-/** Owns a single evaluation on the calling thread. In Render, create this in VisitGraph after
+/** Owns a single evaluation on the calling thread. In Render, create this in Encode after
  * the schedule prepares the nodes. Its scopes borrow the evaluation and must not outlive it.
- * The graph, render context and World must outlive the runner. Keep topology and World stable
+ * The graph and World must outlive the runner. Keep topology and World stable
  * for the runner's lifetime. */
 EPIX_EXPORT class EPIX_API RunnerContext {
    public:
-    RunnerContext(const FrameGraph&, RenderContext&, const ecs::World&);
-    RunnerContext(const FrameGraph&&, RenderContext&, const ecs::World&) = delete;
-    RunnerContext(const FrameGraph&, RenderContext&, const ecs::World&&) = delete;
+    RunnerContext(const FrameGraph&, const ecs::World&);
+    RunnerContext(const FrameGraph&&, const ecs::World&) = delete;
+    RunnerContext(const FrameGraph&, const ecs::World&&) = delete;
     ~RunnerContext();
     RunnerContext(const RunnerContext&)            = delete;
     RunnerContext& operator=(const RunnerContext&) = delete;
@@ -312,6 +323,8 @@ EPIX_EXPORT class EPIX_API RunnerContext {
     [[nodiscard]] Scope subgraph(GraphLabel, std::optional<ecs::Entity> view) &;
     [[nodiscard]] std::expected<void, RunError> run_node(NodeLabel);
     [[nodiscard]] std::expected<SlotValue, RunError> get_slot(NodeLabel, std::string slot);
+    /** Finish recorded work without submitting. Empty when no node requested an encoder. */
+    [[nodiscard]] wgpu::CommandBuffer finish_commands();
 
    private:
     std::unique_ptr<detail::Evaluation> eval_;

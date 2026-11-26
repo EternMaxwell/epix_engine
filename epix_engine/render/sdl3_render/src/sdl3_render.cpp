@@ -15,7 +15,7 @@
 #endif
 
 #if WGPU_TARGET == WGPU_TARGET_MACOS
-#include <Foundation/Foundation.h>
+#include <AppKit/AppKit.h>
 #include <QuartzCore/CAMetalLayer.h>
 #endif
 #include <SDL3/SDL.h>
@@ -24,11 +24,12 @@
 
 #include <epix/ecs.hpp>
 #include <epix/render.hpp>
+#include <epix/render/window.hpp>
 #include <epix/sdl3/core.hpp>
 #include <epix/sdl3/render.hpp>
 #include <epix/window.hpp>
 
-WGPUSurface sdl3GetWGPUSurfaceRaw(WGPUInstance instance, SDL_Window* window) {
+wgpu::Surface epix::sdl3::render::get_wgpu_surface(const wgpu::Instance& instance, SDL_Window* window) {
 #if WGPU_TARGET == WGPU_TARGET_MACOS
     {
         SDL_PropertiesID properties = SDL_GetWindowProperties(window);
@@ -50,14 +51,14 @@ WGPUSurface sdl3GetWGPUSurfaceRaw(WGPUInstance instance, SDL_Window* window) {
         surfaceDescriptor.nextInChain = &fromMetalLayer.chain;
         surfaceDescriptor.label       = {NULL, WGPU_STRLEN};
 
-        return wgpuInstanceCreateSurface(instance, &surfaceDescriptor);
+        return instance.createSurface(wgpu::SurfaceDescriptor(surfaceDescriptor));
     }
 #elif WGPU_TARGET == WGPU_TARGET_LINUX
     {
         SDL_PropertiesID properties = SDL_GetWindowProperties(window);
         if (SDL_strcmp(SDL_GetCurrentVideoDriver(), "x11") == 0) {
-            Display* x11_display = (Display*)SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
-            Uint64 x11_window    = (Uint64)SDL_GetNumberProperty(properties, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
+            void* x11_display = SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
+            Uint64 x11_window = (Uint64)SDL_GetNumberProperty(properties, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
             if (x11_display == nullptr || x11_window == 0) {
                 throw std::runtime_error("SDL3 selected X11, but no X11 display/window handle is available");
             }
@@ -72,11 +73,13 @@ WGPUSurface sdl3GetWGPUSurfaceRaw(WGPUInstance instance, SDL_Window* window) {
             surfaceDescriptor.nextInChain = &fromXlibWindow.chain;
             surfaceDescriptor.label       = {NULL, WGPU_STRLEN};
 
-            return wgpuInstanceCreateSurface(instance, &surfaceDescriptor);
+            return instance.createSurface(wgpu::SurfaceDescriptor(surfaceDescriptor));
         }
         if (SDL_strcmp(SDL_GetCurrentVideoDriver(), "wayland") == 0) {
-            void* wayland_display = SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr);
-            void* wayland_surface = SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr);
+            void* wayland_display =
+                SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr);
+            void* wayland_surface =
+                SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr);
             if (wayland_display == nullptr || wayland_surface == nullptr) {
                 throw std::runtime_error("SDL3 selected Wayland, but no Wayland display/surface handle is available");
             }
@@ -91,7 +94,7 @@ WGPUSurface sdl3GetWGPUSurfaceRaw(WGPUInstance instance, SDL_Window* window) {
             surfaceDescriptor.nextInChain = &fromWaylandSurface.chain;
             surfaceDescriptor.label       = {NULL, WGPU_STRLEN};
 
-            return wgpuInstanceCreateSurface(instance, &surfaceDescriptor);
+            return instance.createSurface(wgpu::SurfaceDescriptor(surfaceDescriptor));
         }
         throw std::runtime_error("SDL3 selected an unsupported Linux platform for WebGPU surface creation");
     }
@@ -117,7 +120,7 @@ WGPUSurface sdl3GetWGPUSurfaceRaw(WGPUInstance instance, SDL_Window* window) {
         surfaceDescriptor.nextInChain = &fromWindowsHWND.chain;
         surfaceDescriptor.label       = {NULL, WGPU_STRLEN};
 
-        return wgpuInstanceCreateSurface(instance, &surfaceDescriptor);
+        return instance.createSurface(wgpu::SurfaceDescriptor(surfaceDescriptor));
     }
 #elif WGPU_TARGET == WGPU_TARGET_EMSCRIPTEN
     {
@@ -130,20 +133,11 @@ WGPUSurface sdl3GetWGPUSurfaceRaw(WGPUInstance instance, SDL_Window* window) {
         surfaceDescriptor.nextInChain = &fromCanvasHTMLSelector.chain;
         surfaceDescriptor.label       = {NULL, WGPU_STRLEN};
 
-        return wgpuInstanceCreateSurface(instance, &surfaceDescriptor);
+        return instance.createSurface(wgpu::SurfaceDescriptor(surfaceDescriptor));
     }
 #else
 #error "Unsupported WGPU_TARGET"
 #endif
-}
-
-wgpu::Surface sdl3GetWGPUSurface(const wgpu::Instance& instance, SDL_Window* window) {
-    auto res = sdl3GetWGPUSurfaceRaw(instance, window);
-    return std::move(*reinterpret_cast<wgpu::Surface*>(&res));
-}
-
-wgpu::Surface epix::sdl3::render::get_wgpu_surface(const wgpu::Instance& instance, SDL_Window* window) {
-    return sdl3GetWGPUSurface(instance, window);
 }
 
 using namespace epix::ecs;
@@ -154,16 +148,15 @@ using epix::render::window::SurfaceCreation;
 void epix::sdl3::render::SDL3RenderPlugin::attach(App& app) {
     spdlog::debug("[sdl3.render] Attaching SDL3RenderPlugin.");
     auto system = make_system_unique(
-        [](Commands commands, Query<Item<Entity>, Filter<With<epix::window::Window>, Without<SurfaceCreation>>> windows,
-           ResMut<SDL3windows> sdl_windows) {
-            for (auto&& [id] : windows.iter()) {
+        [](Commands commands, Query<Entity, Filter<With<epix::window::Window>, Without<SurfaceCreation>>> windows,
+           Res<SDL3windows> sdl_windows) {
+            for (auto id : windows.iter()) {
                 auto it = sdl_windows->find(id);
                 if (it == sdl_windows->end()) continue;
                 SDL_Window* sdl_window = it->second;
                 if (!sdl_window) continue;
-                commands.entity(id).insert(SurfaceCreation([sdl_window](const wgpu::Instance& instance) {
-                    return sdl3GetWGPUSurface(instance, sdl_window);
-                }));
+                commands.entity(id).insert(SurfaceCreation(
+                    [sdl_window](const wgpu::Instance& instance) { return get_wgpu_surface(instance, sdl_window); }));
             }
         });
     auto res = app.runner_scope([system = std::move(system)](SDL3Runner& runner) mutable {

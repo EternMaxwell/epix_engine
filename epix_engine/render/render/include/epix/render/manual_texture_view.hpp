@@ -15,7 +15,7 @@ namespace epix::render::texture {
  * @brief A manually managed texture view for use as a render target (Bevy
  * ManualTextureView).
  */
-struct ManualTextureView {
+EPIX_EXPORT struct ManualTextureView {
     /** @brief The texture view to render into. */
     wgpu::TextureView texture_view;
     /** @brief Size of the texture in pixels. */
@@ -38,7 +38,7 @@ struct ManualTextureView {
  * @brief Resource storing manually managed texture views keyed by handle
  * (Bevy ManualTextureViews).
  */
-struct ManualTextureViews : std::unordered_map<::epix::camera::ManualTextureViewHandle, ManualTextureView> {
+EPIX_EXPORT struct ManualTextureViews : std::unordered_map<::epix::camera::ManualTextureViewHandle, ManualTextureView> {
     using std::unordered_map<::epix::camera::ManualTextureViewHandle, ManualTextureView>::unordered_map;
 };
 

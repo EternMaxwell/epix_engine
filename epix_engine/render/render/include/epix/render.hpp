@@ -18,12 +18,17 @@
 #endif
 #include <epix/render/assets.hpp>
 #include <epix/render/frame_graph.hpp>
+#include <epix/render/manual_texture_view.hpp>
 #include <epix/render/pipeline_server.hpp>
 #include <epix/render/retained_render_entity.hpp>
 #include <epix/render/schedule.hpp>
 #include <epix/render/shader_arguments.hpp>
 #include <epix/render/specialized_pipeline.hpp>
 #include <epix/render/specializer.hpp>
+#include <epix/render/texture_cache.hpp>
+#include <epix/render/view.hpp>
+#include <epix/render/view_target.hpp>
+#include <epix/render/views.hpp>
 
 namespace epix::render {
 /**
@@ -390,6 +395,9 @@ EPIX_EXPORT struct EPIX_API RenderPlugin {
     /** @brief When true, compile queued pipelines on the render thread rather
      * than the background task pool. Defaults to asynchronous compilation. */
     bool synchronous_pipeline_compilation = false;
+    /** @brief Install camera extraction, view targets, and window presentation.
+     * Disable for hosts that use the renderer only for compute or their own offscreen graph. */
+    bool camera_views = true;
     void attach(app::App&);
     void detach(app::App&) noexcept;
 };

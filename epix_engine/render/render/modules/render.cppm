@@ -3,6 +3,8 @@ module;
 #ifndef EPIX_IMPORT_STD
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <tuple>
 #include <compare>
 #include <concepts>
 #include <cstddef>
@@ -42,10 +44,14 @@ import std;
 import epix.ecs;
 import epix.app;
 import epix.extract;
+import epix.camera;
+import epix.transform;
+import epix.window;
 import epix.assets;
 import epix.shader;
 import BS.thread_pool;
 import webgpu;
 extern "C++" {
 #include <epix/render.hpp>
+#include <epix/render/window.hpp>
 }

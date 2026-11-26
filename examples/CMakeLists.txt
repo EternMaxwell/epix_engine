@@ -1,5 +1,6 @@
 epix_add_examples(task)
 epix_add_examples(window_sdl3 SOURCE_DIR window/sdl3)
+epix_add_examples(render_f)
 # Disabled legacy / pending example groups:
 # epix_add_examples(ext)
 # epix_add_examples(grid)
