@@ -12,7 +12,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 #include <variant>
 #include <vector>
 
@@ -63,7 +62,7 @@ void visit(app::App& target, TestNode endpoint, std::vector<fg::RunError>* error
                                        else
                                            ADD_FAILURE() << fg::to_string(done.error());
                                    }
-                               }).in_set(DeclareSystems::VisitGraph));
+                               }).in_set(RenderSystems::Encode));
 }
 struct TwoFrames final : app::AppRunner {
     unsigned remaining = 2;
@@ -108,13 +107,14 @@ struct PublishedDrawerData {
 
 struct OrderingProbeState {
     std::vector<std::string> stages;
-    bool p1_pending_in_edit     = false;
-    bool p1_ready_in_known      = false;
-    bool p1_ready_in_node       = false;
-    bool p2_pending_in_allocate = false;
-    bool p2_ready_frame2_known  = false;
-    int seen_binding_version    = -1;
-    int seen_draw_count         = -1;
+    bool p1_pending_in_queue     = false;
+    bool p1_ready_in_prepare     = false;
+    bool p1_ready_in_node        = false;
+    bool p2_pending_in_cleanup   = false;
+    bool p2_ready_frame2_prepare = false;
+    int prepared_draw_count      = -1;
+    int seen_binding_version     = -1;
+    int seen_draw_count          = -1;
     std::optional<CachedComputePipelineId> p1;
     std::optional<CachedComputePipelineId> p2;
 };
@@ -123,11 +123,17 @@ struct OrderingProbeNode final : fg::Node {
     OrderingProbeState& state;
     explicit OrderingProbeNode(OrderingProbeState& s) : state(s) {}
 
+    void prepare(ecs::World& world) override {
+        if (const auto drawers = world.get_resource<PublishedDrawerData>()) {
+            state.prepared_draw_count = drawers->get().draw_count;
+        }
+    }
+
     STDEXEC::task<std::expected<void, fg::RunError>> run(fg::GraphContext&,
                                                          fg::RenderContext&,
                                                          const ecs::World& world,
                                                          std::optional<ecs::Entity> view) const override {
-        state.stages.emplace_back("visit_graph");
+        state.stages.emplace_back("encode");
 
         if (const auto bindings = world.get_resource<PublishedBindingData>()) {
             state.seen_binding_version = bindings->get().binding_version;
@@ -188,9 +194,6 @@ struct ControlledNode final : fg::Node {
     }
 };
 
-static_assert(std::is_enum_v<DeclareSystems>);
-static_assert(!std::same_as<DeclareSystems, RenderSystems>);
-
 struct ExtractedProbe {
     int value;
 };
@@ -223,7 +226,7 @@ struct epix::ecs::sparse_component<SparseScratch> : std::true_type {};
 
 TEST(render_plugin_graph, b01_two_frame_host_runs_retained_root_node_via_render_plugin) {
     CounterState state;
-    std::vector<unsigned> runs_seen_in_encode;
+    std::vector<unsigned> runs_seen_in_cleanup;
     unsigned graph_add_events    = 0;
     unsigned graph_remove_events = 0;
 
@@ -237,7 +240,7 @@ TEST(render_plugin_graph, b01_two_frame_host_runs_retained_root_node_via_render_
                                        const auto owner = w.resource_entity<fg::FrameGraph>();
                                        ASSERT_TRUE(owner);
                                        w.entity_mut(*owner).insert(PreparedGraphRow{});
-                                   }).in_set(RenderSystems::Edit));
+                                   }).in_set(RenderSystems::Queue));
     visit(render_app, TestNode::Counter);
     ASSERT_TRUE(render_app.world().get_resource<fg::FrameGraph>().has_value());
     render_app.world_mut()
@@ -252,7 +255,7 @@ TEST(render_plugin_graph, b01_two_frame_host_runs_retained_root_node_via_render_
         ASSERT_TRUE(reg.has_value());
     }
     render_app.add_systems(
-        Render, ecs::into([&]() { runs_seen_in_encode.push_back(state.run_calls); }).in_set(RenderSystems::Encode));
+        Render, ecs::into([&]() { runs_seen_in_cleanup.push_back(state.run_calls); }).in_set(RenderSystems::Cleanup));
 
     main.set_runner(std::make_unique<TwoFrames>());
     main.run();
@@ -261,13 +264,13 @@ TEST(render_plugin_graph, b01_two_frame_host_runs_retained_root_node_via_render_
     EXPECT_EQ(state.run_calls, 2u);
     EXPECT_EQ(state.observed_views, (std::vector<std::optional<ecs::Entity>>{std::nullopt, std::nullopt}));
     EXPECT_EQ(state.observed_counters, (std::vector<unsigned>{1u, 2u}));
-    EXPECT_EQ(runs_seen_in_encode, (std::vector<unsigned>{1u, 2u}));
+    EXPECT_EQ(runs_seen_in_cleanup, (std::vector<unsigned>{1u, 2u}));
     EXPECT_EQ(graph_add_events, 0u);
     EXPECT_EQ(graph_remove_events, 0u);
     EXPECT_TRUE(render_app.world().get_resource<fg::FrameGraph>().has_value());
 }
 
-TEST(render_plugin_graph, declare_systems_ordering_pipeline_relocation_and_earlier_published_data) {
+TEST(render_plugin_graph, queue_prepare_encode_apply_commands_and_publish_pipelines_in_order) {
     OrderingProbeState state;
     unsigned render_frame = 0;
 
@@ -289,77 +292,72 @@ TEST(render_plugin_graph, declare_systems_ordering_pipeline_relocation_and_earli
             Render, ecs::into([&](ecs::Res<PipelineServer> server) {
                         ++render_frame;
                         state.stages.clear();
-                        state.stages.emplace_back("edit");
+                        state.stages.emplace_back("queue");
                         if (render_frame == 1u) {
                             state.p1 = server->queue_compute_pipeline({.label         = "probe-p1",
                                                                        .layout_policy = PipelineLayoutPolicy::Reflected,
                                                                        .shader        = shader_handle,
                                                                        .entry_point   = "main"});
                             auto res = server->get_compute_pipeline(*state.p1);
-                            state.p1_pending_in_edit =
+                            state.p1_pending_in_queue =
                                 !res.has_value() && std::holds_alternative<GetPipelineNotReady>(res.error());
                         }
-                    }).in_set(RenderSystems::Edit))
-        .add_systems(Render, ecs::into([&](ecs::Commands commands, ecs::Res<PipelineServer> server) {
-                                 state.stages.emplace_back("known_bindings");
-                                 commands.insert_resource(
-                                     PublishedBindingData{.binding_version = static_cast<int>(render_frame * 10u)});
-                                 if (render_frame == 1u && state.p1) {
-                                     state.p1_ready_in_known = server->get_compute_pipeline(*state.p1).has_value();
-                                 }
-                                 if (render_frame == 2u && state.p2) {
-                                     state.p2_ready_frame2_known = server->get_compute_pipeline(*state.p2).has_value();
-                                 }
-                             }).in_set(DeclareSystems::KnownBindings))
-        .add_systems(Render, ecs::into([&](ecs::Commands commands) {
-                                 state.stages.emplace_back("refresh_drawers");
-                                 commands.insert_resource(
-                                     PublishedDrawerData{.draw_count = static_cast<int>(render_frame + 5u)});
-                             }).in_set(DeclareSystems::RefreshDrawers))
+                    }).in_set(RenderSystems::Queue))
+        .add_systems(
+            Render,
+            ecs::into(
+                [&](ecs::Commands commands, ecs::Res<PipelineServer> server) {
+                    state.stages.emplace_back("known_bindings");
+                    commands.insert_resource(
+                        PublishedBindingData{.binding_version = static_cast<int>(render_frame * 10u)});
+                    if (render_frame == 1u && state.p1) {
+                        state.p1_ready_in_prepare = server->get_compute_pipeline(*state.p1).has_value();
+                    }
+                    if (render_frame == 2u && state.p2) {
+                        state.p2_ready_frame2_prepare = server->get_compute_pipeline(*state.p2).has_value();
+                    }
+                },
+                [&](ecs::Commands commands) {
+                    state.stages.emplace_back("refresh_drawers");
+                    commands.insert_resource(PublishedDrawerData{.draw_count = static_cast<int>(render_frame + 5u)});
+                })
+                .chain()
+                .in_set(RenderSystems::Prepare))
         .add_systems(
             Render, ecs::into([&](ecs::Res<PipelineServer> server) {
-                        state.stages.emplace_back("after_visit");
+                        state.stages.emplace_back("cleanup");
                         if (render_frame == 1u) {
                             state.p2 = server->queue_compute_pipeline({.label         = "probe-p2",
                                                                        .layout_policy = PipelineLayoutPolicy::Reflected,
                                                                        .shader        = shader_handle,
                                                                        .entry_point   = "main"});
+                            const auto res = server->get_compute_pipeline(*state.p2);
+                            state.p2_pending_in_cleanup =
+                                !res.has_value() && std::holds_alternative<GetPipelineNotReady>(res.error());
                         }
-                    })
-                        .in_set(RenderSystems::Declare)
-                        .after(DeclareSystems::VisitGraph))
-        .add_systems(Render, ecs::into([&](ecs::Res<PipelineServer> server) {
-                                 state.stages.emplace_back("allocate");
-                                 if (render_frame == 1u && state.p2) {
-                                     auto res = server->get_compute_pipeline(*state.p2);
-                                     state.p2_pending_in_allocate =
-                                         !res.has_value() && std::holds_alternative<GetPipelineNotReady>(res.error());
-                                 }
-                             }).in_set(RenderSystems::Allocate))
-        .add_systems(Render, ecs::into([&]() { state.stages.emplace_back("cleanup"); }).in_set(RenderSystems::Cleanup));
+                    }).in_set(RenderSystems::Cleanup));
 
-    // Frame 1: P1 queued in Edit compiles in InstallPipelines before KnownBindings/VisitGraph; P2 queued after
-    // VisitGraph stays pending through Allocate.
+    // A queued pipeline is available in Prepare and Encode. Queuing after Encode leaves it pending.
     main.update();
     render_app.extract(main);
     render_app.update();
 
-    EXPECT_EQ(state.stages, (std::vector<std::string>{"edit", "known_bindings", "refresh_drawers", "visit_graph",
-                                                      "after_visit", "allocate", "cleanup"}));
-    EXPECT_TRUE(state.p1_pending_in_edit);
-    EXPECT_TRUE(state.p1_ready_in_known);
+    EXPECT_EQ(state.stages, (std::vector<std::string>{"queue", "known_bindings", "refresh_drawers", "encode", "cleanup"}));
+    EXPECT_TRUE(state.p1_pending_in_queue);
+    EXPECT_TRUE(state.p1_ready_in_prepare);
     EXPECT_TRUE(state.p1_ready_in_node);
-    EXPECT_TRUE(state.p2_pending_in_allocate);
+    EXPECT_TRUE(state.p2_pending_in_cleanup);
+    EXPECT_EQ(state.prepared_draw_count, 6);
     EXPECT_EQ(state.seen_binding_version, 10);
     EXPECT_EQ(state.seen_draw_count, 6);
 
-    // Frame 2: P2 is compiled in Frame 2's InstallPipelines before KnownBindings, and published data refreshes for
-    // VisitGraph.
+    // The next frame processes P2 and refreshes the data used by graph nodes.
     main.update();
     render_app.extract(main);
     render_app.update();
 
-    EXPECT_TRUE(state.p2_ready_frame2_known);
+    EXPECT_TRUE(state.p2_ready_frame2_prepare);
+    EXPECT_EQ(state.prepared_draw_count, 7);
     EXPECT_EQ(state.seen_binding_version, 20);
     EXPECT_EQ(state.seen_draw_count, 7);
 }
@@ -463,7 +461,7 @@ TEST(render_plugin_graph, cpp_exception_from_node_leaves_the_root_installed) {
                                             fg::NodeLifetime::Transient));
                     ASSERT_TRUE(g->add_edge(TestNode::Lead, TestNode::Counter));
                     ASSERT_TRUE(g->add_edge(TestNode::Counter, TestNode::Tail));
-                }).in_set(RenderSystems::Edit));
+                }).in_set(RenderSystems::Queue));
     state.throw_lead_run = true;
     main.update();
     render_app.extract(main);
@@ -523,14 +521,14 @@ TEST(render_plugin_graph, prepare_refreshes_manual_query_in_an_unvisited_subgrap
 
     render_app.add_systems(Render, ecs::into([&](ecs::World& world) {
                                if (++frame == 2) entity = world.spawn(Row{42}).id();
-                           }).in_set(RenderSystems::Edit));
+                           }).in_set(RenderSystems::Queue));
     render_app.add_systems(Render, ecs::into([&](const ecs::World& world) {
                                if (frame != 2) return;
                                fg::RenderContext render;
                                fg::RunnerContext runner{world.resource<fg::FrameGraph>(), render, world};
                                auto done = runner.subgraph(TestGraph::View, {}).run_node(TestNode::Counter);
                                ASSERT_TRUE(done) << fg::to_string(done.error());
-                           }).in_set(DeclareSystems::VisitGraph));
+                           }).in_set(RenderSystems::Encode));
 
     for (unsigned i = 0; i < 2; ++i) {
         app->update();
@@ -566,7 +564,7 @@ TEST(render_plugin_graph, cleanup_retires_transient_nodes_and_preserves_retained
                                fg::RunnerContext runner{world.resource<fg::FrameGraph>(), render, world};
                                auto done = runner.subgraph(TestGraph::View, {}).run_node(TestNode::Tail);
                                ASSERT_TRUE(done) << fg::to_string(done.error());
-                           }).in_set(DeclareSystems::VisitGraph));
+                           }).in_set(RenderSystems::Encode));
 
     const auto step = [&] {
         app->update();
@@ -639,7 +637,7 @@ TEST(render_plugin_graph, retained_layout_preserves_extracted_peers_and_resource
                                    row.remove<PersistentValue, RemovedValue>();
                                    row.insert(RetainedRenderEntity{}, PersistentValue{static_cast<int>(frames + 1)},
                                               ScratchValue{});
-                               }).in_set(RenderSystems::Bake));
+                               }).in_set(RenderSystems::Queue));
     target.add_systems(Render, into([&](Commands commands) {
                                    cleanup_spawn = commands.spawn(ScratchValue{}).id();
                                    commands.entity(retained).insert(SparseScratch{});
@@ -753,7 +751,7 @@ TEST(render_plugin_graph, late_mark_and_reused_index_do_not_inherit_retained_lay
                                    w.entity_mut(replaced).despawn();
                                    replacement = w.spawn(RetainedRenderEntity{}, PersistentValue{2}).id();
                                    w.entity_mut(late).insert(RetainedRenderEntity{});
-                               }).in_set(RenderSystems::Bake));
+                               }).in_set(RenderSystems::Queue));
     target.add_systems(Render, into([&](Commands commands) {
                                    if (frames == 1) commands.entity(late).insert(PersistentValue{3});
                                }).in_set(RenderSystems::Gather));

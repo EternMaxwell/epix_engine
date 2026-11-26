@@ -425,23 +425,23 @@ TEST(pipeline_reflection, schedule_processes_queued_pipeline_before_encode) {
     auto& app = *app_opt;
     auto handle = app.resource_mut<assets::Assets<shader::Shader>>().add(compute_shader(1, "out_buf", 0));
 
-    std::optional<CachedComputePipelineId> queued_in_declare;
+    std::optional<CachedComputePipelineId> pipeline_id;
     bool ready_in_encode = false;
 
     auto& render_app = app.sub_app_mut(Render);
     render_app
-        .add_systems(Render, ecs::into([handle, &queued_in_declare](ecs::Res<PipelineServer> server) {
-                         if (!queued_in_declare) {
-                             queued_in_declare = server->queue_compute_pipeline({
+        .add_systems(Render, ecs::into([handle, &pipeline_id](ecs::Res<PipelineServer> server) {
+                         if (!pipeline_id) {
+                             pipeline_id = server->queue_compute_pipeline({
                                  .label         = "same frame pipeline",
                                  .layout_policy = PipelineLayoutPolicy::Reflected,
                                  .shader        = handle,
                                  .entry_point   = "write_output",
                              });
                          }
-                     }).in_set(RenderSystems::Declare))
-        .add_systems(Render, ecs::into([&queued_in_declare, &ready_in_encode](ecs::Res<PipelineServer> server) {
-                         if (queued_in_declare && server->get_compute_pipeline(*queued_in_declare)) {
+                     }).in_set(RenderSystems::Queue))
+        .add_systems(Render, ecs::into([&pipeline_id, &ready_in_encode](ecs::Res<PipelineServer> server) {
+                         if (pipeline_id && server->get_compute_pipeline(*pipeline_id)) {
                              ready_in_encode = true;
                          }
                      }).in_set(RenderSystems::Encode));

@@ -13,30 +13,17 @@ struct EPIX_API RenderT {
  * to the render sub-app and its schedule. */
 EPIX_EXPORT inline constexpr RenderT Render;
 
-// Independent subsystems publish ordinary components/resources in these sets.
+/** @brief Ordered stages of the Render schedule. Use ordinary system ordering
+ * for dependencies within a stage. */
 EPIX_EXPORT enum class RenderSystems {
-    ApplyExtractCommands,
-    Begin,
-    PrepareAssets,
-    Create,
-    Gather,
-    CaptureRetained,
-    Bake,
-    Edit,
-    Declare,
-    Allocate,
-    Prepare,
-    Encode,
-    Cleanup,
-    PostCleanup,
-};
-
-/** @brief Ordered sub-sets inside `RenderSystems::Declare`. */
-EPIX_EXPORT enum class DeclareSystems {
-    InstallPipelines,
-    KnownBindings,
-    RefreshDrawers,
-    VisitGraph,
+    Begin,          ///< Reset frame state; deferred Extract commands have already applied.
+    PrepareAssets,  ///< Prepare device assets before subsystems create render work.
+    Create,         ///< Create or update inputs to view gathering.
+    Gather,         ///< Gather view membership and install component types that must survive the frame.
+    Queue,          ///< Build, sort and publish render work; queue pipelines and edit the graph.
+    Prepare,        ///< Prepare GPU data and bindings; queued pipelines have been processed.
+    Encode,         ///< Request graph outputs or record custom work; graph nodes have been prepared.
+    Cleanup,        ///< Finish frame work while temporary entities are still available.
 };
 
 }  // namespace epix::render

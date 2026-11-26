@@ -669,7 +669,7 @@ void RenderPlugin::attach(App& app) {
         render_app.world_mut().insert_resource(PipelineServer(device.clone(), synchronous_pipeline_compilation));
 
         auto begin_graph_frame = [](ResMut<FrameExecution> frame, ResMut<graph::FrameGraph> graph) {
-            // If the previous schedule skipped Cleanup, retire its transient nodes before Edit reuses labels.
+            // If the previous schedule skipped Cleanup, retire its transient nodes before Queue reuses labels.
             if (frame->needs_retirement) graph->clear_transient_nodes();
             frame->needs_retirement = true;
         };
@@ -685,16 +685,16 @@ void RenderPlugin::attach(App& app) {
             .add_systems(extract::ExtractSchedule, into(extract_render_asset_bytes_per_frame))
             .add_systems(extract::ExtractSchedule, into(PipelineServer::extract_shaders))
             .add_systems(Render, into(apply_extract_deferred)
-                                     .in_set(RenderSystems::ApplyExtractCommands)
+                                     .before(RenderSystems::Begin)
                                      .set_name("apply extract commands"))
             .add_systems(Render, into(PipelineServer::process_pipeline_system)
-                                     .in_set(DeclareSystems::InstallPipelines)
+                                     .after(RenderSystems::Queue)
+                                     .before(RenderSystems::Prepare)
                                      .set_name("process pipelines"))
             .add_systems(Render, into(begin_graph_frame).in_set(RenderSystems::Begin).set_name("begin frame graph"))
             .add_systems(Render, into(prepare_frame_graph)
-                                     .in_set(RenderSystems::Declare)
-                                     .after(DeclareSystems::RefreshDrawers)
-                                     .before(DeclareSystems::VisitGraph)
+                                     .after(RenderSystems::Prepare)
+                                     .before(RenderSystems::Encode)
                                      .set_name("prepare frame graph"))
             .add_systems(Render, into(retire_graph_frame)
                                      .in_set(RenderSystems::Cleanup)

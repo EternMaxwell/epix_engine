@@ -121,7 +121,7 @@ void install_entity_lifetime(app::App& target) {
     world.init_resource<RetainedFrame>();
 
     target.add_systems(Render, into(mark_extracted_peers).in_set(RenderSystems::Begin))
-        .add_systems(Render, into(capture_retained).in_set(RenderSystems::CaptureRetained))
-        .add_systems(Render, into(clean_render_rows).in_set(RenderSystems::PostCleanup));
+        .add_systems(Render, into(capture_retained).after(RenderSystems::Gather).before(RenderSystems::Queue))
+        .add_systems(Render, into(clean_render_rows).after(RenderSystems::Cleanup));
 }
 }  // namespace epix::render::detail
