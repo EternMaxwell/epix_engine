@@ -55,6 +55,10 @@ class CameraViews : public ::testing::Test {
     const T& read(Entity id) {
         return dst.entity(id).get<T>().value().get();
     }
+    auto members(Entity id) {
+        auto query = dst.query<render::ViewEntities>();
+        return query.get(dst, id);
+    }
 };
 
 TEST_F(CameraViews, independent_outputs_share_the_camera_peer_and_follow_readiness) {
@@ -78,7 +82,7 @@ TEST_F(CameraViews, independent_outputs_share_the_camera_peer_and_follow_readine
     EXPECT_EQ(read<ExtractedView>(id).viewport, glm::uvec4(4, 8, 120, 90));
     EXPECT_EQ(read<ExtractedView>(id).clip_from_world_or_derived(), glm::mat4(2.f));
     EXPECT_TRUE(dst.entity(id).contains<render::view::NoIndirectDrawing>());
-    EXPECT_TRUE(dst.entity(id).contains<render::ViewEntities>());
+    EXPECT_TRUE(members(id));
 
     dst.entity_mut(id).get_mut<ExtractedCamera>().value()->sorted_camera_index_for_target = 12;
     dst.entity_mut(id).get_mut<ExtractedView>().value()->clip_from_world                  = glm::mat4(3.f);
@@ -105,7 +109,7 @@ TEST_F(CameraViews, independent_outputs_share_the_camera_peer_and_follow_readine
     frame();
     EXPECT_FALSE(dst.entity(id).contains<ExtractedCamera>());
     EXPECT_FALSE(dst.entity(id).contains<ExtractedView>());
-    EXPECT_FALSE(dst.entity(id).contains<render::ViewEntities>());
+    EXPECT_FALSE(members(id));
 
     src.entity_mut(source).remove<render::view::Hdr, render::view::NoIndirectDrawing, camera::Exposure>();
     edit()->computed.target_info = camera::RenderTargetInfo{{256, 256}};
@@ -198,7 +202,7 @@ TEST_F(CameraViews, create_gather_bake_use_render_entities_and_layer_changes) {
                                                procedural = commands.spawn(Procedural{}).id();
                                        }).in_set(render::RenderSystems::Create));
     std::vector<Entity> seen;
-    target.add_systems(render::Render, into([&](Query<Item<Entity, const render::ViewEntities&>> views,
+    target.add_systems(render::Render, into([&](Query<Item<Entity, render::ViewEntities>> views,
                                                 Query<Item<Entity, const Procedural&>, render::InView> sources) {
                                            seen.clear();
                                            for (auto&& [id, _] : views.iter())
@@ -211,23 +215,34 @@ TEST_F(CameraViews, create_gather_bake_use_render_entities_and_layer_changes) {
     ASSERT_TRUE(peer(actor));
     const auto left = *peer(left_src), right = *peer(right_src), actor_peer = *peer(actor);
     EXPECT_EQ(seen, (std::vector<Entity>{left}));
-    EXPECT_FALSE(dst.entity(half_a).contains<render::ViewEntities>());
-    EXPECT_FALSE(dst.entity(half_b).contains<render::ViewEntities>());
-    EXPECT_TRUE(read<render::ViewEntities>(right).contains(actor_peer));
+    EXPECT_FALSE(members(half_a));
+    EXPECT_FALSE(members(half_b));
+    EXPECT_TRUE(members(right).value().contains(actor_peer));
     EXPECT_FALSE(read<render::InViews>(actor_peer).contains(left));
     src.entity_mut(actor).remove<RenderLayers>();
     frame();
     EXPECT_FALSE(dst.entity(actor_peer).contains<RenderLayers>());
     EXPECT_TRUE(read<render::InViews>(actor_peer).contains(left));
-    EXPECT_FALSE(read<render::ViewEntities>(right).contains(actor_peer));
+    EXPECT_FALSE(members(right).value().contains(actor_peer));
 
-    dst.entity_mut(left).insert(render::ViewEntities{});  // One frame of editor overrides.
+    dst.entity_mut(procedural).insert(render::InViews{});  // One frame of editor overrides.
     EXPECT_FALSE(read<render::InViews>(procedural).contains(left));
+    EXPECT_FALSE(members(left).value().contains(procedural));
     frame();
     EXPECT_EQ(seen, (std::vector<Entity>{left}));
     EXPECT_TRUE(read<render::InViews>(actor_peer).contains(left));
     src.entity_mut(right_src).remove<RenderLayers>();
     frame();
+    EXPECT_TRUE(read<render::InViews>(procedural).contains(right));
+    src.entity_mut(right_src).get_mut<camera::Camera>().value()->is_active = false;
+    frame();
+    EXPECT_EQ(peer(right_src), right);
+    EXPECT_FALSE(members(right));
+    EXPECT_FALSE(read<render::InViews>(procedural).contains(right));
+    EXPECT_TRUE(members(left).value().contains(procedural));
+    src.entity_mut(right_src).get_mut<camera::Camera>().value()->is_active = true;
+    frame();
+    EXPECT_TRUE(members(right).value().contains(procedural));
     EXPECT_TRUE(read<render::InViews>(procedural).contains(right));
     src.entity_mut(right_src).despawn();
     frame();
@@ -265,7 +280,7 @@ TEST_F(CameraViews, main_camera_systems_publish_bounds_settings_and_sorted_peers
     EXPECT_EQ(read<render::camera::TemporalJitter>(id).offset, glm::vec2(1, -1));
     EXPECT_EQ(read<camera::MainPassResolutionOverride>(id).size, glm::uvec2(64, 32));
     EXPECT_EQ(read<camera::Aabb>(*peer(routed)).center, bounds.center);
-    EXPECT_TRUE(read<render::ViewEntities>(id).contains(*peer(routed)));
+    EXPECT_TRUE(members(id).value().contains(*peer(routed)));
     ASSERT_EQ(dst.resource<render::camera::SortedCameras>().cameras.size(), 2u);
     EXPECT_EQ(dst.resource<render::camera::SortedCameras>().cameras.front(), *peer(b));
     EXPECT_EQ(read<ExtractedCamera>(id).sorted_camera_index_for_target, 1u);
@@ -277,7 +292,7 @@ TEST_F(CameraViews, main_camera_systems_publish_bounds_settings_and_sorted_peers
     EXPECT_FALSE(dst.entity(id).contains<render::camera::TemporalJitter>());
     EXPECT_FALSE(dst.entity(id).contains<camera::MainPassResolutionOverride>());
     EXPECT_FALSE(dst.entity(*peer(routed)).contains<camera::Aabb>());
-    EXPECT_TRUE(read<render::ViewEntities>(id).contains(*peer(routed)));
+    EXPECT_TRUE(members(id).value().contains(*peer(routed)));
 
     // Cameras can share a target and still have independent HDR and SDR indices.
     const auto earlier_peer = *peer(b);
@@ -312,7 +327,7 @@ TEST(CameraRenderPlugin, deferred_extraction_is_published_before_gather_and_bake
     const auto actor       = target.world_mut().spawn().id();
     std::vector<Entity> baked;
     target.add_systems(render::Render, into([&](Query<Item<extract::SourceEntity, const ExtractedCamera&,
-                                                           const ExtractedView&, const render::ViewEntities&>> views) {
+                                                           const ExtractedView&, render::ViewEntities>> views) {
                                            for (auto&& [origin, camera, view, members] : views.iter())
                                                if (members.contains(actor)) baked.push_back(origin.id());
                                        }).in_set(render::RenderSystems::Queue));
