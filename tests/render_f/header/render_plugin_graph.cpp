@@ -3,6 +3,8 @@
 #include <array>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
+#include <cstring>
 #include <epix/app.hpp>
 #include <epix/assets.hpp>
 #include <epix/extract.hpp>
@@ -14,8 +16,10 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -868,6 +872,186 @@ TEST(render_plugin_graph, prepares_a_shared_drawer_once_per_frame_for_both_phase
         EXPECT_EQ(trace.draws, (std::vector{std::pair{left, value}, std::pair{left, value}, std::pair{right, value}}));
         trace.draws.clear();
     }
+}
+
+TEST(render_plugin_graph, phase_ranges_can_sample_a_snapshot_taken_between_passes) {
+    using namespace ecs;
+    using namespace epix::render::phase;
+    struct SceneColor {};
+    struct PreparedDraw {
+        wgpu::RenderPipeline pipeline;
+        wgpu::BindGroup snapshot;
+    };
+    struct DrawTrace {
+        std::vector<Entity> entities;
+        std::size_t first_pass_end = 0;
+    } trace;
+    struct Draw final : DrawFunction {
+        DrawTrace& trace;
+        explicit Draw(DrawTrace& trace) : trace(trace) {}
+
+        std::expected<void, DrawError> draw(const DrawCall& call) const override {
+            const auto row = call.world.entity(call.entity).get<PreparedDraw>();
+            if (!row) return std::unexpected(DrawError{DrawError::Skip{}});
+            trace.entities.push_back(call.entity);
+            const auto& [pipeline, snapshot] = row->get();
+            call.pass.setPipeline(pipeline);
+            if (snapshot) {
+                call.pass.setScissorRect(1, 0, 1, 1);
+                call.pass.setBindGroup(0, snapshot, std::span<const std::uint32_t>{});
+            }
+            call.pass.draw(3, 1, 0, 0);
+            if (snapshot) call.pass.setScissorRect(0, 0, 2, 1);
+            return {};
+        }
+    };
+    struct Record final : fg::Node {
+        wgpu::Texture scene;
+        wgpu::Texture snapshot;
+        wgpu::Buffer readback;
+        DrawTrace& trace;
+
+        Record(wgpu::Texture scene, wgpu::Texture snapshot, wgpu::Buffer readback, DrawTrace& trace)
+            : scene(std::move(scene)), snapshot(std::move(snapshot)), readback(std::move(readback)), trace(trace) {}
+
+        STDEXEC::task<std::expected<void, fg::RunError>> run(fg::GraphContext&,
+                                                             fg::RenderContext& render,
+                                                             const World& world,
+                                                             std::optional<Entity> view) const override {
+            if (!view) co_return std::unexpected(fg::NodeRunError{fg::NodeRunError::MissingView{}});
+            const auto& phase     = world.entity(*view).get<RenderPhase<SceneColor>>().value().get();
+            const auto& encoder   = render.command_encoder();
+            const auto scene_view = scene.createView();
+            auto attachment       = wgpu::RenderPassColorAttachment{}
+                                        .setView(scene_view)
+                                        .setDepthSlice(~0u)
+                                        .setLoadOp(wgpu::LoadOp::eClear)
+                                        .setStoreOp(wgpu::StoreOp::eStore);
+            const auto draw_range = [&](std::size_t first, std::size_t last) {
+                const auto pass = encoder.beginRenderPass(
+                    wgpu::RenderPassDescriptor{}.setColorAttachments(std::span{&attachment, 1}));
+                auto result = phase.render_range(pass, world, *view, first, last);
+                pass.end();
+                return result;
+            };
+            if (auto result = draw_range(0, 1); !result)
+                co_return std::unexpected(fg::NodeRunError{fg::NodeRunError::Custom{{}, to_string(result.error())}});
+            trace.first_pass_end = trace.entities.size();
+            encoder.copyTextureToTexture(wgpu::TexelCopyTextureInfo{}.setTexture(scene),
+                                         wgpu::TexelCopyTextureInfo{}.setTexture(snapshot), {2, 1, 1});
+            attachment.setLoadOp(wgpu::LoadOp::eLoad);
+            if (auto result = draw_range(1, 2); !result)
+                co_return std::unexpected(fg::NodeRunError{fg::NodeRunError::Custom{{}, to_string(result.error())}});
+            encoder.copyTextureToBuffer(wgpu::TexelCopyTextureInfo{}.setTexture(scene),
+                                        wgpu::TexelCopyBufferInfo{}.setBuffer(readback).setLayout(
+                                            wgpu::TexelCopyBufferLayout{}.setBytesPerRow(256).setRowsPerImage(1)),
+                                        {2, 1, 1});
+            co_return std::expected<void, fg::RunError>{};
+        }
+    };
+
+    auto main = make_render_test_app(true, false);
+    if (!main) GTEST_SKIP() << "Failed to request WebGPU adapter";
+    auto& target = main->sub_app_mut(Render);
+    target.add_plugins(RenderPhasePlugin<SceneColor>{});
+    auto& world           = target.world_mut();
+    const auto& device    = world.resource<wgpu::Device>();
+    constexpr auto format = wgpu::TextureFormat::eRGBA8Unorm;
+    const auto texture    = [&](wgpu::TextureUsage usage) {
+        return device.createTexture(wgpu::TextureDescriptor{}.setSize({2, 1, 1}).setFormat(format).setUsage(usage));
+    };
+    const auto scene    = texture(wgpu::TextureUsage::eRenderAttachment | wgpu::TextureUsage::eCopySrc);
+    const auto snapshot = texture(wgpu::TextureUsage::eCopyDst | wgpu::TextureUsage::eTextureBinding);
+    const auto readback = device.createBuffer(
+        wgpu::BufferDescriptor{}.setSize(8).setUsage(wgpu::BufferUsage::eMapRead | wgpu::BufferUsage::eCopyDst));
+    constexpr auto shader_source = R"slang(
+[[vk::binding(0, 0)]] Texture2D<float4> snapshot;
+
+[shader("vertex")]
+float4 fullscreen(uint index : SV_VulkanVertexID) : SV_Position {
+    float2 xy = float2((index << 1u) & 2u, index & 2u);
+    return float4(xy * 2.0 - 1.0, 0.0, 1.0);
+}
+
+[shader("fragment")]
+float4 red() : SV_Target0 { return float4(1, 0, 0, 1); }
+
+[shader("fragment")]
+float4 from_snapshot() : SV_Target0 {
+    return float4(0, snapshot.Load(int3(0, 0, 0)).r, 0, 1);
+}
+)slang";
+    const auto shader            = main->resource_mut<assets::Assets<shader::Shader>>().add(
+        shader::Shader::from_slang(shader_source, "phase_snapshot.slang"));
+    const auto& server = world.resource<PipelineServer>();
+    const auto queue   = [&](const char* entry) {
+        return server.queue_render_pipeline({
+            .label         = entry,
+            .layout_policy = PipelineLayoutPolicy::Reflected,
+            .vertex        = {.shader = shader, .entry_point = "fullscreen"},
+            .primitive     = wgpu::PrimitiveState{}.setTopology(wgpu::PrimitiveTopology::eTriangleList),
+            .multisample   = wgpu::MultisampleState{}.setCount(1).setMask(~0u),
+            .fragment      = FragmentState{.shader      = shader,
+                                           .entry_point = entry,
+                                           .targets     = {wgpu::ColorTargetState{}.setFormat(format).setWriteMask(
+                                               wgpu::ColorWriteMask::eAll)}},
+        });
+    };
+    const auto red    = queue("red");
+    const auto sample = queue("from_snapshot");
+
+    const auto view   = world.spawn(RetainedRenderEntity{}, RenderPhase<SceneColor>{}).id();
+    const auto first  = world.spawn(RetainedRenderEntity{}).id();
+    const auto second = world.spawn(RetainedRenderEntity{}).id();
+    const auto draw   = world.resource<DrawFunctions>().add<Draw>(trace);
+    auto child        = world.resource_mut<fg::FrameGraph>().add_sub_graph(TestGraph::View);
+    ASSERT_TRUE(child);
+    ASSERT_TRUE(child->get().add_node<Record>(TestNode::Counter, scene, snapshot, readback, trace));
+    target.add_systems(Render, into([=](Query<Mut<RenderPhase<SceneColor>>> phases) {
+                                   auto phase   = phases.get(view).value();
+                                   phase->items = {{draw, first}, {draw, second}};
+                               }).in_set(RenderSystems::Queue));
+    target.add_systems(Render,
+                       into([=](Commands commands, Res<PipelineServer> server, Res<wgpu::Device> device) {
+                           const auto base    = server->get_render_pipeline(red);
+                           const auto overlay = server->get_render_pipeline(sample);
+                           ASSERT_TRUE(base);
+                           ASSERT_TRUE(overlay);
+                           auto args = ShaderArguments::create(overlay->get(), 0);
+                           ASSERT_TRUE(args);
+                           const auto binding = args->binding("snapshot");
+                           ASSERT_TRUE(binding);
+                           ASSERT_TRUE(args->texture(*binding, snapshot));
+                           auto group = args->build_group(*device);
+                           ASSERT_TRUE(group);
+                           commands.entity(first).insert(PreparedDraw{base->get().pipeline(), {}});
+                           commands.entity(second).insert(PreparedDraw{overlay->get().pipeline(), std::move(*group)});
+                       }).in_set(RenderSystems::Prepare));
+    target.add_systems(Render, into([=](const World& world) {
+                                   fg::RunnerContext runner{world.resource<fg::FrameGraph>(), world};
+                                   auto result = runner.subgraph(TestGraph::View, view).run_node(TestNode::Counter);
+                                   ASSERT_TRUE(result) << fg::to_string(result.error());
+                                   const auto commands = runner.finish_commands();
+                                   ASSERT_FALSE(commands.empty());
+                                   world.resource<wgpu::Queue>().submit(commands);
+                               }).in_set(RenderSystems::Encode));
+    main->update();
+    target.extract(*main);
+    ASSERT_TRUE(target.run_schedule(Render));
+
+    EXPECT_EQ(trace.first_pass_end, 1u);
+    EXPECT_EQ(trace.entities, (std::vector{first, second}));
+    std::array<std::uint8_t, 8> pixels{};
+    std::optional<wgpu::MapAsyncStatus> mapped;
+    readback.mapAsync(wgpu::MapMode::eRead, 0, pixels.size(),
+                      wgpu::BufferMapCallbackInfo{}
+                          .setMode(wgpu::CallbackMode::eAllowProcessEvents)
+                          .setCallback([&](wgpu::MapAsyncStatus status, wgpu::StringView) { mapped = status; }));
+    device.poll(wgpu::Bool{true});
+    ASSERT_EQ(mapped, wgpu::MapAsyncStatus::eSuccess);
+    std::memcpy(pixels.data(), readback.getConstMappedRange(0, pixels.size()), pixels.size());
+    readback.unmap();
+    EXPECT_EQ(pixels, (std::array<std::uint8_t, 8>{255, 0, 0, 255, 0, 255, 0, 255}));
 }
 
 TEST(render_plugin_graph, cleanup_retires_transient_nodes_and_preserves_retained_edges_in_subgraphs) {
