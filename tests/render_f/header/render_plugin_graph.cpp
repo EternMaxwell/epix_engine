@@ -1178,6 +1178,149 @@ void sample_color() {
     EXPECT_EQ(pixel, 0xffff00ffu);
 }
 
+TEST(render_plugin_graph, headless_compute_passes_storage_outputs_through_graph_slots) {
+    using Result = std::expected<void, fg::RunError>;
+    enum class Pass { WriteBuffer, WriteTexture, CopyResult };
+    constexpr auto byte_count = sizeof(std::uint32_t);
+    static constexpr auto fail = [](std::string message) {
+        return std::unexpected(fg::NodeRunError{fg::NodeRunError::Custom{{}, std::move(message)}});
+    };
+
+    struct WriteBuffer final : fg::Node {
+        explicit WriteBuffer(CachedComputePipelineId id) : id(id) {}
+        CachedComputePipelineId id;
+
+        STDEXEC::task<Result> run(fg::GraphContext& ctx,
+                                  fg::RenderContext& render,
+                                  const ecs::World& world,
+                                  std::optional<ecs::Entity>) const override {
+            const auto pipeline = world.resource<PipelineServer>().get_compute_pipeline(id);
+            if (!pipeline) co_return fail("buffer writer pipeline not ready");
+            const auto& device = world.resource<wgpu::Device>();
+            auto buffer = device.createBuffer(
+                wgpu::BufferDescriptor{}.setSize(byte_count).setUsage(wgpu::BufferUsage::eStorage));
+            auto args = ShaderArguments::create(pipeline->get(), 0);
+            if (!args) co_return fail("could not create buffer writer arguments");
+            const auto out = args->binding("out_buf");
+            if (!out || !args->storage_buffer(*out, BufferBinding{buffer}))
+                co_return fail("could not bind the storage buffer for writing");
+            const auto group = args->build_group(device);
+            if (!group) co_return fail("could not build the buffer writer bind group");
+
+            const auto pass = render.command_encoder().beginComputePass();
+            pass.setPipeline(pipeline->get().pipeline());
+            pass.setBindGroup(0, *group, std::span<const std::uint32_t>{});
+            pass.dispatchWorkgroups(1, 1, 1);
+            pass.end();
+            co_return ctx.set_slot("values", {std::move(buffer)});
+        }
+    };
+
+    struct WriteTexture final : fg::Node {
+        explicit WriteTexture(CachedComputePipelineId id) : id(id) {}
+        CachedComputePipelineId id;
+
+        STDEXEC::task<Result> run(fg::GraphContext& ctx,
+                                  fg::RenderContext& render,
+                                  const ecs::World& world,
+                                  std::optional<ecs::Entity>) const override {
+            const auto input = co_await ctx.get_slot(Pass::WriteBuffer, "values");
+            if (!input) co_return std::unexpected(input.error());
+            const auto pipeline = world.resource<PipelineServer>().get_compute_pipeline(id);
+            if (!pipeline) co_return fail("texture writer pipeline not ready");
+            const auto output = world.resource<render_resource::TextureCache>().get(
+                wgpu::TextureDescriptor{}
+                    .setSize({1, 1, 1})
+                    .setFormat(wgpu::TextureFormat::eR32Uint)
+                    .setUsage(wgpu::TextureUsage::eStorageBinding | wgpu::TextureUsage::eCopySrc));
+            auto args = ShaderArguments::create(pipeline->get(), 0);
+            if (!args) co_return fail("could not create texture writer arguments");
+            const auto src = args->binding("values");
+            const auto dst = args->binding("image");
+            if (!src || !args->storage_buffer(*src, BufferBinding{std::get<wgpu::Buffer>(input->data)}))
+                co_return fail("could not bind the storage buffer from the producer");
+            if (!dst || !args->texture(*dst, output.default_view))
+                co_return fail("could not bind the storage texture");
+            const auto group = args->build_group(world.resource<wgpu::Device>());
+            if (!group) co_return fail("could not build the texture writer bind group");
+
+            const auto pass = render.command_encoder().beginComputePass();
+            pass.setPipeline(pipeline->get().pipeline());
+            pass.setBindGroup(0, *group, std::span<const std::uint32_t>{});
+            pass.dispatchWorkgroups(1, 1, 1);
+            pass.end();
+            co_return ctx.set_slot(0u, {output.texture});
+        }
+    };
+
+    struct CopyResult final : fg::Node {
+        explicit CopyResult(wgpu::Buffer readback) : readback(std::move(readback)) {}
+        wgpu::Buffer readback;
+
+        STDEXEC::task<Result> run(fg::GraphContext& ctx,
+                                  fg::RenderContext& render,
+                                  const ecs::World&,
+                                  std::optional<ecs::Entity>) const override {
+            auto slot = co_await ctx.get_slot(Pass::WriteTexture, 0u);
+            if (!slot) co_return std::unexpected(std::move(slot.error()));
+            render.command_encoder().copyTextureToBuffer(
+                wgpu::TexelCopyTextureInfo{}.setTexture(std::get<wgpu::Texture>(slot->data)),
+                wgpu::TexelCopyBufferInfo{}.setBuffer(readback), {1, 1, 1});
+            co_return Result{};
+        }
+    };
+
+    auto main = make_render_test_app(true, false);
+    if (!main) GTEST_SKIP() << "Failed to request WebGPU adapter";
+    auto& target = main->sub_app_mut(Render);
+    auto& shaders = main->resource_mut<assets::Assets<shader::Shader>>();
+    const auto buffer_shader = shaders.add(simple_compute_shader());
+    const auto texture_shader = shaders.add(shader::Shader::from_slang(R"slang(
+[[vk::binding(0, 0)]] StructuredBuffer<uint> values;
+[[vk::binding(1, 0)]] [format("r32ui")] WTexture2D<uint> image;
+
+[shader("compute")] [numthreads(1, 1, 1)]
+void write_pixel() { image.Store(uint2(0, 0), values[0] * 3u + 4u); }
+)slang", "graph_storage_texture.slang"));
+    const auto& server = target.world().resource<PipelineServer>();
+    const auto write_buffer = server.queue_compute_pipeline({
+        .layout_policy = PipelineLayoutPolicy::Reflected,
+        .shader = buffer_shader,
+        .entry_point = "main",
+    });
+    const auto write_texture = server.queue_compute_pipeline({
+        .layout_policy = PipelineLayoutPolicy::Reflected,
+        .shader = texture_shader,
+        .entry_point = "write_pixel",
+    });
+    const auto& device = target.world().resource<wgpu::Device>();
+    const auto readback = device.createBuffer(wgpu::BufferDescriptor{}
+                                                  .setSize(byte_count)
+                                                  .setUsage(wgpu::BufferUsage::eCopyDst | wgpu::BufferUsage::eMapRead));
+    auto& root = target.world_mut().resource_mut<fg::FrameGraph>();
+    // Install in reverse dependency order. Encode must order both producers by their slot requests.
+    ASSERT_TRUE(root.add_node<CopyResult>(Pass::CopyResult, readback));
+    ASSERT_TRUE(root.add_node<WriteTexture>(Pass::WriteTexture, write_texture));
+    ASSERT_TRUE(root.add_node<WriteBuffer>(Pass::WriteBuffer, write_buffer));
+    main->update();
+    target.extract(*main);
+    ASSERT_TRUE(target.run_schedule(Render));
+
+    std::optional<wgpu::MapAsyncStatus> status;
+    readback.mapAsync(wgpu::MapMode::eRead, 0, byte_count,
+                      wgpu::BufferMapCallbackInfo{}
+                          .setMode(wgpu::CallbackMode::eAllowProcessEvents)
+                          .setCallback([&](wgpu::MapAsyncStatus value, wgpu::StringView) { status = value; }));
+    device.poll(true);
+    ASSERT_EQ(status, wgpu::MapAsyncStatus::eSuccess);
+    const auto* bytes = readback.getConstMappedRange(0, byte_count);
+    ASSERT_NE(bytes, nullptr);
+    std::uint32_t pixel = 0;
+    std::memcpy(&pixel, bytes, byte_count);
+    readback.unmap();
+    EXPECT_EQ(pixel, 103u);
+}
+
 TEST(render_plugin_graph, cleanup_retires_transient_nodes_and_preserves_retained_edges_in_subgraphs) {
     std::array<FailureControlState, 2> retained;
     std::array<CounterState, 2> transient;
