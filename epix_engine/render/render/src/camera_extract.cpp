@@ -61,7 +61,7 @@ void update(
 
 void update(ViewOut& out, const ecs::QueryItem<ViewTrait::Source>& input, const Dimensions& d) {
     const auto& [camera, transform, hdr] = input;
-    out.clip_from_view                   = camera.computed.clip_from_view;
+    out.clip_from_view                   = camera.clip_from_view();
     out.world_from_view                  = transform;
     out.viewport                         = glm::uvec4(d.viewport.min, d.viewport.max - d.viewport.min);
     out.hdr                              = hdr;
@@ -112,7 +112,7 @@ std::expected<void, Remove> ViewTrait::sync(ecs::Mut<Out> out, const ecs::QueryI
     const auto& [camera, transform, hdr] = input;
     const auto& rect                     = (**d).viewport;
     const auto& old                      = out.get();
-    if (old.clip_from_view != camera.computed.clip_from_view || old.world_from_view.matrix != transform.matrix ||
+    if (old.clip_from_view != camera.clip_from_view() || old.world_from_view.matrix != transform.matrix ||
         old.hdr != hdr || old.invert_culling != camera.invert_culling ||
         old.viewport != glm::uvec4(rect.min, rect.max - rect.min))
         update(out.get_mut(), input, **d);

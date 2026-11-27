@@ -20,6 +20,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -552,8 +553,10 @@ EPIX_EXPORT EPIX_API std::expected<void, CameraUpdateError> camera_system(
     epix::ecs::Query<epix::ecs::Item<epix::ecs::Entity, const ::epix::window::Window&>,
                      epix::ecs::With<::epix::window::PrimaryWindow>> primary_window_query,
     epix::ecs::Query<epix::ecs::Item<epix::ecs::Entity, const ::epix::window::Window&>> window_query,
-    epix::ecs::Query<epix::ecs::Item<epix::ecs::Mut<Camera>, epix::ecs::Ref<RenderTarget>, epix::ecs::Mut<Projection>>>
-        cameras);
+    epix::ecs::Query<
+        epix::ecs::Item<epix::ecs::Entity, epix::ecs::Mut<Camera>, epix::ecs::Ref<RenderTarget>, epix::ecs::Mut<Projection>>>
+        cameras,
+    epix::ecs::Local<std::unordered_map<epix::ecs::Entity, epix::ecs::Entity>> previous_windows);
 
 /** @brief Plugin that registers camera_system (projection updates), the
  * visibility systems, the projection plugins, and the ClearColor resource

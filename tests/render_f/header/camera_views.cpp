@@ -133,6 +133,41 @@ TEST_F(CameraViews, independent_outputs_share_the_camera_peer_and_follow_readine
     EXPECT_FALSE(dst.entity(id).contains<ExtractedCamera>());
 }
 
+TEST_F(CameraViews, primary_window_switch_reaches_extracted_camera_and_view) {
+    main.add_plugins(transform::TransformPlugin{}, camera::CameraPlugin{});
+    src.init_resource<assets::Assets<mesh::Mesh>>();
+    const auto a = src.spawn(window::Window{.physical_size = {400, 200}}, window::PrimaryWindow{}).id();
+    const auto b = src.spawn(window::Window{.physical_size = {600, 400}, .scale_factor = 2.f}).id();
+    const auto source = src.spawn(camera::Camera3d{}).id();
+    main.update();
+    frame();
+    const auto id = peer(source);
+    ASSERT_TRUE(id);
+    ASSERT_TRUE(dst.entity(*id).contains<ExtractedView>());
+    const auto expect_window = [&](Entity window_id, glm::uvec2 size) {
+        const auto& extracted = read<ExtractedCamera>(*id);
+        ASSERT_TRUE(extracted.target);
+        EXPECT_EQ(std::get<window::NormalizedWindowRef>(*extracted.target).entity(), window_id);
+        EXPECT_EQ(extracted.physical_target_size, size);
+        EXPECT_EQ(read<ExtractedView>(*id).clip_from_view,
+                  src.entity(source).get<camera::Camera>()->get().clip_from_view());
+    };
+    expect_window(a, {400, 200});
+    const auto old_clip = read<ExtractedView>(*id).clip_from_view;
+
+    src.entity_mut(a).remove<window::PrimaryWindow>();
+    src.entity_mut(b).insert(window::PrimaryWindow{});
+    main.update();
+    frame();
+    expect_window(b, {600, 400});
+    EXPECT_NE(read<ExtractedView>(*id).clip_from_view, old_clip);
+
+    src.entity_mut(b).remove<window::PrimaryWindow>();
+    main.update();
+    frame();
+    EXPECT_FALSE(read<ExtractedCamera>(*id).target);
+}
+
 TEST_F(CameraViews, graph_route_follows_its_own_component_even_without_new_dimensions) {
     enum class Scene { Left, Right };
     const auto source = camera_source();

@@ -48,9 +48,13 @@ void add_extraction(epix::app::App& source, epix::app::App& target) {
 ```
 
 模板参数是**目标类型**。默认 trait 在首次发布时从源 World 中的同类型组件或资源
-复制构造输出；对已有输出则在源 `Ref<Out>` / `Res<Out>` 为新增或已修改时执行
-复制赋值。自定义 trait 必须同时提供 `extract` 和 `sync`，遵守 `extract_component`
-或 `extract_resource` 所检查的约定。
+复制构造输出。对已有输出，源端新增或修改，或 ECS 检测到目标端修改时，都会从源端
+复制赋值。两端都修改时，以源端为准。自定义 trait 必须同时提供 `extract` 和
+`sync`，遵守 `extract_component` 或 `extract_resource` 所检查的约定。
+
+已有输出且仍匹配时，即使源数据没变，也会调用 `sync`。如果同一个输出既包含源端
+负责同步的字段，也包含目标端自己维护的状态，可以在自定义 trait 的 `sync` 中更新
+前者并保留后者。
 
 - 组件 trait 需完整定义只读查询数据 `Source`（例如 `const T&` 或 `Ref<T>`）、
   稳定成员资格 `Filter`（不是每轮运行的 `Added` / `Modified` 筛选）和只读系统

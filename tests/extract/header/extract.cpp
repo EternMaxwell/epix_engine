@@ -825,7 +825,28 @@ TEST(extract, plugin_add_is_idempotent_after_initial_publication) {
     EXPECT_EQ(target.world().entity(*dst).get<A>().value().get().x, 4);
 }
 
-TEST(extract, default_resource_copies_changes_and_restores_missing_target) {
+TEST(extract, default_component_restores_target_edits_without_recopying_unchanged_values) {
+    using namespace epix;
+    using namespace fx;
+    auto source = app::App::create();
+    auto target = app::App::create();
+    target.add_plugins(extract::ExtractPlugin{}, extract::ExtractComponentPlugin<A>{});
+    const auto src = source.world_mut().spawn(extract::SyncToWorld{target.world().id()}, A{3}).id();
+    target.extract(source);
+    const auto dst = paired_target(source, target, src);
+    ASSERT_TRUE(dst);
+    target.extract(source);  // Consume the initial publication before editing the target.
+
+    target.world_mut().entity_mut(*dst).get_mut<A>()->get_mut().x = 7;
+    target.extract(source);
+    const auto read = [&] { return target.world().entity(*dst).get_ref<A>().value(); };
+    EXPECT_EQ(read()->x, 3);
+    const auto restored_tick = read().last_modified();
+    target.extract(source);
+    EXPECT_EQ(read().last_modified(), restored_tick);
+}
+
+TEST(extract, default_resource_copies_source_changes_and_restores_edited_or_missing_target) {
     using namespace epix;
     using namespace fx;
     auto source = app::App::create();
@@ -838,11 +859,17 @@ TEST(extract, default_resource_copies_changes_and_restores_missing_target) {
     target.extract(source);
     ASSERT_TRUE(target.get_resource<PlainResource>());
     EXPECT_EQ(target.resource<PlainResource>().value, 5);
+    target.extract(source);
     target.resource_mut<PlainResource>().value = 6;
     target.extract(source);
-    EXPECT_EQ(target.resource<PlainResource>().value, 6);  // No source change: do not copy.
+    EXPECT_EQ(target.resource<PlainResource>().value, 5);
+    const auto entity = target.world().resource_entity<PlainResource>().value();
+    const auto restored_tick = target.world().entity(entity).get_ref<PlainResource>()->last_modified();
+    target.extract(source);
+    EXPECT_EQ(target.world().entity(entity).get_ref<PlainResource>()->last_modified(), restored_tick);
 
     source.resource_mut<PlainResource>().value = 9;
+    target.resource_mut<PlainResource>().value = 7;
     target.extract(source);
     EXPECT_EQ(target.resource<PlainResource>().value, 9);
     target.world_mut().remove_resource<PlainResource>();

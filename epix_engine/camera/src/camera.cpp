@@ -9,6 +9,7 @@
 #include <glm/gtc/matrix_inverse.hpp>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <webgpu/webgpu.hpp>
@@ -56,7 +57,8 @@ std::expected<void, CameraUpdateError> camera_system(
     EventReader<::epix::window::WindowScaleFactorChanged> window_scale_factor_changed_reader,
     Query<Item<Entity, const ::epix::window::Window&>, With<::epix::window::PrimaryWindow>> primary_window_query,
     Query<Item<Entity, const ::epix::window::Window&>> window_query,
-    Query<Item<Mut<Camera>, Ref<RenderTarget>, Mut<Projection>>> cameras) {
+    Query<Item<Entity, Mut<Camera>, Ref<RenderTarget>, Mut<Projection>>> cameras,
+    Local<std::unordered_map<Entity, Entity>> previous_windows) {
     std::unordered_set<Entity> changed_windows;
     for (const auto& event : window_created_reader.read()) changed_windows.insert(event.window);
     for (const auto& event : window_resized_reader.read()) changed_windows.insert(event.window);
@@ -69,23 +71,25 @@ std::expected<void, CameraUpdateError> camera_system(
     const auto primary_window =
         primary_window_query.single().transform([](const auto& primary) { return std::get<0>(primary); });
 
-    for (auto&& [camera, target, projection] : cameras.iter()) {
+    std::size_t window_count = 0;
+    for (auto&& [entity, camera, target, projection] : cameras.iter()) {
         const auto normalized_target = target.get().normalize(primary_window);
+        const auto* window = normalized_target ? std::get_if<window::NormalizedWindowRef>(&*normalized_target) : nullptr;
+        // Stop tracking cameras that left a window, including loss of the primary window.
+        if (!window) previous_windows->erase(entity);
         if (!normalized_target) continue;
+
+        const auto previous    = window ? previous_windows->find(entity) : previous_windows->end();
+        const bool same_window = window && previous != previous_windows->end() && previous->second == window->entity();
+        window_count += window != nullptr;
 
         const auto viewport_size =
             camera.get().viewport.transform([](const Viewport& viewport) { return viewport.physical_size; });
-        const bool target_changed = std::visit(
-            utils::visitor{
-                [&](const window::NormalizedWindowRef& window) { return changed_windows.contains(window.entity()); },
-                [&](const ImageRenderTarget&) { return target.is_added() || target.is_modified(); },
-                [](const ManualTextureViewHandle&) { return true; },
-                [&](const NoColorTarget&) { return target.is_added() || target.is_modified(); },
-            },
-            *normalized_target);
+        const bool target_changed =
+            window ? !same_window || changed_windows.contains(window->entity()) : target.is_modified();
         const auto& camera_ref  = camera.get();
-        const bool needs_update = target_changed || camera.is_added() || projection.is_modified() ||
-                                  camera_ref.computed.old_viewport_size != viewport_size ||
+        const bool needs_update = target_changed || !camera_ref.computed.target_info || camera.is_added() ||
+                                  projection.is_modified() || camera_ref.computed.old_viewport_size != viewport_size ||
                                   camera_ref.computed.old_sub_camera_view != camera_ref.sub_camera_view;
         if (!needs_update) continue;
 
@@ -106,8 +110,7 @@ std::expected<void, CameraUpdateError> camera_system(
                     return std::unexpected(CameraUpdateError{CameraUpdateError::Image{}});
                 },
                 [](const ManualTextureViewHandle&) -> std::expected<RenderTargetInfo, CameraUpdateError> {
-                    // The renderer owns ManualTextureViews. Its correction pass
-                    // resolves this target after the general camera pass.
+                    // The renderer owns ManualTextureViews and resolves them in its camera pass.
                     return RenderTargetInfo{};
                 },
                 [](const NoColorTarget& no_color) -> std::expected<RenderTargetInfo, CameraUpdateError> {
@@ -115,12 +118,19 @@ std::expected<void, CameraUpdateError> camera_system(
                 },
             },
             *normalized_target);
-        if (!target_info) return std::unexpected(std::move(target_info).error());
+        if (!target_info) {
+            if (previous != previous_windows->end()) previous_windows->erase(previous);
+            return std::unexpected(std::move(target_info).error());
+        }
         if (std::holds_alternative<ManualTextureViewHandle>(*normalized_target)) continue;
+        if (window && !same_window) {
+            if (previous == previous_windows->end()) previous_windows->emplace(entity, window->entity());
+            else previous->second = window->entity();
+        }
 
         auto& camera_mut = camera.get_mut();
-        if (const auto* window = std::get_if<window::NormalizedWindowRef>(&*normalized_target);
-            window && scale_factor_changed_windows.contains(window->entity())) {
+        // A DPI event rescales a viewport only if it stayed on the same window.
+        if (same_window && scale_factor_changed_windows.contains(window->entity())) {
             if (const auto old_scale_factor = camera_mut.computed.target_info.transform(
                     [](const RenderTargetInfo& info) { return info.scale_factor; });
                 old_scale_factor && *old_scale_factor > 0.0f) {
@@ -149,6 +159,10 @@ std::expected<void, CameraUpdateError> camera_system(
             camera_mut.computed.old_viewport_size = updated_viewport_size;
         if (camera_mut.computed.old_sub_camera_view != camera_mut.sub_camera_view)
             camera_mut.computed.old_sub_camera_view = camera_mut.sub_camera_view;
+    }
+    // Only sweep when a tracked camera has left the query, e.g. after despawn.
+    if (previous_windows->size() > window_count) {
+        std::erase_if(*previous_windows, [&](const auto& entry) { return !cameras.contains(entry.first); });
     }
     return {};
 }

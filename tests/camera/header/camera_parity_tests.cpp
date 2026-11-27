@@ -413,6 +413,65 @@ TEST(CameraSystem, MatchesBevyChangeSensitiveLogicalAndDpiUpdates) {
               std::string::npos);
 }
 
+TEST(CameraSystem, UpdatesExplicitAndPrimaryWindowTargetsWithoutWindowEvents) {
+    namespace camera = ::epix::camera;
+    namespace window = ::epix::window;
+    auto app = epix::app::App::create();
+    app.add_plugins(camera::CameraPlugin{});
+    auto& world = app.world_mut();
+    world.init_resource<epix::assets::Assets<epix::mesh::Mesh>>();
+    const auto a = world.spawn(window::Window{.physical_size = {400, 200}}, window::PrimaryWindow{}).id();
+    const auto b = world.spawn(window::Window{.physical_size = {600, 400}, .scale_factor = 2.0f}).id();
+    const auto explicit_camera = world.spawn(camera::Camera3d{}, camera::RenderTarget::from_window(a)).id();
+    const auto primary_camera = world.spawn(camera::Camera3d{}).id();
+
+    const auto expect_target = [&](Entity entity, glm::uvec2 size, float scale, float aspect) {
+        const auto row = world.entity(entity);
+        const auto& camera = row.get<::epix::camera::Camera>()->get();
+        EXPECT_EQ(camera.physical_target_size(), size);
+        EXPECT_EQ(camera.target_scaling_factor(), scale);
+        const auto projection = row.get<::epix::camera::Projection>()->get().as_perspective();
+        ASSERT_TRUE(projection);
+        EXPECT_FLOAT_EQ((*projection)->aspect_ratio, aspect);
+    };
+
+    app.update();
+    expect_target(explicit_camera, {400, 200}, 1.0f, 2.0f);
+    expect_target(primary_camera, {400, 200}, 1.0f, 2.0f);
+
+    world.entity_mut(explicit_camera).insert(camera::RenderTarget::from_window(b));
+    app.update();
+    expect_target(explicit_camera, {600, 400}, 2.0f, 1.5f);
+    expect_target(primary_camera, {400, 200}, 1.0f, 2.0f);
+
+    world.entity_mut(a).remove<window::PrimaryWindow>();
+    world.entity_mut(b).insert(window::PrimaryWindow{});
+    app.update();
+    expect_target(primary_camera, {600, 400}, 2.0f, 1.5f);
+
+    // The camera has no resolved target while this resize event is consumed.
+    world.entity_mut(b).remove<window::PrimaryWindow>();
+    world.entity_mut(b).get_mut<window::Window>()->get_mut().physical_size = {800, 400};
+    world.resource_mut<Events<window::WindowResized>>().push({b, 800, 400});
+    app.update();
+    world.entity_mut(b).insert(window::PrimaryWindow{});
+    app.update();
+    expect_target(primary_camera, {800, 400}, 2.0f, 2.0f);
+
+    // A simultaneous DPI event on the destination must not scale a transferred viewport.
+    auto explicit_row = world.entity_mut(explicit_camera);
+    explicit_row.get_mut<camera::Camera>()->get_mut().viewport = camera::Viewport{{10, 5}, {80, 40}};
+    explicit_row.insert(camera::RenderTarget::from_window(a));
+    world.entity_mut(a).get_mut<window::Window>()->get_mut().scale_factor = 1.5f;
+    world.resource_mut<Events<window::WindowScaleFactorChanged>>().push({a, 1.5f});
+    app.update();
+    expect_target(explicit_camera, {400, 200}, 1.5f, 2.0f);
+    const auto& viewport = world.entity(explicit_camera).get<camera::Camera>()->get().viewport;
+    ASSERT_TRUE(viewport);
+    EXPECT_EQ(viewport->physical_position, glm::uvec2(10, 5));
+    EXPECT_EQ(viewport->physical_size, glm::uvec2(80, 40));
+}
+
 TEST(CameraPlugin, PreservesPreconfiguredClearColor) {
     auto app = epix::app::App::create();
     const ::epix::camera::ClearColor configured{::epix::color::Color::linear_rgba(0.25f, 0.5f, 0.75f, 1.0f)};

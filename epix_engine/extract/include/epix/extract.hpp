@@ -27,6 +27,9 @@ EPIX_EXPORT struct Remove {};
 // extract creates an owning output when a paired target lacks that component.
 // sync updates the existing target in place. Mut<Out>/ResMut<Out> can be read
 // without marking the target changed; accepting Out& instead marks it on entry.
+// Matching existing outputs go through sync even when source ticks are unchanged.
+// Default traits restore the source value when either side changes. A custom
+// trait decides which target edits to keep.
 // Structural creation and withdrawal use target Commands, so publication still
 // follows the ExtractSchedule's deferred configuration. When disabling final
 // apply, apply each run's deferred buffers before extracting again on the
@@ -57,7 +60,7 @@ struct ExtractComponent : ExtractComponentBase {
     }
     static std::expected<void, Remove> sync(ecs::Mut<Out> target, const typename ecs::QueryData<Source>::Item& source)
         requires std::assignable_from<Out&, const Out&> {
-        if (source.is_added() || source.is_modified()) target.get_mut() = source.get();
+        if (source.is_added() || source.is_modified() || target.is_modified()) target.get_mut() = source.get();
         return {};
     }
 };
@@ -73,7 +76,7 @@ struct ExtractResource {
     }
     static void sync(ecs::ResMut<Out> target, const typename ecs::SystemParam<Param>::Item& source)
         requires std::assignable_from<Out&, const Out&> {
-        if (source.is_added() || source.is_modified()) target.get_mut() = source.get();
+        if (source.is_added() || source.is_modified() || target.is_modified()) target.get_mut() = source.get();
     }
 };
 

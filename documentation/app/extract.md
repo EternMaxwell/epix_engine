@@ -50,10 +50,16 @@ void add_extraction(epix::app::App& source, epix::app::App& target) {
 
 The template argument is the **target** type. The unspecialized traits copy
 construct it from a source component or resource of the same type on first
-publication and copy assign into an existing target when the source `Ref<Out>`
-or `Res<Out>` was added or modified. Custom traits must supply both `extract`
-and `sync`; their contracts are checked by `extract_component` and
+publication. For an existing target, they copy assign when the source was
+added or modified, or when ECS change detection sees a target edit. The
+source value wins even if both sides changed. Custom traits must supply both
+`extract` and `sync`; their contracts are checked by `extract_component` and
 `extract_resource`, respectively.
+
+An existing, matching output goes through `sync` even when the source has not
+changed. If an output mixes source-owned values with target-owned state,
+use a custom trait whose `sync` updates the source-owned fields and leaves the
+target-owned fields intact.
 
 - A component trait defines readonly query data `Source` (for example
   `const T&` or `Ref<T>`), a stable membership `Filter` (not a per-run
