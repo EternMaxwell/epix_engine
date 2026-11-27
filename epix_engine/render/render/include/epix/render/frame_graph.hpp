@@ -13,7 +13,6 @@
 #include <optional>
 #include <stdexec/execution.hpp>
 #include <string>
-#include <string_view>
 #include <system_error>
 #include <type_traits>
 #include <utility>
@@ -83,17 +82,15 @@ struct Lookup;
 struct Execution;
 }  // namespace detail
 
-EPIX_EXPORT enum class SlotType { Buffer, TextureView, Entity };
 EPIX_EXPORT enum class NodeLifetime { Retained, Transient };
-EPIX_EXPORT struct SlotInfo {
-    std::string name;
-    SlotType type;
-    bool optional = false;
-};
+
+/** Identifies an output by its name or zero-based index in this run. */
+EPIX_EXPORT using SlotLabel = std::variant<std::size_t, std::string>;
+
 /** A published value owns its handle. Fetching it orders producer recording before
  * consumer recording; it does not wait for the GPU or freeze the resource contents. */
 EPIX_EXPORT struct SlotValue {
-    using Variant = std::variant<std::monostate, wgpu::Buffer, wgpu::TextureView, ecs::Entity>;
+    using Variant = std::variant<std::monostate, wgpu::Buffer, wgpu::TextureView, ecs::Entity, wgpu::Texture>;
     Variant data;
     static SlotValue absent() noexcept { return {}; }
     bool is_absent() const noexcept { return std::holds_alternative<std::monostate>(data); }
@@ -115,9 +112,9 @@ EPIX_EXPORT struct RunError {
     };
     struct MissingNode {};
     struct InvalidSlot {
-        enum class Reason { Unknown, AlreadySet, WrongType, RequiredAbsent, Unpublished, NullResource };
+        enum class Reason { Unknown, AlreadySet, NullResource };
         Reason reason;
-        std::string name;
+        SlotLabel slot;
     };
     struct Cycle {
         std::vector<NodeLocation> path;
@@ -154,7 +151,6 @@ EPIX_EXPORT class EPIX_API RenderContext {
  * Runs of this node for different views can overlap. */
 EPIX_EXPORT struct Node {
     virtual ~Node() = default;
-    virtual std::vector<SlotInfo> output() const { return {}; }
     // Initialize/refresh query state after structural ECS edits. Do not introduce new
     // archetypes here: an earlier node may already have refreshed its manual queries.
     virtual void prepare(ecs::World&) {}
@@ -197,19 +193,13 @@ EPIX_EXPORT struct TopologyError {
         friend bool operator==(const MissingEdge&, const MissingEdge&) noexcept = default;
     };
 
-    struct DuplicateOutput {
-        NodeLabel node;
-        std::string name;
-        friend bool operator==(const DuplicateOutput&, const DuplicateOutput&) = default;
-    };
     using Variant = std::variant<DuplicateSubGraph,
                                  MissingSubGraph,
                                  DuplicateNode,
                                  MissingNode,
                                  NullNode,
                                  DuplicateEdge,
-                                 MissingEdge,
-                                 DuplicateOutput>;
+                                 MissingEdge>;
 
     Variant data;
 
@@ -307,7 +297,7 @@ EPIX_EXPORT class EPIX_API RunnerContext {
 
         [[nodiscard]] Scope subgraph(GraphLabel, std::optional<ecs::Entity> view) const;
         [[nodiscard]] std::expected<void, RunError> run_node(NodeLabel) const;
-        [[nodiscard]] std::expected<SlotValue, RunError> get_slot(NodeLabel, std::string slot) const;
+        [[nodiscard]] std::expected<SlotValue, RunError> get_slot(NodeLabel, SlotLabel slot) const;
 
        private:
         friend class RunnerContext;
@@ -321,7 +311,7 @@ EPIX_EXPORT class EPIX_API RunnerContext {
      * Independent nodes may run in parallel. Started work is joined before returning a failure.
      * Child graphs only run through explicit requests. */
     [[nodiscard]] std::expected<void, RunError> run_all();
-    [[nodiscard]] std::expected<SlotValue, RunError> get_slot(NodeLabel, std::string slot);
+    [[nodiscard]] std::expected<SlotValue, RunError> get_slot(NodeLabel, SlotLabel slot);
     /** Drain recorded work in submission order. Returns an empty vector if there is no new work.
      * Submit the buffers in this order. The runner still caches the evaluated nodes. */
     [[nodiscard]] std::vector<wgpu::CommandBuffer> finish_commands();
@@ -343,10 +333,11 @@ EPIX_EXPORT class EPIX_API GraphContext {
 
     [[nodiscard]] GraphContext subgraph(GraphLabel, std::optional<ecs::Entity> view) const;
     [[nodiscard]] STDEXEC::task<std::expected<void, RunError>> run_node(NodeLabel) const;
-    [[nodiscard]] STDEXEC::task<std::expected<SlotValue, RunError>> get_slot(NodeLabel, std::string slot) const;
-    // Rejection leaves the draft unchanged. Propagate the error to fail the node, or
-    // recover in run(); only successful completion publishes the draft.
-    [[nodiscard]] std::expected<void, RunError> set_slot(std::string_view name, SlotValue value);
+    [[nodiscard]] STDEXEC::task<std::expected<SlotValue, RunError>> get_slot(NodeLabel, SlotLabel slot) const;
+    /** Publishes at an explicit index or gives a named output the lowest unused index.
+     * An index can be used without a name, and unused indices need not be filled.
+     * Rejection leaves the draft unchanged; only successful completion makes it readable. */
+    [[nodiscard]] std::expected<void, RunError> set_slot(SlotLabel slot, SlotValue value);
 
    private:
     friend struct detail::Evaluation;

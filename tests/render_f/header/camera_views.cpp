@@ -475,8 +475,6 @@ TEST(CameraRenderPlugin, top_level_consumer_reuses_camera_output_and_failed_fram
         Produce(const wgpu::Buffer& seed, const wgpu::Buffer& readback, unsigned& runs)
             : seed(seed), readback(readback), runs(runs) {}
 
-        std::vector<graph::SlotInfo> output() const override { return {{"scratch", graph::SlotType::Buffer}}; }
-
         STDEXEC::task<Result> run(graph::GraphContext& ctx, graph::RenderContext& render, const World& world,
                                  std::optional<Entity> view) const override {
             if (!view) co_return std::unexpected(graph::RunError{graph::NodeRunError::MissingView{}});
@@ -620,12 +618,6 @@ TEST(FrameGraphRecording, parallel_recording_consumes_gpu_slots_in_submission_or
         Record(Pass operation, const wgpu::Buffer& source, const wgpu::Buffer& seed, const wgpu::Texture& texture,
                const wgpu::Buffer& readback, RecordingGate& gate)
             : operation(operation), source(source), seed(seed), texture(texture), readback(readback), gate(gate) {}
-
-        std::vector<graph::SlotInfo> output() const override {
-            if (operation == Pass::Initialize)
-                return {{"scratch", graph::SlotType::Buffer}, {"color", graph::SlotType::TextureView}};
-            return {};
-        }
 
         STDEXEC::task<Result> run(graph::GraphContext& ctx, graph::RenderContext& render, const World& world,
                                  std::optional<Entity>) const override {

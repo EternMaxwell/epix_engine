@@ -7,7 +7,6 @@ namespace detail {
 struct NodeState {
     NodeLabel label;
     std::unique_ptr<Node> node;
-    std::vector<SlotInfo> outputs;
     NodeLifetime lifetime;
     std::vector<const NodeState*> predecessors{};
 

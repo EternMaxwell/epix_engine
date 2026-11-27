@@ -13,6 +13,7 @@
 #include <epix/render/schedule.hpp>
 #include <future>
 #include <latch>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -232,11 +233,8 @@ using Status = std::expected<void, fg::RunError>;
 using Task   = STDEXEC::task<Status>;
 using View   = std::optional<epix::ecs::Entity>;
 struct Probe : fg::Node {
-    std::vector<fg::SlotInfo> outputs;
     std::function<Task(fg::GraphContext&, View)> body;
-    Probe(std::vector<fg::SlotInfo> slots, std::function<Task(fg::GraphContext&, View)> fn)
-        : outputs(std::move(slots)), body(std::move(fn)) {}
-    std::vector<fg::SlotInfo> output() const override { return outputs; }
+    explicit Probe(std::function<Task(fg::GraphContext&, View)> fn) : body(std::move(fn)) {}
     Task run(fg::GraphContext& ctx, fg::RenderContext&, const epix::ecs::World&, View view) const override {
         return body(ctx, view);
     }
@@ -249,9 +247,8 @@ struct GraphTest : testing::Test {
     fg::RunnerContext runner() { return {root, world}; }
     static void add(fg::FrameGraph& graph,
                     PassNode label,
-                    std::vector<fg::SlotInfo> outputs,
                     std::function<Task(fg::GraphContext&, View)> fn) {
-        ASSERT_TRUE(graph.add_node<Probe>(label, std::move(outputs), std::move(fn)));
+        ASSERT_TRUE(graph.add_node<Probe>(label, std::move(fn)));
     }
 };
 Status evaluate(const fg::FrameGraph& graph, const epix::ecs::World& world, PassNode endpoint) {
@@ -262,6 +259,9 @@ TEST(frame_graph_retained, edge_editing_node_removal_and_replacement) {
     int alive = 0;
     {
         fg::FrameGraph graph;
+        const auto null_node = graph.add_node(PassNode::Lead, nullptr);
+        ASSERT_FALSE(null_node);
+        EXPECT_TRUE(std::holds_alternative<fg::TopologyError::NullNode>(null_node.error().data));
         ASSERT_TRUE(graph.add_node<TrackedNode>(PassNode::Lead, 1u, &alive).has_value());
         ASSERT_TRUE(graph.add_node<TrackedNode>(PassNode::Color, 4u, &alive).has_value());
         ASSERT_TRUE(graph.add_node<TrackedNode>(PassNode::Alpha, 4u, &alive).has_value());
@@ -501,24 +501,22 @@ TEST(frame_graph_retained, move_assignment_can_promote_a_child) {
 TEST_F(GraphTest, pull_two_outputs_once_per_runner_and_only_on_the_taken_branch) {
     auto& child    = root.add_sub_graph(SceneGraph::PostProcess)->get();
     unsigned seeds = 0, relays = 0, copies = 0, unused = 0;
-    add(root, PassNode::Lead, {{"a", fg::SlotType::Entity}, {"b", fg::SlotType::Entity}},
-        [&](fg::GraphContext& ctx, View) -> Task {
-            ++seeds;
-            if (auto r = ctx.set_slot("a", {epix::ecs::Entity::from_index(11)}); !r) co_return r;
-            co_return ctx.set_slot("b", {epix::ecs::Entity::from_index(22)});
-        });
-    add(child, PassNode::Color, {{"first", fg::SlotType::Entity}, {"second", fg::SlotType::Entity}},
-        [&](fg::GraphContext& ctx, View) -> Task {
-            ++relays;
-            for (auto [src, dst] : {std::pair{"b", "first"}, std::pair{"a", "second"}}) {
-                auto input = co_await ctx.get_slot(PassNode::Lead, src);
-                if (!input) co_return std::unexpected(input.error());
-                if (auto r = ctx.set_slot(dst, *input); !r) co_return r;
-            }
-            co_return Status{};
-        });
+    add(root, PassNode::Lead, [&](fg::GraphContext& ctx, View) -> Task {
+        ++seeds;
+        if (auto r = ctx.set_slot("a", {epix::ecs::Entity::from_index(11)}); !r) co_return r;
+        co_return ctx.set_slot("b", {epix::ecs::Entity::from_index(22)});
+    });
+    add(child, PassNode::Color, [&](fg::GraphContext& ctx, View) -> Task {
+        ++relays;
+        for (auto [src, dst] : {std::pair{"b", "first"}, std::pair{"a", "second"}}) {
+            auto input = co_await ctx.get_slot(PassNode::Lead, src);
+            if (!input) co_return std::unexpected(input.error());
+            if (auto r = ctx.set_slot(dst, *input); !r) co_return r;
+        }
+        co_return Status{};
+    });
     std::vector<std::size_t> observed;
-    add(root, PassNode::Tail, {}, [&](fg::GraphContext& ctx, View) -> Task {
+    add(root, PassNode::Tail, [&](fg::GraphContext& ctx, View) -> Task {
         ++copies;
         for (std::string name : {"first", "second"}) {
             // The task survives the temporary lookup handle.
@@ -530,7 +528,7 @@ TEST_F(GraphTest, pull_two_outputs_once_per_runner_and_only_on_the_taken_branch)
         }
         co_return Status{};
     });
-    add(root, PassNode::Depth, {}, [&](auto&, View) -> Task {
+    add(root, PassNode::Depth, [&](auto&, View) -> Task {
         ++unused;
         co_return Status{};
     });
@@ -569,16 +567,16 @@ TEST_F(GraphTest, run_all_visits_top_level_nodes_and_reuses_explicit_requests) {
             co_return Status{};
         };
     };
-    add(root, PassNode::Tail, {}, [&](auto& ctx, View view) -> Task {
+    add(root, PassNode::Tail, [&](auto& ctx, View view) -> Task {
         if (auto done = co_await ctx.run_node(PassNode::Alpha); !done) co_return done;
         EXPECT_FALSE(view);
         record(PassNode::Tail);
         co_return Status{};
     });
-    add(root, PassNode::Lead, {}, note(PassNode::Lead));
-    add(root, PassNode::Alpha, {}, note(PassNode::Alpha));
-    add(root, PassNode::Depth, {}, note(PassNode::Depth));
-    add(child, PassNode::Color, {}, note(PassNode::Color));
+    add(root, PassNode::Lead, note(PassNode::Lead));
+    add(root, PassNode::Alpha, note(PassNode::Alpha));
+    add(root, PassNode::Depth, note(PassNode::Depth));
+    add(child, PassNode::Color, note(PassNode::Color));
     ASSERT_TRUE(root.add_edge(PassNode::Lead, PassNode::Tail));
 
     auto eval = runner();
@@ -600,11 +598,11 @@ TEST_F(GraphTest, slot_request_outlives_the_subgraph_context_and_slot_name) {
     const std::string slot_name(256, 's');
     const auto view = epix::ecs::Entity::from_parts(17, 3);
     unsigned runs = 0;
-    add(child, PassNode::Color, {{slot_name, fg::SlotType::Entity}}, [&](auto& ctx, View selected_view) -> Task {
+    add(child, PassNode::Color, [&](auto& ctx, View selected_view) -> Task {
         ++runs;
         co_return ctx.set_slot(slot_name, {selected_view.value()});
     });
-    add(root, PassNode::Tail, {{"observed", fg::SlotType::Entity}}, [&](auto& ctx, View) -> Task {
+    add(root, PassNode::Tail, [&](auto& ctx, View) -> Task {
         // The caller's name and lookup handle are both destroyed before the task starts.
         auto pending = [&] {
             const auto scope = ctx.subgraph(SceneGraph::PostProcess, view);
@@ -614,17 +612,18 @@ TEST_F(GraphTest, slot_request_outlives_the_subgraph_context_and_slot_name) {
         auto missing_slot = ctx.subgraph(SceneGraph::PostProcess, view)
                                 .get_slot(PassNode::Color, std::string(256, 'x'));
         auto missing_node = ctx.subgraph(SceneGraph::PostProcess, view).run_node(PassNode::Depth);
+        EXPECT_EQ(runs, 0u);
         auto bad_slot = co_await std::move(missing_slot);
         EXPECT_FALSE(bad_slot);
         if (!bad_slot) {
             const auto* invalid = std::get_if<fg::RunError::InvalidSlot>(&bad_slot.error().data);
             EXPECT_NE(invalid, nullptr);
-            if (invalid) EXPECT_EQ(invalid->name, std::string(256, 'x'));
+            if (invalid) EXPECT_EQ(invalid->slot, fg::SlotLabel{std::string(256, 'x')});
         }
         auto bad_node = co_await std::move(missing_node);
         EXPECT_FALSE(bad_node);
         if (!bad_node) EXPECT_TRUE(std::holds_alternative<fg::RunError::MissingNode>(bad_node.error().data));
-        EXPECT_EQ(runs, 0u);
+        EXPECT_EQ(runs, 1u);
         auto input = co_await std::move(pending);
         if (!input) co_return std::unexpected(std::move(input).error());
         co_return ctx.set_slot("observed", *input);
@@ -643,11 +642,11 @@ TEST_F(GraphTest, pending_lookup_and_active_output_survive_growth_during_evaluat
     const auto first_view = Entity::from_parts(0, 3);
     auto& child = root.add_sub_graph(SceneGraph::PostProcess)->get();
     unsigned runs = 0;
-    add(child, PassNode::Color, {{"view", fg::SlotType::Entity}}, [&](auto& ctx, View view) -> Task {
+    add(child, PassNode::Color, [&](auto& ctx, View view) -> Task {
         ++runs;
         co_return ctx.set_slot("view", {view.value()});
     });
-    add(root, PassNode::Tail, {{"first", fg::SlotType::Entity}}, [&](auto& ctx, View) -> Task {
+    add(root, PassNode::Tail, [&](auto& ctx, View) -> Task {
         auto first = ctx.subgraph(SceneGraph::PostProcess, first_view).get_slot(PassNode::Color, "view");
         // Grow both lookup and execution storage while Tail holds a draft and a pending task.
         for (std::uint32_t i = 1; i < view_count; ++i) {
@@ -678,19 +677,19 @@ TEST_F(GraphTest, scope_uses_definition_and_full_view_and_falls_back_to_owners_v
     auto& post  = scene.add_sub_graph(SceneGraph::PostProcess)->get();
     auto& other = root.add_sub_graph(SceneGraph::Preview)->get().add_sub_graph(SceneGraph::PostProcess)->get();
     std::vector<View> shadow, base, paint;
-    add(root, PassNode::Shadows, {}, [&](auto&, View v) -> Task {
+    add(root, PassNode::Shadows, [&](auto&, View v) -> Task {
         shadow.push_back(v);
         co_return Status{};
     });
-    add(scene, PassNode::Color, {}, [&](auto& ctx, View v) -> Task {
+    add(scene, PassNode::Color, [&](auto& ctx, View v) -> Task {
         base.push_back(v);
         co_return co_await ctx.run_node(PassNode::Shadows);
     });
-    add(post, PassNode::Probe, {}, [&](auto& ctx, View v) -> Task {
+    add(post, PassNode::Probe, [&](auto& ctx, View v) -> Task {
         paint.push_back(v);
         co_return co_await ctx.run_node(PassNode::Color);
     });
-    add(other, PassNode::Probe, {}, [&](auto&, View v) -> Task {
+    add(other, PassNode::Probe, [&](auto&, View v) -> Task {
         paint.push_back(v);
         co_return Status{};
     });
@@ -712,11 +711,11 @@ TEST_F(GraphTest, nested_scope_keeps_its_parent_view_when_the_child_view_matches
     const auto left = Entity::from_parts(3, 1), right = Entity::from_parts(3, 2);
     auto& scene = root.add_sub_graph(SceneGraph::MainView)->get();
     auto& post  = scene.add_sub_graph(SceneGraph::PostProcess)->get();
-    add(scene, PassNode::Color, {{"view", fg::SlotType::Entity}}, [](auto& ctx, View view) -> Task {
+    add(scene, PassNode::Color, [](auto& ctx, View view) -> Task {
         co_return ctx.set_slot("view", {view.value()});
     });
     unsigned calls = 0;
-    add(post, PassNode::Probe, {}, [&](auto&, View view) -> Task {
+    add(post, PassNode::Probe, [&](auto&, View view) -> Task {
         EXPECT_FALSE(view);
         ++calls;
         co_return Status{};
@@ -736,15 +735,15 @@ TEST_F(GraphTest, nested_scope_keeps_its_parent_view_when_the_child_view_matches
 TEST_F(GraphTest, nearest_declaration_wins_and_unresolved_paths_never_fall_back) {
     auto& scene = root.add_sub_graph(SceneGraph::MainView)->get();
     int calls   = 0;
-    add(root, PassNode::Color, {{"x", fg::SlotType::Entity}}, [&](auto& ctx, View) -> Task {
+    add(root, PassNode::Color, [&](auto& ctx, View) -> Task {
         ++calls;
         co_return ctx.set_slot("x", {epix::ecs::Entity::from_index(1)});
     });
-    add(scene, PassNode::Color, {}, [&](auto&, View) -> Task {
+    add(scene, PassNode::Color, [&](auto&, View) -> Task {
         ++calls;
         co_return Status{};
     });
-    add(root, PassNode::Tail, {}, [](auto& ctx, View) -> Task {
+    add(root, PassNode::Tail, [](auto& ctx, View) -> Task {
         auto slot = co_await ctx.subgraph(SceneGraph::MainView, {}).get_slot(PassNode::Color, "x");
         if (!slot) co_return std::unexpected(std::move(slot).error());
         co_return Status{};
@@ -755,7 +754,7 @@ TEST_F(GraphTest, nearest_declaration_wins_and_unresolved_paths_never_fall_back)
         const auto* slot = std::get_if<fg::RunError::InvalidSlot>(&result.error().data);
         ASSERT_NE(slot, nullptr);
         EXPECT_EQ(slot->reason, fg::RunError::InvalidSlot::Reason::Unknown);
-        EXPECT_EQ(slot->name, "x");
+        EXPECT_EQ(slot->slot, fg::SlotLabel{"x"});
         ASSERT_TRUE(result.error().location);
         EXPECT_EQ(result.error().location->graph_path, (std::vector<fg::GraphLabel>{SceneGraph::MainView}));
     };
@@ -769,21 +768,21 @@ TEST_F(GraphTest, nearest_declaration_wins_and_unresolved_paths_never_fall_back)
     auto absent = run.run_node(PassNode::Depth);
     ASSERT_FALSE(absent);
     EXPECT_TRUE(std::holds_alternative<fg::RunError::MissingNode>(absent.error().data));
-    EXPECT_EQ(calls, 0);
+    EXPECT_EQ(calls, 1);  // The local node ran, but it did not publish "x". The parent was not used.
 }
 
 TEST_F(GraphTest, effect_edges_force_predecessors_and_cycle_witness_follows_live_waits) {
     unsigned seeds = 0, sinks = 0, relays = 0;
     auto& child = root.add_sub_graph(SceneGraph::PostProcess)->get();
-    add(root, PassNode::Lead, {}, [&](auto&, View) -> Task {
+    add(root, PassNode::Lead, [&](auto&, View) -> Task {
         ++seeds;
         co_return Status{};
     });
-    add(child, PassNode::Color, {}, [&](auto& ctx, View) -> Task {
+    add(child, PassNode::Color, [&](auto& ctx, View) -> Task {
         ++relays;
         co_return co_await ctx.run_node(PassNode::Lead);
     });
-    add(root, PassNode::Tail, {}, [&](auto& ctx, View) -> Task {
+    add(root, PassNode::Tail, [&](auto& ctx, View) -> Task {
         ++sinks;
         co_return co_await ctx.subgraph(SceneGraph::PostProcess, {}).run_node(PassNode::Color);
     });
@@ -815,7 +814,7 @@ TEST_F(GraphTest, effect_edges_force_predecessors_and_cycle_witness_follows_live
 TEST_F(GraphTest, diamond_runs_the_common_effect_once_and_unrequested_cycles_do_not_run) {
     std::vector<PassNode> seen;
     for (auto n : {PassNode::Lead, PassNode::Color, PassNode::Alpha, PassNode::Tail, PassNode::Depth})
-        add(root, n, {}, [&, n](auto&, View) -> Task {
+        add(root, n, [&, n](auto&, View) -> Task {
             seen.push_back(n);
             co_return Status{};
         });
@@ -850,7 +849,7 @@ TEST_F(GraphTest, run_all_overlaps_roots_and_evaluates_their_shared_producer_onc
     const auto entity = world.spawn().id();
     std::atomic<unsigned> calls = 0;
     for (auto label : {PassNode::Lead, PassNode::Tail}) {
-        add(root, label, {}, [&](auto& ctx, View) -> Task {
+        add(root, label, [&](auto& ctx, View) -> Task {
             if (!parallel.meet()) throw std::runtime_error("top-level nodes did not overlap");
             auto value = co_await ctx.get_slot(PassNode::Color, "entity");
             if (!value) co_return std::unexpected(std::move(value).error());
@@ -858,7 +857,7 @@ TEST_F(GraphTest, run_all_overlaps_roots_and_evaluates_their_shared_producer_onc
             co_return Status{};
         });
     }
-    add(root, PassNode::Color, {{"entity", fg::SlotType::Entity}}, [&](auto& ctx, View) -> Task {
+    add(root, PassNode::Color, [&](auto& ctx, View) -> Task {
         ++calls;
         co_return ctx.set_slot("entity", {entity});
     });
@@ -877,11 +876,11 @@ TEST_F(GraphTest, run_all_joins_started_work_before_propagating_an_exception) {
     std::latch release_sibling{1};
     std::atomic<unsigned> completed = 0;
     auto& child = root.add_sub_graph(SceneGraph::PostProcess)->get();
-    add(child, PassNode::Probe, {}, [&](auto&, View) -> Task {
+    add(child, PassNode::Probe, [&](auto&, View) -> Task {
         release_sibling.wait();
         co_return Status{};
     });
-    add(root, PassNode::Lead, {}, [&](auto&, View) -> Task {
+    add(root, PassNode::Lead, [&](auto&, View) -> Task {
         if (!parallel.meet()) throw std::runtime_error("top-level nodes did not overlap");
         struct NotifyOnUnwind {
             std::promise<void>& signal;
@@ -890,7 +889,7 @@ TEST_F(GraphTest, run_all_joins_started_work_before_propagating_an_exception) {
         throw std::logic_error("failed root");
         co_return Status{};
     });
-    add(root, PassNode::Tail, {}, [&](auto& ctx, View) -> Task {
+    add(root, PassNode::Tail, [&](auto& ctx, View) -> Task {
         if (!parallel.meet()) throw std::runtime_error("top-level nodes did not overlap");
         // Even if this root starts on the caller, it suspends before waiting
         // for the latch. Without the join, the caller could return early.
@@ -916,7 +915,7 @@ TEST_F(GraphTest, run_all_joins_started_work_before_propagating_an_exception) {
 TEST_F(GraphTest, run_all_checks_other_edges_in_a_direct_chain) {
     std::vector<PassNode> seen;
     for (auto node : {PassNode::Lead, PassNode::Color, PassNode::Tail}) {
-        add(root, node, {}, [&, node](auto&, View) -> Task {
+        add(root, node, [&, node](auto&, View) -> Task {
             seen.push_back(node);
             co_return Status{};
         });
@@ -935,14 +934,14 @@ TEST_F(GraphTest, run_all_checks_other_edges_in_a_direct_chain) {
 TEST_F(GraphTest, run_all_visits_pending_roots_before_a_cached_failure) {
     unsigned before = 0;
     unsigned after = 0;
-    add(root, PassNode::Lead, {}, [&](auto&, View) -> Task {
+    add(root, PassNode::Lead, [&](auto&, View) -> Task {
         ++before;
         co_return Status{};
     });
-    add(root, PassNode::Color, {}, [](auto&, View) -> Task {
+    add(root, PassNode::Color, [](auto&, View) -> Task {
         co_return std::unexpected(fg::RunError{fg::NodeRunError::MissingView{}});
     });
-    add(root, PassNode::Tail, {}, [&](auto&, View) -> Task {
+    add(root, PassNode::Tail, [&](auto&, View) -> Task {
         ++after;
         co_return Status{};
     });
@@ -961,11 +960,11 @@ TEST_F(GraphTest, run_all_visits_pending_roots_before_a_cached_failure) {
 
 TEST_F(GraphTest, run_all_detects_cycles_between_top_level_requests) {
     TwoBranchGate parallel;
-    add(root, PassNode::Lead, {}, [&](auto& ctx, View) -> Task {
+    add(root, PassNode::Lead, [&](auto& ctx, View) -> Task {
         if (!parallel.meet()) throw std::runtime_error("top-level nodes did not overlap");
         co_return co_await ctx.run_node(PassNode::Tail);
     });
-    add(root, PassNode::Tail, {}, [&](auto& ctx, View) -> Task {
+    add(root, PassNode::Tail, [&](auto& ctx, View) -> Task {
         if (!parallel.meet()) throw std::runtime_error("top-level nodes did not overlap");
         co_return co_await ctx.run_node(PassNode::Lead);
     });
@@ -986,11 +985,11 @@ TEST_F(GraphTest, when_all_runs_independent_views_in_parallel_and_shares_a_root_
     const auto right = world.spawn().id();
     const auto shadow = world.spawn().id();
     auto& views = root.add_sub_graph(SceneGraph::MainView)->get();
-    add(root, PassNode::Shadows, {{"map", fg::SlotType::Entity}}, [&](auto& ctx, View) -> Task {
+    add(root, PassNode::Shadows, [&](auto& ctx, View) -> Task {
         ++shadow_calls;
         co_return ctx.set_slot("map", fg::SlotValue{shadow});
     });
-    add(views, PassNode::Color, {{"view", fg::SlotType::Entity}}, [&](auto& ctx, View view) -> Task {
+    add(views, PassNode::Color, [&](auto& ctx, View view) -> Task {
         if (!before_dependency.meet()) throw std::runtime_error("view nodes did not overlap");
         auto result = co_await ctx.get_slot(PassNode::Shadows, "map");
         if (!result) co_return std::unexpected(std::move(result).error());
@@ -998,7 +997,7 @@ TEST_F(GraphTest, when_all_runs_independent_views_in_parallel_and_shares_a_root_
         if (!after_dependency.meet()) throw std::runtime_error("views did not resume independently");
         co_return ctx.set_slot("view", fg::SlotValue{*view});
     });
-    add(root, PassNode::Tail, {}, [&](auto& ctx, View) -> Task {
+    add(root, PassNode::Tail, [&](auto& ctx, View) -> Task {
         auto [a, b] = co_await STDEXEC::when_all(ctx.subgraph(SceneGraph::MainView, left).get_slot(PassNode::Color, "view"),
                                                 ctx.subgraph(SceneGraph::MainView, right).get_slot(PassNode::Color, "view"));
         if (!a) co_return std::unexpected(std::move(a).error());
@@ -1018,15 +1017,14 @@ TEST_F(GraphTest, when_all_can_request_two_outputs_from_one_producer) {
     unsigned calls = 0;
     const auto first = world.spawn().id();
     const auto second = world.spawn().id();
-    add(root, PassNode::Color, {{"first", fg::SlotType::Entity}, {"second", fg::SlotType::Entity}},
-        [&](auto& ctx, View) -> Task {
-            ++calls;
-            if (auto published = ctx.set_slot("first", fg::SlotValue{first}); !published) co_return published;
-            co_return ctx.set_slot("second", fg::SlotValue{second});
-        });
-    add(root, PassNode::Tail, {}, [&](auto& ctx, View) -> Task {
+    add(root, PassNode::Color, [&](auto& ctx, View) -> Task {
+        ++calls;
+        if (auto published = ctx.set_slot("first", fg::SlotValue{first}); !published) co_return published;
+        co_return ctx.set_slot("second", fg::SlotValue{second});
+    });
+    add(root, PassNode::Tail, [&](auto& ctx, View) -> Task {
         auto [a, b] = co_await STDEXEC::when_all(ctx.get_slot(PassNode::Color, "first"),
-                                                ctx.get_slot(PassNode::Color, "second"));
+                                                ctx.get_slot(PassNode::Color, 1u));
         if (!a) co_return std::unexpected(std::move(a).error());
         if (!b) co_return std::unexpected(std::move(b).error());
         EXPECT_EQ(*a, fg::SlotValue{first});
@@ -1040,14 +1038,14 @@ TEST_F(GraphTest, when_all_can_request_two_outputs_from_one_producer) {
 TEST_F(GraphTest, when_all_detects_wait_cycles_between_sibling_branches) {
     TwoBranchGate parallel;
     const auto add_branch = [&](PassNode self, PassNode other) {
-        add(root, self, {}, [&, other](auto& ctx, View) -> Task {
+        add(root, self, [&, other](auto& ctx, View) -> Task {
             if (!parallel.meet()) throw std::runtime_error("dependent branches did not overlap");
             co_return co_await ctx.run_node(other);
         });
     };
     add_branch(PassNode::Lead, PassNode::Color);
     add_branch(PassNode::Color, PassNode::Lead);
-    add(root, PassNode::Tail, {}, [](auto& ctx, View) -> Task {
+    add(root, PassNode::Tail, [](auto& ctx, View) -> Task {
         auto [a, b] = co_await STDEXEC::when_all(ctx.run_node(PassNode::Lead), ctx.run_node(PassNode::Color));
         EXPECT_FALSE(a);
         EXPECT_FALSE(b);
@@ -1070,17 +1068,17 @@ TEST_F(GraphTest, when_all_detects_wait_cycles_between_sibling_branches) {
 TEST_F(GraphTest, an_exception_in_when_all_does_not_cancel_another_started_producer) {
     TwoBranchGate parallel;
     std::atomic<unsigned> finished{0};
-    add(root, PassNode::Lead, {}, [&](auto&, View) -> Task {
+    add(root, PassNode::Lead, [&](auto&, View) -> Task {
         if (!parallel.meet()) throw std::runtime_error("dependent branches did not overlap");
         throw std::logic_error("failed branch");
         co_return Status{};
     });
-    add(root, PassNode::Color, {}, [&](auto&, View) -> Task {
+    add(root, PassNode::Color, [&](auto&, View) -> Task {
         if (!parallel.meet()) throw std::runtime_error("dependent branches did not overlap");
         ++finished;
         co_return Status{};
     });
-    add(root, PassNode::Tail, {}, [](auto& ctx, View) -> Task {
+    add(root, PassNode::Tail, [](auto& ctx, View) -> Task {
         co_await STDEXEC::when_all(ctx.run_node(PassNode::Lead), ctx.run_node(PassNode::Color));
         co_return Status{};
     });
@@ -1094,7 +1092,7 @@ TEST_F(GraphTest, an_exception_in_when_all_does_not_cancel_another_started_produ
 TEST_F(GraphTest, existing_edges_survive_growth_and_replacement_does_not_restore_removed_edges) {
     std::vector<PassNode> seen;
     const auto add_effect = [&](PassNode label) {
-        add(root, label, {}, [&, label](auto&, View) -> Task {
+        add(root, label, [&, label](auto&, View) -> Task {
             seen.push_back(label);
             co_return Status{};
         });
@@ -1114,69 +1112,148 @@ TEST_F(GraphTest, existing_edges_survive_growth_and_replacement_does_not_restore
     EXPECT_EQ(seen, (std::vector<PassNode>{PassNode::Color, PassNode::Tail}));
 }
 
-TEST_F(GraphTest, rejected_draft_never_publishes_even_the_successfully_assigned_slots) {
+TEST_F(GraphTest, failed_publication_does_not_expose_a_partial_result) {
     using Reason = fg::RunError::InvalidSlot::Reason;
-    for (auto reason :
-         {Reason::Unknown, Reason::AlreadySet, Reason::WrongType, Reason::RequiredAbsent, Reason::Unpublished,
-          Reason::NullResource}) {
-        int calls = 0;
-        add(root, PassNode::Probe, {{"ok", fg::SlotType::Entity}, {"required", fg::SlotType::Buffer}},
-            [&, reason](auto& ctx, View) -> Task {
-                ++calls;
-                const auto entity = epix::ecs::Entity::from_index(9);
-                auto wrote = ctx.set_slot("ok", {entity});
-                if (!wrote) co_return wrote;
-                switch (reason) {
-                    case Reason::Unknown:
-                        co_return ctx.set_slot("typo", {entity});
-                    case Reason::AlreadySet:
-                        co_return ctx.set_slot("ok", {entity});
-                    case Reason::WrongType:
-                        co_return ctx.set_slot("required", {entity});
-                    case Reason::RequiredAbsent:
-                        co_return ctx.set_slot("required", fg::SlotValue::absent());
-                    case Reason::Unpublished:
-                        co_return Status{};
-                    case Reason::NullResource:
-                        co_return ctx.set_slot("required", {wgpu::Buffer{}});
-                }
-                std::unreachable();
-            });
-        {
-            auto run = runner();
-            for (auto slot : {"ok", "required"}) {
-                auto value = run.get_slot(PassNode::Probe, slot);
-                ASSERT_FALSE(value);
-                EXPECT_EQ(std::get<fg::RunError::InvalidSlot>(value.error().data).reason, reason);
-                ASSERT_TRUE(value.error().location);
-                EXPECT_EQ(value.error().location->node, PassNode::Probe);
-            }
-            EXPECT_EQ(calls, 1);
-        }
-        ASSERT_TRUE(root.remove_node(PassNode::Probe));
-    }
+    int calls = 0;
+    add(root, PassNode::Lead, [](auto&, View) -> Task { co_return Status{}; });
+    add(root, PassNode::Probe, [&](auto& ctx, View) -> Task {
+        ++calls;
+        const auto entity = epix::ecs::Entity::from_index(9);
+        if (auto wrote = ctx.set_slot("ok", {entity}); !wrote) co_return wrote;
+        if (auto done = co_await ctx.run_node(PassNode::Lead); !done) co_return done;
+        co_return ctx.set_slot("ok", {entity});
+    });
+    const auto expect_producer_error = [](const std::expected<fg::SlotValue, fg::RunError>& result) {
+        ASSERT_FALSE(result);
+        const auto* error = std::get_if<fg::RunError::InvalidSlot>(&result.error().data);
+        ASSERT_NE(error, nullptr);
+        EXPECT_EQ(error->reason, Reason::AlreadySet);
+        EXPECT_EQ(error->slot, fg::SlotLabel{"ok"});
+        ASSERT_TRUE(result.error().location);
+        EXPECT_EQ(result.error().location->node, PassNode::Probe);
+    };
+    add(root, PassNode::Tail, [&](auto& ctx, View) -> Task {
+        auto [published, missing] = co_await STDEXEC::when_all(ctx.get_slot(PassNode::Probe, 0u),
+                                                             ctx.get_slot(PassNode::Probe, "unknown"));
+        expect_producer_error(published);
+        expect_producer_error(missing);
+        co_return Status{};
+    });
+
+    auto run = runner();
+    ASSERT_TRUE(run.run_node(PassNode::Tail));
+    for (auto label : {fg::SlotLabel{"ok"}, fg::SlotLabel{0u}, fg::SlotLabel{"unknown"}})
+        expect_producer_error(run.get_slot(PassNode::Probe, std::move(label)));
+    EXPECT_EQ(calls, 1);
 }
 
-TEST_F(GraphTest, optional_absence_is_data_and_subgraph_selection_cannot_redirect_publication) {
-    ASSERT_TRUE(root.add_sub_graph(SceneGraph::Preview));
-    add(root, PassNode::Probe,
-        {{"explicit", fg::SlotType::Buffer, true},
-         {"implicit", fg::SlotType::Entity, true},
-         {"value", fg::SlotType::Entity}},
-        [](auto& ctx, View) -> Task {
-            auto scoped = ctx.subgraph(SceneGraph::Preview, std::nullopt);
-            if (auto done = scoped.set_slot("explicit", fg::SlotValue::absent()); !done) co_return done;
-            co_return scoped.set_slot("value", {epix::ecs::Entity::from_index(6)});
-        });
+TEST_F(GraphTest, null_native_handles_do_not_consume_names_or_indices) {
+    using Reason = fg::RunError::InvalidSlot::Reason;
+    add(root, PassNode::Probe, [](auto& ctx, View) -> Task {
+        const auto publish = [&](fg::SlotValue value) {
+            const auto rejected = ctx.set_slot("resource", std::move(value));
+            EXPECT_FALSE(rejected);
+            if (rejected) return;
+            const auto* error = std::get_if<fg::RunError::InvalidSlot>(&rejected.error().data);
+            ASSERT_NE(error, nullptr);
+            EXPECT_EQ(error->reason, Reason::NullResource);
+            EXPECT_EQ(error->slot, fg::SlotLabel{"resource"});
+        };
+        publish({wgpu::Buffer{}});
+        publish({wgpu::TextureView{}});
+        publish({wgpu::Texture{}});
+        co_return ctx.set_slot("resource", fg::SlotValue::absent());
+    });
     auto run = runner();
-    for (auto s : {"implicit", "explicit"}) {
-        auto v = run.get_slot(PassNode::Probe, s);
-        ASSERT_TRUE(v);
-        EXPECT_TRUE(v->is_absent());
-    }
-    auto value = run.get_slot(PassNode::Probe, "value");
-    ASSERT_TRUE(value);
-    EXPECT_EQ(std::get<epix::ecs::Entity>(value->data).index, 6u);
+    const auto result = run.get_slot(PassNode::Probe, 0u);
+    ASSERT_TRUE(result);
+    EXPECT_TRUE(result->is_absent());
+    EXPECT_FALSE(run.get_slot(PassNode::Probe, 1u));
+}
+
+TEST_F(GraphTest, numeric_publication_does_not_require_a_name_or_dense_indices) {
+    using Reason = fg::RunError::InvalidSlot::Reason;
+    const auto named     = world.spawn().id();
+    const auto indexed   = world.spawn().id();
+    const auto after_gap = world.spawn().id();
+    constexpr auto sparse = std::numeric_limits<std::size_t>::max();
+    add(root, PassNode::Probe, [&](auto& ctx, View) -> Task {
+        if (auto r = ctx.set_slot(sparse, {indexed}); !r) co_return r;
+        if (auto r = ctx.set_slot(2u, fg::SlotValue::absent()); !r) co_return r;
+        if (auto r = ctx.set_slot("named", {named}); !r) co_return r;
+        for (const auto index : {std::size_t{0}, sparse}) {
+            const auto duplicate = ctx.set_slot(index, {after_gap});
+            EXPECT_FALSE(duplicate);
+            if (!duplicate) {
+                const auto& error = std::get<fg::RunError::InvalidSlot>(duplicate.error().data);
+                EXPECT_EQ(error.reason, Reason::AlreadySet);
+                EXPECT_EQ(error.slot, fg::SlotLabel{index});
+            }
+        }
+        if (auto r = ctx.set_slot(1u, fg::SlotValue::absent()); !r) co_return r;
+        co_return ctx.set_slot("next", {after_gap});
+    });
+
+    auto run = runner();
+    EXPECT_EQ(run.get_slot(PassNode::Probe, sparse), fg::SlotValue{indexed});
+    EXPECT_FALSE(run.get_slot(PassNode::Probe, std::to_string(sparse)));
+    EXPECT_EQ(run.get_slot(PassNode::Probe, 0u), fg::SlotValue{named});
+    EXPECT_EQ(run.get_slot(PassNode::Probe, "named"), fg::SlotValue{named});
+    EXPECT_EQ(run.get_slot(PassNode::Probe, 1u), fg::SlotValue::absent());
+    EXPECT_EQ(run.get_slot(PassNode::Probe, 2u), fg::SlotValue::absent());
+    EXPECT_EQ(run.get_slot(PassNode::Probe, 3u), fg::SlotValue{after_gap});
+    EXPECT_FALSE(run.get_slot(PassNode::Probe, 4u));
+    EXPECT_FALSE(run.get_slot(PassNode::Probe, sparse - 1));
+}
+
+TEST_F(GraphTest, each_view_publishes_its_own_outputs_and_indices) {
+    using epix::ecs::Entity;
+    using Reason = fg::RunError::InvalidSlot::Reason;
+    auto& child = root.add_sub_graph(SceneGraph::Preview)->get();
+    ASSERT_TRUE(child.add_sub_graph(SceneGraph::PostProcess));
+    const auto left = Entity::from_index(6);
+    const auto right = Entity::from_index(7);
+    unsigned calls = 0;
+    add(child, PassNode::Probe, [&](auto& ctx, View view) -> Task {
+        ++calls;
+        // A different lookup scope must not redirect publication.
+        auto scoped = ctx.subgraph(SceneGraph::PostProcess, view);
+        if (view == left) {
+            if (auto done = scoped.set_slot("z", fg::SlotValue::absent()); !done) co_return done;
+        }
+        co_return scoped.set_slot("a", {*view});
+    });
+
+    auto run = runner();
+    auto left_scope = run.subgraph(SceneGraph::Preview, left);
+    auto right_scope = run.subgraph(SceneGraph::Preview, right);
+
+    // Missing is distinct from an explicit absent value. A first lookup by an invalid
+    // index still runs the node, since its published outputs are only known afterward.
+    const auto missing = right_scope.get_slot(PassNode::Probe, 1u);
+    ASSERT_FALSE(missing);
+    const auto* error = std::get_if<fg::RunError::InvalidSlot>(&missing.error().data);
+    ASSERT_NE(error, nullptr);
+    EXPECT_EQ(error->reason, Reason::Unknown);
+    EXPECT_EQ(error->slot, fg::SlotLabel{1u});
+    EXPECT_NE(fg::to_string(missing.error()).find("#1"), std::string::npos);
+    EXPECT_EQ(calls, 1);
+    EXPECT_FALSE(right_scope.get_slot(PassNode::Probe, "z"));
+
+    const auto explicit_absent = left_scope.get_slot(PassNode::Probe, "z");
+    ASSERT_TRUE(explicit_absent);
+    EXPECT_TRUE(explicit_absent->is_absent());
+    EXPECT_EQ(left_scope.get_slot(PassNode::Probe, 0u).value(), *explicit_absent);
+
+    const auto left_value = left_scope.get_slot(PassNode::Probe, "a");
+    const auto right_value = right_scope.get_slot(PassNode::Probe, "a");
+    ASSERT_TRUE(left_value);
+    ASSERT_TRUE(right_value);
+    EXPECT_EQ(std::get<Entity>(left_value->data), left);
+    EXPECT_EQ(std::get<Entity>(right_value->data), right);
+    EXPECT_EQ(left_scope.get_slot(PassNode::Probe, 1u).value(), *left_value);
+    EXPECT_EQ(right_scope.get_slot(PassNode::Probe, 0u).value(), *right_value);
+    EXPECT_EQ(calls, 2);
 }
 
 TEST_F(GraphTest, local_failure_keeps_original_producer_and_diagnostics_through_a_consumer) {
@@ -1185,11 +1262,11 @@ TEST_F(GraphTest, local_failure_keeps_original_producer_and_diagnostics_through_
     int calls  = 0;
     const fg::NodeRunError cause =
         fg::NodeRunError::Custom{std::make_error_code(std::errc::invalid_argument), "bad format"};
-    add(view, PassNode::Color, {{"color", fg::SlotType::Entity}}, [&](auto&, View) -> Task {
+    add(view, PassNode::Color, [&](auto&, View) -> Task {
         ++calls;
         co_return std::unexpected(cause);
     });
-    add(root, PassNode::Tail, {}, [&](auto& ctx, View) -> Task {
+    add(root, PassNode::Tail, [&](auto& ctx, View) -> Task {
         co_return co_await ctx.subgraph(SceneGraph::MainView, v).run_node(PassNode::Color);
     });
     auto run = runner();
@@ -1212,53 +1289,27 @@ TEST_F(GraphTest, local_failure_keeps_original_producer_and_diagnostics_through_
     EXPECT_EQ(calls, 1);
 }
 
-TEST_F(GraphTest, output_schema_is_snapshotted_once_and_duplicate_names_rejected_at_installation) {
-    struct Schema : fg::Node {
-        unsigned& queries;
-        bool duplicate;
-        Schema(unsigned& count, bool dup) : queries(count), duplicate(dup) {}
-        std::vector<fg::SlotInfo> output() const override {
-            ++queries;
-            return {{"a", fg::SlotType::Buffer, true}, {duplicate ? "a" : "b", fg::SlotType::Buffer, true}};
-        }
-        Task run(fg::GraphContext&, fg::RenderContext&, const epix::ecs::World&, View) const override {
-            co_return Status{};
-        }
-    };
-    unsigned calls = 0;
-    EXPECT_FALSE(root.add_node(PassNode::Lead, nullptr));
-    auto bad = root.add_node<Schema>(PassNode::Lead, calls, true);
-    ASSERT_FALSE(bad);
-    EXPECT_TRUE(std::holds_alternative<fg::TopologyError::DuplicateOutput>(bad.error().data));
-    ASSERT_TRUE(root.add_node<Schema>(PassNode::Lead, calls, false));
-    EXPECT_FALSE(root.add_node<Schema>(PassNode::Lead, calls, false));
-    EXPECT_EQ(calls, 2u);
-    EXPECT_TRUE(runner().get_slot(PassNode::Lead, "a"));
-    EXPECT_TRUE(runner().get_slot(PassNode::Lead, "b"));
-    EXPECT_EQ(calls, 2u);
-}
-
 TEST_F(GraphTest, stopped_and_thrown_tasks_do_not_leave_spurious_active_cycles) {
     unsigned throws = 0, stops = 0;
-    add(root, PassNode::Lead, {}, [&](auto&, View) -> Task {
+    add(root, PassNode::Lead, [&](auto&, View) -> Task {
         ++throws;
         throw std::runtime_error("node exception");
         co_return Status{};
     });
-    add(root, PassNode::Tail, {}, [&](auto&, View) -> Task {
+    add(root, PassNode::Tail, [&](auto&, View) -> Task {
         ++stops;
         co_await STDEXEC::just_stopped();
         co_return Status{};
     });
     for (auto blocked : {PassNode::Color, PassNode::Alpha}) {
-        add(root, blocked, {}, [](auto&, View) -> Task {
+        add(root, blocked, [](auto&, View) -> Task {
             ADD_FAILURE() << "node ran despite a failed predecessor";
             co_return Status{};
         });
     }
     ASSERT_TRUE(root.add_edge(PassNode::Lead, PassNode::Color));
     ASSERT_TRUE(root.add_edge(PassNode::Tail, PassNode::Alpha));
-    add(root, PassNode::Probe, {}, [](auto&, View) -> Task { co_return Status{}; });
+    add(root, PassNode::Probe, [](auto&, View) -> Task { co_return Status{}; });
     auto run = runner();
     for (int i = 0; i < 2; i++) {
         EXPECT_THROW((void)run.run_node(PassNode::Color), std::runtime_error);
@@ -1279,18 +1330,18 @@ TEST_F(GraphTest, stopped_and_thrown_tasks_do_not_leave_spurious_active_cycles) 
 TEST_F(GraphTest, first_await_selects_the_next_producer_and_a_rejected_write_can_be_handled) {
     std::uint32_t choice = 0;
     std::vector<PassNode> effects;
-    add(root, PassNode::Probe, {{"selection", fg::SlotType::Entity}}, [&](auto& ctx, View) -> Task {
+    add(root, PassNode::Probe, [&](auto& ctx, View) -> Task {
         if (auto first = ctx.set_slot("selection", {epix::ecs::Entity::from_index(choice)}); !first) co_return first;
         auto duplicate = ctx.set_slot("selection", {epix::ecs::Entity::from_index(1 - choice)});
         EXPECT_FALSE(duplicate);  // handled locally: publication must retain the original value
         co_return Status{};
     });
     for (auto label : {PassNode::Lead, PassNode::Depth})
-        add(root, label, {}, [&, label](auto&, View) -> Task {
+        add(root, label, [&, label](auto&, View) -> Task {
             effects.push_back(label);
             co_return Status{};
         });
-    add(root, PassNode::Tail, {}, [](auto& ctx, View) -> Task {
+    add(root, PassNode::Tail, [](auto& ctx, View) -> Task {
         auto lead  = ctx.run_node(PassNode::Lead);
         auto depth = ctx.run_node(PassNode::Depth);
         auto pick = co_await ctx.get_slot(PassNode::Probe, "selection");

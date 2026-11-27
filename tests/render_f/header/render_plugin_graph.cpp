@@ -399,8 +399,6 @@ TEST(texture_cache, parallel_graph_nodes_borrow_distinct_textures_and_reuse_them
 
         Borrow(const wgpu::TextureDescriptor& descriptor, Gate& gate) : descriptor(descriptor), gate(gate) {}
 
-        std::vector<fg::SlotInfo> output() const override { return {{"view", fg::SlotType::TextureView}}; }
-
         STDEXEC::task<Result> run(fg::GraphContext& ctx,
                                   fg::RenderContext&,
                                   const ecs::World& world,
@@ -1031,11 +1029,10 @@ float4 from_snapshot() : SV_Target0 {
     EXPECT_EQ(pixels, (std::array<std::uint8_t, 8>{255, 0, 0, 255, 0, 255, 0, 255}));
 }
 
-TEST(render_plugin_graph, consumer_binds_and_samples_a_texture_from_a_graph_slot) {
+TEST(render_plugin_graph, consumer_copies_and_samples_textures_from_graph_slots) {
     using Result = std::expected<void, fg::RunError>;
-    enum class Pass { Produce, Sample };
+    enum class Pass { Produce, Copy, Sample };
     struct Produce final : fg::Node {
-        std::vector<fg::SlotInfo> output() const override { return {{"color", fg::SlotType::TextureView}}; }
 
         STDEXEC::task<Result> run(fg::GraphContext& ctx,
                                   fg::RenderContext& render,
@@ -1045,7 +1042,7 @@ TEST(render_plugin_graph, consumer_binds_and_samples_a_texture_from_a_graph_slot
                 wgpu::TextureDescriptor{}
                     .setSize({1, 1, 1})
                     .setFormat(wgpu::TextureFormat::eRGBA8Unorm)
-                    .setUsage(wgpu::TextureUsage::eTextureBinding | wgpu::TextureUsage::eRenderAttachment));
+                    .setUsage(wgpu::TextureUsage::eCopySrc | wgpu::TextureUsage::eRenderAttachment));
             const auto attachment = wgpu::RenderPassColorAttachment{}
                                         .setView(source.default_view)
                                         .setDepthSlice(~0u)
@@ -1055,7 +1052,29 @@ TEST(render_plugin_graph, consumer_binds_and_samples_a_texture_from_a_graph_slot
             render.command_encoder()
                 .beginRenderPass(wgpu::RenderPassDescriptor{}.setColorAttachments(std::span{&attachment, 1}))
                 .end();
-            co_return ctx.set_slot("color", {source.default_view});
+            co_return ctx.set_slot("color", {source.texture});
+        }
+    };
+
+    struct Copy final : fg::Node {
+
+        STDEXEC::task<Result> run(fg::GraphContext& ctx,
+                                  fg::RenderContext& render,
+                                  const ecs::World& world,
+                                  std::optional<ecs::Entity>) const override {
+            auto slot = co_await ctx.get_slot(Pass::Produce, "color");
+            if (!slot) co_return std::unexpected(std::move(slot.error()));
+            const auto& source = std::get<wgpu::Texture>(slot->data);
+            const wgpu::Extent3D extent{source.getWidth(), source.getHeight(), 1};
+            const auto destination = world.resource<render_resource::TextureCache>().get(
+                wgpu::TextureDescriptor{}
+                    .setSize(extent)
+                    .setFormat(source.getFormat())
+                    .setUsage(wgpu::TextureUsage::eCopyDst | wgpu::TextureUsage::eTextureBinding));
+            render.command_encoder().copyTextureToTexture(wgpu::TexelCopyTextureInfo{}.setTexture(source),
+                                                          wgpu::TexelCopyTextureInfo{}.setTexture(destination.texture),
+                                                          extent);
+            co_return ctx.set_slot(0u, {destination.default_view});
         }
     };
 
@@ -1075,7 +1094,7 @@ TEST(render_plugin_graph, consumer_binds_and_samples_a_texture_from_a_graph_slot
             const auto failure = [](std::string message) {
                 return std::unexpected(fg::RunError{fg::NodeRunError::Custom{{}, std::move(message)}});
             };
-            auto slot = co_await ctx.get_slot(Pass::Produce, "color");
+            auto slot = co_await ctx.get_slot(Pass::Copy, 0u);
             if (!slot) co_return std::unexpected(std::move(slot.error()));
             const auto pipeline = world.resource<PipelineServer>().get_compute_pipeline(id);
             if (!pipeline) co_return failure("sample pipeline not ready");
@@ -1088,8 +1107,7 @@ TEST(render_plugin_graph, consumer_binds_and_samples_a_texture_from_a_graph_slot
             if (!color || !filter || !result) co_return failure("sample shader binding missing");
             if (!args->texture(*color, std::get<wgpu::TextureView>(slot->data)))
                 co_return failure("could not bind the texture from graph slot");
-            if (!args->sampler(*filter, sampler))
-                co_return failure("could not bind the sampler");
+            if (!args->sampler(*filter, sampler)) co_return failure("could not bind the sampler");
             if (!args->storage_buffer(*result, BufferBinding{output, 0, 4}))
                 co_return failure("could not bind the storage buffer");
 
@@ -1138,8 +1156,9 @@ void sample_color() {
     });
     auto& root          = target.world_mut().resource_mut<fg::FrameGraph>();
     ASSERT_TRUE(root.add_node<Sample>(Pass::Sample, pipeline, sampler, output, readback));
+    ASSERT_TRUE(root.add_node<Copy>(Pass::Copy));
     ASSERT_TRUE(root.add_node<Produce>(Pass::Produce));
-    // The slot request is the only dependency; the test uses the built-in Encode and submit.
+    // Slot requests are the only dependencies; the test uses the built-in Encode and submit.
     main->update();
     target.extract(*main);
     ASSERT_TRUE(target.run_schedule(Render));

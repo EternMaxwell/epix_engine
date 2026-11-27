@@ -69,7 +69,14 @@ struct Execution {
     const Lookup& scope;
     const NodeState& definition;
     const std::size_t worker;
-    std::vector<std::optional<SlotValue>> slots;
+    struct Output {
+        std::size_t index;
+        std::optional<std::string> name;
+        SlotValue value;
+    };
+    // Sorted by index without storing holes. Before the first gap, position equals index.
+    std::vector<Output> slots;
+    std::size_t first_free_slot = 0;
     std::expected<void, RunError> result;
     std::exception_ptr exception;
     // Only the node acquires an encoder. Parallel graph requests can all end the same section.
@@ -87,24 +94,69 @@ struct Execution {
         : scope(scope), definition(definition), worker(worker) {}
 
     NodeLocation location() const { return scope.location(definition.label); }
-    SlotValue slot_value(std::size_t index) const { return slots[index].value_or(SlotValue::absent()); }
+    auto sparse_slot_position(std::size_t index) const {
+        if (slots.empty() || index > slots.back().index) return slots.end();
+        return std::ranges::lower_bound(slots.begin() + first_free_slot, slots.end(), index, {}, &Output::index);
+    }
 
-    RunError slot_error(RunError::InvalidSlot::Reason reason, std::string_view name) const {
-        return {RunError::InvalidSlot{reason, std::string(name)}, location()};
+    auto find_named_slot(const std::string& name) const {
+        return std::ranges::find_if(slots, [&](const Output& output) { return output.name == name; });
+    }
+
+    std::expected<SlotValue, RunError> read_slot(SlotLabel&& slot) const {
+        if (const auto* index = std::get_if<std::size_t>(&slot)) {
+            if (*index < first_free_slot) return slots[*index].value;
+            if (*index > first_free_slot) {
+                const auto it = sparse_slot_position(*index);
+                if (it != slots.end() && it->index == *index) return it->value;
+            }
+        } else if (const auto it = find_named_slot(std::get<std::string>(slot)); it != slots.end()) {
+            return it->value;
+        }
+        return std::unexpected(slot_error(RunError::InvalidSlot::Reason::Unknown, std::move(slot)));
+    }
+
+    std::expected<void, RunError> write_slot(SlotLabel&& slot, SlotValue&& value) {
+        using Reason     = RunError::InvalidSlot::Reason;
+        auto* name       = std::get_if<std::string>(&slot);
+        const auto index = name ? first_free_slot : std::get<std::size_t>(slot);
+        if (index < first_free_slot || (name && find_named_slot(*name) != slots.end()))
+            return std::unexpected(slot_error(Reason::AlreadySet, std::move(slot)));
+
+        auto pos = slots.cbegin() + first_free_slot;
+        if (index > first_free_slot) {
+            pos = sparse_slot_position(index);
+            if (pos != slots.end() && pos->index == index)
+                return std::unexpected(slot_error(Reason::AlreadySet, std::move(slot)));
+        }
+
+        const bool valid = std::visit(
+            [](const auto& resource) {
+                using T = std::remove_cvref_t<decltype(resource)>;
+                if constexpr (std::same_as<T, std::monostate> || std::same_as<T, ecs::Entity>)
+                    return true;
+                else
+                    return static_cast<bool>(resource);
+            },
+            value.data);
+        if (!valid) return std::unexpected(slot_error(Reason::NullResource, std::move(slot)));
+
+        slots.emplace(pos, index, name ? std::optional{std::move(*name)} : std::nullopt, std::move(value));
+        if (index == first_free_slot) {
+            do {
+                ++first_free_slot;
+            } while (first_free_slot < slots.size() && slots[first_free_slot].index == first_free_slot);
+        }
+        return {};
+    }
+
+    RunError slot_error(RunError::InvalidSlot::Reason reason, SlotLabel&& slot) const {
+        return {RunError::InvalidSlot{reason, std::move(slot)}, location()};
     }
 
     const std::expected<void, RunError>& status() const {
         if (exception) std::rethrow_exception(exception);
         return result;
-    }
-
-    std::expected<void, RunError> validate_slots() const {
-        const auto& outputs = definition.outputs;
-        for (std::size_t i = 0; i < outputs.size(); ++i) {
-            if (!outputs[i].optional && !slots[i])
-                return std::unexpected(slot_error(RunError::InvalidSlot::Reason::Unpublished, outputs[i].name));
-        }
-        return {};
     }
 };
 
@@ -227,8 +279,10 @@ struct Evaluation {
     }
 
     template <typename T = void>
-    STDEXEC::task<std::expected<T, RunError>>
-    await_node(NodeRef target, Execution& caller, std::size_t slot = 0) {
+    STDEXEC::task<std::expected<T, RunError>> await_node(
+        NodeRef target,
+        Execution& caller,
+        std::conditional_t<std::is_void_v<T>, std::monostate, SlotLabel> slot = {}) {
         caller.encoder.store(nullptr, std::memory_order_relaxed);
 
         Wait wait{mutex};
@@ -251,7 +305,7 @@ struct Evaluation {
         if constexpr (std::same_as<T, void>)
             co_return std::expected<void, RunError>{};
         else
-            co_return dependency->slot_value(slot);
+            co_return dependency->read_slot(std::move(slot));
     }
 
     // Called under mutex. Roots and coroutine dependencies share the same operation.
@@ -272,7 +326,6 @@ struct Evaluation {
                 }
             }
             if (r.result) {
-                r.slots.resize(r.definition.outputs.size());
                 GraphContext context{*this, r.scope, r};
                 RenderContext render{*this, r};
                 auto done = co_await STDEXEC::stopped_as_optional(
@@ -283,8 +336,6 @@ struct Evaluation {
                     auto error = std::move(*done).error();
                     if (!error.location) error.location = r.location();
                     r.result = std::unexpected(std::move(error));
-                } else {
-                    r.result = r.validate_slots();
                 }
             }
         } catch (...) {
@@ -307,23 +358,6 @@ struct Evaluation {
             if (const auto* definition = impl->find_node(node)) return NodeRef{*p, *definition};
         }
         return std::unexpected(RunError{RunError::MissingNode{}, start.location(node)});
-    }
-
-    struct SlotRequest {
-        NodeRef producer;
-        std::size_t index;
-    };
-
-    std::expected<SlotRequest, RunError> resolve_slot(const Lookup& start, NodeLabel node, std::string_view slot) const {
-        auto target = resolve(start, node);
-        if (!target) return std::unexpected(std::move(target).error());
-        const auto& [scope, def] = *target;
-        const auto output = std::ranges::find(def.outputs, slot, &SlotInfo::name);
-        if (output == def.outputs.end())
-            return std::unexpected(
-                RunError{RunError::InvalidSlot{RunError::InvalidSlot::Reason::Unknown, std::string(slot)},
-                         scope.location(node)});
-        return SlotRequest{*target, static_cast<std::size_t>(output - def.outputs.begin())};
     }
 
     STDEXEC::task<std::expected<void, RunError>> run_chain(std::span<Execution* const> pending) {
@@ -425,6 +459,13 @@ struct Evaluation {
             return std::unexpected(RunError{RunError::Stopped{}});
         return execution.status();
     }
+
+    std::expected<SlotValue, RunError> get_slot_sync(const Lookup& scope, NodeLabel node, SlotLabel&& slot) {
+        auto target = resolve(scope, node);
+        if (!target) return std::unexpected(std::move(target).error());
+        auto& producer = record(*target);
+        return run_sync(producer).and_then([&] { return producer.read_slot(std::move(slot)); });
+    }
 };
 }  // namespace detail
 
@@ -446,8 +487,8 @@ RunnerContext::Scope RunnerContext::subgraph(GraphLabel g, std::optional<ecs::En
 }
 std::expected<void, RunError> RunnerContext::run_node(NodeLabel n) { return Scope{*eval_, eval_->root}.run_node(n); }
 std::expected<void, RunError> RunnerContext::run_all() { return eval_->run_all(); }
-std::expected<SlotValue, RunError> RunnerContext::get_slot(NodeLabel n, std::string s) {
-    return Scope{*eval_, eval_->root}.get_slot(n, std::move(s));
+std::expected<SlotValue, RunError> RunnerContext::get_slot(NodeLabel n, SlotLabel slot) {
+    return eval_->get_slot_sync(eval_->root, n, std::move(slot));
 }
 RunnerContext::Scope RunnerContext::Scope::subgraph(GraphLabel g, std::optional<ecs::Entity> v) const {
     return {eval_, eval_.child(lookup_, g, v)};
@@ -457,11 +498,8 @@ std::expected<void, RunError> RunnerContext::Scope::run_node(NodeLabel n) const 
     if (!node) return std::unexpected(std::move(node).error());
     return eval_.run_sync(eval_.record(*node));
 }
-std::expected<SlotValue, RunError> RunnerContext::Scope::get_slot(NodeLabel n, std::string s) const {
-    auto request = eval_.resolve_slot(lookup_, n, s);
-    if (!request) return std::unexpected(std::move(request).error());
-    auto& producer = eval_.record(request->producer);
-    return eval_.run_sync(producer).transform([&] { return producer.slot_value(request->index); });
+std::expected<SlotValue, RunError> RunnerContext::Scope::get_slot(NodeLabel n, SlotLabel slot) const {
+    return eval_.get_slot_sync(lookup_, n, std::move(slot));
 }
 GraphContext GraphContext::subgraph(GraphLabel g, std::optional<ecs::Entity> v) const {
     return {eval_, eval_.child(lookup_, g, v), execution_};
@@ -472,33 +510,13 @@ STDEXEC::task<std::expected<void, RunError>> GraphContext::run_node(NodeLabel n)
     if (!target) return detail::failed_request(execution_, std::move(target).error());
     return eval_.await_node(*target, execution_);
 }
-STDEXEC::task<std::expected<SlotValue, RunError>> GraphContext::get_slot(NodeLabel n, std::string s) const {
-    // Resolve the slot name now; the task only needs the index and stable node definition.
-    auto request = eval_.resolve_slot(lookup_, n, s);
-    if (!request) return detail::failed_request<SlotValue>(execution_, std::move(request).error());
-    return eval_.await_node<SlotValue>(request->producer, execution_, request->index);
+STDEXEC::task<std::expected<SlotValue, RunError>> GraphContext::get_slot(NodeLabel n, SlotLabel slot) const {
+    auto target = eval_.resolve(lookup_, n);
+    if (!target) return detail::failed_request<SlotValue>(execution_, std::move(target).error());
+    return eval_.await_node<SlotValue>(*target, execution_, std::move(slot));
 }
-std::expected<void, RunError> GraphContext::set_slot(std::string_view name, SlotValue value) {
-    using Reason        = RunError::InvalidSlot::Reason;
-    auto& r             = execution_;
-    const auto& outputs = r.definition.outputs;
-    const auto it       = std::ranges::find(outputs, name, &SlotInfo::name);
-    if (it == outputs.end()) return std::unexpected(r.slot_error(Reason::Unknown, name));
-    auto& target = r.slots[it - outputs.begin()];
-    if (target) return std::unexpected(r.slot_error(Reason::AlreadySet, name));
-    if (value.is_absent()) {
-        if (!it->optional) return std::unexpected(r.slot_error(Reason::RequiredAbsent, name));
-    } else if (!((it->type == SlotType::Buffer && std::holds_alternative<wgpu::Buffer>(value.data)) ||
-                 (it->type == SlotType::TextureView && std::holds_alternative<wgpu::TextureView>(value.data)) ||
-                 (it->type == SlotType::Entity && std::holds_alternative<ecs::Entity>(value.data)))) {
-        return std::unexpected(r.slot_error(Reason::WrongType, name));
-    }
-    const auto* buffer = std::get_if<wgpu::Buffer>(&value.data);
-    const auto* texture = std::get_if<wgpu::TextureView>(&value.data);
-    if ((buffer && !*buffer) || (texture && !*texture))
-        return std::unexpected(r.slot_error(Reason::NullResource, name));
-    target = std::move(value);
-    return {};
+std::expected<void, RunError> GraphContext::set_slot(SlotLabel slot, SlotValue value) {
+    return execution_.write_slot(std::move(slot), std::move(value));
 }
 
 namespace {
@@ -521,19 +539,15 @@ std::string to_string(const RunError& error) {
                 return "node not found";
             else if constexpr (std::same_as<E, RunError::InvalidSlot>) {
                 using R = RunError::InvalidSlot::Reason;
+                const auto* index = std::get_if<std::size_t>(&e.slot);
+                const auto slot   = index ? std::format("#{}", *index) : std::get<std::string>(e.slot);
                 switch (e.reason) {
                     case R::Unknown:
-                        return "unknown output: " + e.name;
+                        return "unknown output: " + slot;
                     case R::AlreadySet:
-                        return "output assigned twice: " + e.name;
-                    case R::WrongType:
-                        return "output type mismatch: " + e.name;
-                    case R::RequiredAbsent:
-                        return "required output was set absent: " + e.name;
-                    case R::Unpublished:
-                        return "required output not published: " + e.name;
+                        return "output assigned twice: " + slot;
                     case R::NullResource:
-                        return "output resource handle is null: " + e.name;
+                        return "output resource handle is null: " + slot;
                 }
                 std::unreachable();
             } else if constexpr (std::same_as<E, RunError::Cycle>) {

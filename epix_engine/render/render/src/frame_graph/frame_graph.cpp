@@ -22,8 +22,6 @@ std::string to_string(const TopologyError& error) {
                 return std::format("node '{}' cannot be registered with a null pointer", err.node.to_string());
             } else if constexpr (std::same_as<E, TopologyError::DuplicateEdge>) {
                 return std::format("edge '{}' -> '{}' already exists", err.from.to_string(), err.to.to_string());
-            } else if constexpr (std::same_as<E, TopologyError::DuplicateOutput>) {
-                return std::format("node '{}' declares output '{}' twice", err.node.to_string(), err.name);
             } else {
                 static_assert(std::same_as<E, TopologyError::MissingEdge>);
                 return std::format("edge '{}' -> '{}' does not exist", err.from.to_string(), err.to.to_string());
@@ -76,12 +74,8 @@ std::expected<void, TopologyError> FrameGraph::add_node(NodeLabel label,
                                                       NodeLifetime lifetime) {
     if (!node) return std::unexpected(TopologyError::NullNode{label});
     if (contains_node(label)) return std::unexpected(TopologyError::DuplicateNode{label});
-    auto outputs = node->output();
-    for (auto it = outputs.begin(); it != outputs.end(); ++it)
-        if (std::find_if(outputs.begin(), it, [&](const auto& other) { return other.name == it->name; }) != it)
-            return std::unexpected(TopologyError::DuplicateOutput{label, it->name});
     auto& impl          = ensure_impl();
-    auto [it, inserted] = impl.nodes.try_emplace(label, label, std::move(node), std::move(outputs), lifetime);
+    auto [it, inserted] = impl.nodes.try_emplace(label, label, std::move(node), lifetime);
     if (!inserted) return std::unexpected(TopologyError::DuplicateNode{label});
     try {
         impl.prepare_order.push_back(&it->second);
