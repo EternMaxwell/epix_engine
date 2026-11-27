@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <mutex>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
@@ -51,6 +52,7 @@ struct TextureCache::Impl {
     explicit Impl(wgpu::Device device) : device(std::move(device)) {}
 
     wgpu::Device device;
+    std::mutex mutex;
     // Copies descriptors only on insertion. Lookups borrow the caller's descriptor.
     std::unordered_map<wgpu::TextureDescriptor, Pool, TextureDescriptorHash, TextureDescriptorEqual> pools;
 };
@@ -60,25 +62,36 @@ TextureCache::~TextureCache() = default;
 TextureCache::TextureCache(TextureCache&&) noexcept = default;
 TextureCache& TextureCache::operator=(TextureCache&&) noexcept = default;
 
-CachedTexture TextureCache::get(const wgpu::TextureDescriptor& descriptor) {
+CachedTexture TextureCache::get(const wgpu::TextureDescriptor& descriptor) const {
     if (descriptor.nextInChain.getNext()) return create_texture(impl_->device, descriptor);
 
-    const auto [it, inserted] = impl_->pools.try_emplace(descriptor);
-    auto& pool = it->second;
-    if (pool.borrowed == pool.images.size()) {
-        auto image = create_texture(impl_->device, descriptor);
-        if (!image.default_view) {
-            if (inserted) impl_->pools.erase(it);
-            return image;
+    {
+        std::lock_guard lock(impl_->mutex);
+        if (const auto it = impl_->pools.find(descriptor); it != impl_->pools.end()) {
+            auto& pool = it->second;
+            if (pool.borrowed < pool.images.size()) return pool.images[pool.borrowed++];
         }
-        pool.images.push_back(std::move(image));
     }
-    return pool.images[pool.borrowed++];
+
+    // Allocation can be expensive. Other nodes can borrow or allocate while it runs.
+    auto image = create_texture(impl_->device, descriptor);
+    if (!image.default_view) return image;
+    std::lock_guard lock(impl_->mutex);
+    auto& pool = impl_->pools.try_emplace(descriptor).first->second;
+    pool.images.push_back(image);
+    // Cleanup cannot run until the graph and systems join. A full borrowed
+    // prefix can only grow while this allocation is in progress.
+    ++pool.borrowed;
+    return image;
 }
 
-bool TextureCache::is_empty() const noexcept { return impl_->pools.empty(); }
+bool TextureCache::is_empty() const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->pools.empty();
+}
 
 void TextureCache::end_frame() {
+    // Called through exclusive resource access after Cleanup.
     for (auto it = impl_->pools.begin(); it != impl_->pools.end();) {
         auto& pool = it->second;
         // Borrows consume a prefix. Keep the union of this frame's and the

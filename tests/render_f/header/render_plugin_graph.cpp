@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <epix/app.hpp>
 #include <epix/assets.hpp>
 #include <epix/extract.hpp>
@@ -10,6 +12,7 @@
 #include <epix/task.hpp>
 #include <epix/time.hpp>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -295,7 +298,7 @@ TEST(texture_cache, loans_are_exclusive_per_frame_and_idle_entries_expire) {
                                 .setUsage(wgpu::TextureUsage::eRenderAttachment);
     std::array<CachedTexture, 2> loans;
     std::size_t requested = 2;
-    app.add_systems(Render, ecs::into([&](ecs::ResMut<TextureCache> cache) {
+    app.add_systems(Render, ecs::into([&](ecs::Res<TextureCache> cache) {
                             for (std::size_t i = 0; i < requested; ++i) loans[i] = cache->get(descriptor);
                         }).in_set(RenderSystems::Prepare));
     const auto frame = [&] { return app.run_schedule(Render); };
@@ -368,7 +371,7 @@ TEST(texture_cache, descriptor_variants_reuse_only_matching_texture_and_view) {
     };
     std::array<CachedTexture, descriptors.size()> loans;
     bool reverse = false;
-    app.add_systems(Render, ecs::into([&](ecs::ResMut<TextureCache> cache) {
+    app.add_systems(Render, ecs::into([&](ecs::Res<TextureCache> cache) {
                             for (std::size_t i = 0; i < descriptors.size(); ++i) {
                                 const auto index = reverse ? descriptors.size() - 1 - i : i;
                                 loans[index] = cache->get(descriptors[index]);
@@ -386,6 +389,105 @@ TEST(texture_cache, descriptor_variants_reuse_only_matching_texture_and_view) {
         ASSERT_TRUE(first_frame[i].texture && first_frame[i].default_view);
         EXPECT_EQ(loans[i].texture.raw(), first_frame[i].texture.raw());
         EXPECT_EQ(loans[i].default_view.raw(), first_frame[i].default_view.raw());
+    }
+}
+
+TEST(texture_cache, parallel_graph_nodes_borrow_distinct_textures_and_reuse_them_next_frame) {
+    using render_resource::CachedTexture;
+    using render_resource::TextureCache;
+    using Result = std::expected<void, fg::RunError>;
+    enum class Pass { First, Second, End };
+
+    struct Gate {
+        std::mutex mutex;
+        std::condition_variable ready;
+        unsigned arrived = 0;
+    } gate;
+    struct Borrow final : fg::Node {
+        const wgpu::TextureDescriptor& descriptor;
+        Gate& gate;
+
+        Borrow(const wgpu::TextureDescriptor& descriptor, Gate& gate) : descriptor(descriptor), gate(gate) {}
+
+        std::vector<fg::SlotInfo> output() const override { return {{"view", fg::SlotType::TextureView}}; }
+
+        STDEXEC::task<Result> run(fg::GraphContext& ctx,
+                                  fg::RenderContext&,
+                                  const ecs::World& world,
+                                  std::optional<ecs::Entity>) const override {
+            {
+                std::unique_lock lock(gate.mutex);
+                if (++gate.arrived == 2) gate.ready.notify_all();
+                if (!gate.ready.wait_for(lock, std::chrono::seconds(3), [&] { return gate.arrived == 2; }))
+                    throw std::runtime_error("both texture borrowers must be able to run at once");
+            }
+            auto texture = world.resource<TextureCache>().get(descriptor);
+            co_return ctx.set_slot("view", {std::move(texture.default_view)});
+        }
+    };
+    struct Join final : fg::Node {
+        std::array<wgpu::TextureView, 2>& views;
+
+        explicit Join(std::array<wgpu::TextureView, 2>& views) : views(views) {}
+
+        STDEXEC::task<Result> run(fg::GraphContext& ctx,
+                                  fg::RenderContext&,
+                                  const ecs::World&,
+                                  std::optional<ecs::Entity>) const override {
+            auto [first, second] =
+                co_await STDEXEC::when_all(ctx.get_slot(Pass::First, "view"), ctx.get_slot(Pass::Second, "view"));
+            if (!first) co_return std::unexpected(std::move(first.error()));
+            if (!second) co_return std::unexpected(std::move(second.error()));
+            views = {std::get<wgpu::TextureView>(std::move(first->data)),
+                     std::get<wgpu::TextureView>(std::move(second->data))};
+            co_return Result{};
+        }
+    };
+
+    auto main = make_render_test_app(false, false);
+    if (!main) GTEST_SKIP() << "Failed to request WebGPU adapter";
+    auto& app       = main->sub_app_mut(Render);
+    auto descriptor = wgpu::TextureDescriptor{}
+                          .setSize({8, 8, 1})
+                          .setFormat(wgpu::TextureFormat::eRGBA8Unorm)
+                          .setUsage(wgpu::TextureUsage::eStorageBinding);
+    CachedTexture prepared;
+    bool borrow_in_prepare = false;
+    std::array<wgpu::TextureView, 2> views;
+    auto& graph = app.world_mut().resource_mut<fg::FrameGraph>();
+    ASSERT_TRUE(graph.add_node<Borrow>(Pass::First, descriptor, gate));
+    ASSERT_TRUE(graph.add_node<Borrow>(Pass::Second, descriptor, gate));
+    ASSERT_TRUE(graph.add_node<Join>(Pass::End, views));
+    app.add_systems(Render, ecs::into([&](ecs::Res<TextureCache> cache) {
+                                if (borrow_in_prepare) prepared = cache->get(descriptor);
+                            }).in_set(RenderSystems::Prepare));
+    app.add_systems(Render, ecs::into([&](const ecs::World& world) {
+                                gate.arrived = 0;
+                                fg::RunnerContext runner(world.resource<fg::FrameGraph>(), world);
+                                const auto result = runner.run_node(Pass::End);
+                                ASSERT_TRUE(result) << fg::to_string(result.error());
+                            }).in_set(RenderSystems::Encode));
+
+    // Exercise both concurrent first insertion and an existing, fully borrowed pool.
+    for (const bool prepare_first : {false, true}) {
+        SCOPED_TRACE(prepare_first);
+        borrow_in_prepare = prepare_first;
+        descriptor.setSize({prepare_first ? 16u : 8u, 8, 1});
+        ASSERT_TRUE(app.run_schedule(Render));
+        ASSERT_TRUE(views[0] && views[1]);
+        EXPECT_NE(views[0].raw(), views[1].raw());
+        if (prepare_first) {
+            ASSERT_TRUE(prepared.default_view);
+            EXPECT_NE(prepared.default_view.raw(), views[0].raw());
+            EXPECT_NE(prepared.default_view.raw(), views[1].raw());
+        }
+        const auto first_prepared = prepared.default_view;
+        const auto first_views    = views;
+        views                     = {};
+        ASSERT_TRUE(app.run_schedule(Render));
+        EXPECT_EQ(prepared.default_view.raw(), first_prepared.raw());
+        EXPECT_TRUE((views[0].raw() == first_views[0].raw() && views[1].raw() == first_views[1].raw()) ||
+                    (views[0].raw() == first_views[1].raw() && views[1].raw() == first_views[0].raw()));
     }
 }
 

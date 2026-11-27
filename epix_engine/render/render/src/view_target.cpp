@@ -57,7 +57,7 @@ bool OutputColorAttachment::was_written() const noexcept { return state_->writte
 // Share the intermediate textures and selector within one frame's camera group.
 // Clear policy remains per camera, while the final output has a separate first-use state.
 struct ViewTarget::MainTextures {
-    MainTextures(TextureCache& cache,
+    MainTextures(const TextureCache& cache,
                  glm::uvec2 size,
                  wgpu::TextureFormat format,
                  wgpu::TextureUsage usage,
@@ -234,7 +234,7 @@ struct detail::ViewTargetSystems {
                         Cameras cameras,
                         OrphanedTargets orphaned,
                         Res<::epix::camera::ClearColor> global_clear_color,
-                        ResMut<TextureCache> cache,
+                        Res<TextureCache> cache,
                         Res<window::ExtractedWindows> windows,
                         Res<ViewTargetAttachments> outputs) {
         std::unordered_map<MainTextureKey, std::shared_ptr<ViewTarget::MainTextures>, MainTextureKeyHash> groups;

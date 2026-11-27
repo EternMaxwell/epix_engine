@@ -25,10 +25,13 @@ EPIX_EXPORT class EPIX_API TextureCache {
     TextureCache(TextureCache&&) noexcept;
     TextureCache& operator=(TextureCache&&) noexcept;
 
-    /** Borrow an exclusive texture for the current frame. A copied handle does not
-     * extend the loan. Descriptors with extension chains bypass the pool. */
-    [[nodiscard]] CachedTexture get(const wgpu::TextureDescriptor& descriptor);
-    [[nodiscard]] bool is_empty() const noexcept;
+    /** Borrow an exclusive texture for the current frame from a render system or
+     * graph node. Calls on the same cache may run concurrently. The loan carries
+     * no contents guarantee. A copied handle keeps the object alive, but the pool
+     * can lend the same texture again after Cleanup. Descriptors with extension
+     * chains bypass the pool. */
+    [[nodiscard]] CachedTexture get(const wgpu::TextureDescriptor& descriptor) const;
+    [[nodiscard]] bool is_empty() const;
 
    private:
     friend struct epix::render::RenderPlugin;
