@@ -59,18 +59,6 @@ struct CounterNode final : fg::Node {
     }
 };
 
-// The host owns the request. Merely installing a node must never make it run.
-void visit(app::App& target, TestNode endpoint, std::vector<fg::RunError>* errors = nullptr) {
-    target.add_systems(Render, ecs::into([endpoint, errors](const ecs::World& world) {
-                                   fg::RunnerContext runner{world.resource<fg::FrameGraph>(), world};
-                                   if (auto done = runner.run_node(endpoint); !done) {
-                                       if (errors)
-                                           errors->push_back(std::move(done).error());
-                                       else
-                                           ADD_FAILURE() << fg::to_string(done.error());
-                                   }
-                               }).in_set(RenderSystems::Encode));
-}
 struct TwoFrames final : app::AppRunner {
     unsigned remaining = 2;
     bool step(app::App& main) override {
@@ -231,7 +219,7 @@ struct DemoteOnRemove {
 template <>
 struct epix::ecs::sparse_component<SparseScratch> : std::true_type {};
 
-TEST(render_plugin_graph, b01_two_frame_host_runs_retained_root_without_camera_integration) {
+TEST(render_plugin_graph, b01_encode_runs_retained_root_without_camera_integration) {
     CounterState state;
     std::vector<unsigned> runs_seen_in_cleanup;
     unsigned graph_add_events    = 0;
@@ -257,7 +245,6 @@ TEST(render_plugin_graph, b01_two_frame_host_runs_retained_root_without_camera_i
                                        ASSERT_TRUE(owner);
                                        w.entity_mut(*owner).insert(PreparedGraphRow{});
                                    }).in_set(RenderSystems::Queue));
-    visit(render_app, TestNode::Counter);
     ASSERT_TRUE(render_app.world().get_resource<fg::FrameGraph>().has_value());
     render_app.world_mut()
         .add_observer([&](ecs::On<ecs::Add, fg::FrameGraph>) { ++graph_add_events; })
@@ -267,8 +254,7 @@ TEST(render_plugin_graph, b01_two_frame_host_runs_retained_root_without_camera_i
         .insert(RetainedRenderEntity{});
     {
         auto& graph = render_app.world_mut().resource_mut<fg::FrameGraph>();
-        auto reg    = graph.add_node<CounterNode>(TestNode::Counter, state);
-        ASSERT_TRUE(reg.has_value());
+        ASSERT_TRUE(graph.add_node<CounterNode>(TestNode::Counter, state));
     }
     render_app.add_systems(
         Render, ecs::into([&]() { runs_seen_in_cleanup.push_back(state.run_calls); }).in_set(RenderSystems::Cleanup));
@@ -439,7 +425,8 @@ TEST(texture_cache, parallel_graph_nodes_borrow_distinct_textures_and_reuse_them
                                   const ecs::World&,
                                   std::optional<ecs::Entity>) const override {
             auto [first, second] =
-                co_await STDEXEC::when_all(ctx.get_slot(Pass::First, "view"), ctx.get_slot(Pass::Second, "view"));
+                co_await STDEXEC::when_all(ctx.subgraph(TestGraph::View, {}).get_slot(Pass::First, "view"),
+                                           ctx.subgraph(TestGraph::View, {}).get_slot(Pass::Second, "view"));
             if (!first) co_return std::unexpected(std::move(first.error()));
             if (!second) co_return std::unexpected(std::move(second.error()));
             views = {std::get<wgpu::TextureView>(std::move(first->data)),
@@ -459,18 +446,15 @@ TEST(texture_cache, parallel_graph_nodes_borrow_distinct_textures_and_reuse_them
     bool borrow_in_prepare = false;
     std::array<wgpu::TextureView, 2> views;
     auto& graph = app.world_mut().resource_mut<fg::FrameGraph>();
-    ASSERT_TRUE(graph.add_node<Borrow>(Pass::First, descriptor, gate));
-    ASSERT_TRUE(graph.add_node<Borrow>(Pass::Second, descriptor, gate));
+    auto child = graph.add_sub_graph(TestGraph::View);
+    ASSERT_TRUE(child);
+    ASSERT_TRUE(child->get().add_node<Borrow>(Pass::First, descriptor, gate));
+    ASSERT_TRUE(child->get().add_node<Borrow>(Pass::Second, descriptor, gate));
     ASSERT_TRUE(graph.add_node<Join>(Pass::End, views));
     app.add_systems(Render, ecs::into([&](ecs::Res<TextureCache> cache) {
+                                gate.arrived = 0;
                                 if (borrow_in_prepare) prepared = cache->get(descriptor);
                             }).in_set(RenderSystems::Prepare));
-    app.add_systems(Render, ecs::into([&](const ecs::World& world) {
-                                gate.arrived = 0;
-                                fg::RunnerContext runner(world.resource<fg::FrameGraph>(), world);
-                                const auto result = runner.run_node(Pass::End);
-                                ASSERT_TRUE(result) << fg::to_string(result.error());
-                            }).in_set(RenderSystems::Encode));
 
     // Exercise both concurrent first insertion and an existing, fully borrowed pool.
     for (const bool prepare_first : {false, true}) {
@@ -506,7 +490,6 @@ TEST(render_plugin_graph, queue_prepare_encode_apply_commands_and_publish_pipeli
     const auto shader_handle = main.resource_mut<assets::Assets<shader::Shader>>().add(simple_compute_shader());
 
     auto& render_app = main.sub_app_mut(Render);
-    visit(render_app, TestNode::Lead);
     ASSERT_TRUE(render_app.world_mut()
                     .resource_mut<fg::FrameGraph>()
                     .add_node<OrderingProbeNode>(TestNode::Lead, state)
@@ -594,8 +577,6 @@ TEST(render_plugin_graph, node_error_and_runner_cycle_run_cleanup_and_recover_ne
     if (!app_opt) GTEST_SKIP() << "Failed to request WebGPU adapter";
     auto& main       = *app_opt;
     auto& render_app = main.sub_app_mut(Render);
-    std::vector<fg::RunError> errors;
-    visit(render_app, TestNode::Tail, &errors);
 
     {
         auto& graph = render_app.world_mut().resource_mut<fg::FrameGraph>();
@@ -656,12 +637,9 @@ TEST(render_plugin_graph, node_error_and_runner_cycle_run_cleanup_and_recover_ne
     EXPECT_EQ(state.tail_prepares, 5u);
     EXPECT_EQ(state.tail_runs, 3u);
     EXPECT_EQ(state.cleanup_runs, 5u);
-    ASSERT_EQ(errors.size(), 2u);
-    EXPECT_TRUE(std::holds_alternative<fg::NodeRunError>(errors[0].data));
-    EXPECT_TRUE(std::holds_alternative<fg::RunError::Cycle>(errors[1].data));
 }
 
-TEST(render_plugin_graph, cpp_exception_from_node_leaves_the_root_installed) {
+TEST(render_plugin_graph, cpp_exception_from_node_leaves_the_root_installed_and_retires_transients) {
     FailureControlState state;
     std::array<CounterState, 2> transient;
     unsigned frame = 0;
@@ -670,7 +648,6 @@ TEST(render_plugin_graph, cpp_exception_from_node_leaves_the_root_installed) {
     if (!app_opt) GTEST_SKIP() << "Failed to request WebGPU adapter";
     auto& main       = *app_opt;
     auto& render_app = main.sub_app_mut(Render);
-    visit(render_app, TestNode::Tail);
 
     {
         auto& graph = render_app.world_mut().resource_mut<fg::FrameGraph>();
@@ -690,7 +667,7 @@ TEST(render_plugin_graph, cpp_exception_from_node_leaves_the_root_installed) {
     state.throw_lead_run = true;
     main.update();
     render_app.extract(main);
-    EXPECT_THROW((void)render_app.run_schedule(Render), std::runtime_error);
+    ASSERT_NO_THROW(EXPECT_TRUE(render_app.run_schedule(Render)));
 
     EXPECT_EQ(state.lead_runs, 1u);
     EXPECT_EQ(state.tail_runs, 0u);
@@ -1055,7 +1032,6 @@ float4 from_snapshot() : SV_Target0 {
 }
 
 TEST(render_plugin_graph, cleanup_retires_transient_nodes_and_preserves_retained_edges_in_subgraphs) {
-    // The root and child visitors can run in parallel.
     std::array<FailureControlState, 2> retained;
     std::array<CounterState, 2> transient;
     auto app = make_render_test_app(false);
@@ -1074,7 +1050,6 @@ TEST(render_plugin_graph, cleanup_retires_transient_nodes_and_preserves_retained
         ASSERT_TRUE(graph->add_edge(TestNode::Counter, TestNode::Lead));
         ASSERT_TRUE(graph->add_edge(TestNode::Lead, TestNode::Tail));
     }
-    visit(render_app, TestNode::Tail);
     render_app.add_systems(Render, ecs::into([](const ecs::World& world) {
                                fg::RunnerContext runner{world.resource<fg::FrameGraph>(), world};
                                auto done = runner.subgraph(TestGraph::View, {}).run_node(TestNode::Tail);

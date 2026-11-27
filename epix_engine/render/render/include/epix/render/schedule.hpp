@@ -22,7 +22,7 @@ EPIX_EXPORT enum class RenderSystems {
     Gather,         ///< Gather view membership and install component types that must survive the frame.
     Queue,          ///< Build, sort and publish render work; queue pipelines and edit the graph.
     Prepare,        ///< Prepare GPU data and bindings; queued pipelines have been processed.
-    Encode,         ///< Request graph outputs or record custom work; graph nodes have been prepared.
+    Encode,         ///< Execute top-level graph nodes and submit; child nodes are requested explicitly.
     Cleanup,        ///< Finish frame work while temporary entities are still available.
 };
 

@@ -364,6 +364,11 @@ TEST(CameraRenderPlugin, automatically_drives_each_routed_camera_in_order_with_p
         STDEXEC::task<std::expected<void, graph::RunError>> run(
             graph::GraphContext&, graph::RenderContext&, const World& world, std::optional<Entity> view) const override {
             if (label == Scene::Throwing) throw std::runtime_error("camera output failed");
+            if (label == Scene::Empty) {
+                // A fallback from the empty route would run before the later cameras.
+                EXPECT_EQ(visits.size(), 3u);
+                co_return std::expected<void, graph::RunError>{};
+            }
             if (!view) co_return std::unexpected(graph::RunError{graph::NodeRunError::MissingView{}});
             auto offset = world.entity(*view).get<ViewUniformOffset>();
             EXPECT_TRUE(offset);
@@ -391,8 +396,8 @@ TEST(CameraRenderPlugin, automatically_drives_each_routed_camera_in_order_with_p
         ASSERT_TRUE(child->get().add_node<Output>(CameraNode::Output, label, visits));
     }
     ASSERT_TRUE(root.add_sub_graph(Scene::Empty));
-    // A child with no local entry point must not fall back to this root node.
     ASSERT_TRUE(root.add_node<Output>(CameraNode::Output, Scene::Empty, visits));
+    ASSERT_TRUE(root.add_edge(CameraNode::Driver, CameraNode::Output));
     unsigned cleanups = 0;
     target.add_systems(render::Render, into([&] { ++cleanups; }).in_set(render::RenderSystems::Cleanup));
 
@@ -451,6 +456,139 @@ TEST(CameraRenderPlugin, automatically_drives_each_routed_camera_in_order_with_p
     ASSERT_NO_THROW(target.update());
     EXPECT_EQ(cleanups, 3u);
     EXPECT_EQ(visits.size(), 3u);
+}
+
+TEST(CameraRenderPlugin, top_level_consumer_reuses_camera_output_and_failed_frame_does_not_submit) {
+    namespace graph = render::graph;
+    using render::camera::CameraNode;
+    using Result = std::expected<void, graph::RunError>;
+    enum class Scene { Main };
+    enum class Frame { Consume, Independent };
+
+    struct Produce final : graph::Node {
+        const wgpu::Buffer& seed;
+        const wgpu::Buffer& readback;
+        unsigned& runs;
+
+        Produce(const wgpu::Buffer& seed, const wgpu::Buffer& readback, unsigned& runs)
+            : seed(seed), readback(readback), runs(runs) {}
+
+        std::vector<graph::SlotInfo> output() const override { return {{"scratch", graph::SlotType::Buffer}}; }
+
+        STDEXEC::task<Result> run(graph::GraphContext& ctx, graph::RenderContext& render, const World& world,
+                                 std::optional<Entity> view) const override {
+            if (!view) co_return std::unexpected(graph::RunError{graph::NodeRunError::MissingView{}});
+            ++runs;
+            const auto scratch = world.resource<wgpu::Device>().createBuffer(
+                wgpu::BufferDescriptor{}.setSize(4).setUsage(wgpu::BufferUsage::eCopySrc | wgpu::BufferUsage::eCopyDst));
+            const auto& encoder = render.command_encoder();
+            encoder.copyBufferToBuffer(seed, 0, scratch, 0, 4);
+            encoder.copyBufferToBuffer(scratch, 0, readback, 0, 4);
+            co_return ctx.set_slot("scratch", {scratch});
+        }
+    };
+    struct Consume final : graph::Node {
+        const wgpu::Buffer& readback;
+        const unsigned& camera_runs;
+        const bool& fail;
+        unsigned& rejected;
+
+        Consume(const wgpu::Buffer& readback, const unsigned& camera_runs, const bool& fail, unsigned& rejected)
+            : readback(readback), camera_runs(camera_runs), fail(fail), rejected(rejected) {}
+
+        STDEXEC::task<Result> run(graph::GraphContext& ctx, graph::RenderContext& render, const World& world,
+                                 std::optional<Entity>) const override {
+            EXPECT_EQ(camera_runs, 1u);  // The Driver edge must run before this node starts.
+            const auto& views = world.resource<render::camera::SortedCameras>().cameras;
+            if (views.empty()) co_return std::unexpected(graph::RunError{graph::NodeRunError::MissingView{}});
+            auto output = co_await ctx.subgraph(Scene::Main, views.front()).get_slot(CameraNode::Output, "scratch");
+            if (!output) co_return std::unexpected(std::move(output.error()));
+            render.command_encoder().copyBufferToBuffer(std::get<wgpu::Buffer>(output->data), 0, readback, 4, 4);
+            if (fail) {
+                ++rejected;
+                co_return std::unexpected(graph::RunError{graph::NodeRunError::Custom{
+                    std::make_error_code(std::errc::operation_canceled), "discard recorded work"}});
+            }
+            co_return Result{};
+        }
+    };
+    struct CopyIndependent final : graph::Node {
+        const wgpu::Buffer& seed;
+        const wgpu::Buffer& readback;
+        unsigned& runs;
+
+        CopyIndependent(const wgpu::Buffer& seed, const wgpu::Buffer& readback, unsigned& runs)
+            : seed(seed), readback(readback), runs(runs) {}
+
+        STDEXEC::task<Result> run(graph::GraphContext&, graph::RenderContext& render, const World&,
+                                 std::optional<Entity>) const override {
+            ++runs;
+            render.command_encoder().copyBufferToBuffer(seed, 0, readback, 8, 4);
+            co_return Result{};
+        }
+    };
+
+    task::IoTaskPool::get_or_init(task::TaskPoolBuilder{}.num_threads(4).build());
+    auto main = app::App::create();
+    main.add_plugins(time::TimePlugin{}, assets::AssetPlugin{});
+    try {
+        main.add_plugins(render::RenderPlugin{});
+    } catch (const std::runtime_error& e) {
+        if (std::string_view(e.what()) != "Failed to request WebGPU adapter") throw;
+        GTEST_SKIP() << e.what();
+    }
+    auto& target = main.sub_app_mut(render::Render);
+    const auto& device = target.world().resource<wgpu::Device>();
+    const auto seed = device.createBuffer(
+        wgpu::BufferDescriptor{}.setSize(4).setUsage(wgpu::BufferUsage::eCopySrc | wgpu::BufferUsage::eCopyDst));
+    const auto readback = device.createBuffer(
+        wgpu::BufferDescriptor{}.setSize(12).setUsage(wgpu::BufferUsage::eMapRead | wgpu::BufferUsage::eCopyDst));
+    const std::uint32_t value = 73;
+    const std::uint32_t sentinel = 19;
+    const auto& queue = target.world().resource<wgpu::Queue>();
+
+    unsigned camera_runs = 0;
+    unsigned independent_runs = 0;
+    unsigned rejected = 0;
+    bool fail = false;
+    auto& parent = target.world_mut().resource_mut<graph::FrameGraph>();
+    auto scene = parent.add_sub_graph(Scene::Main);
+    ASSERT_TRUE(scene);
+    ASSERT_TRUE(scene->get().add_node<Produce>(CameraNode::Output, seed, readback, camera_runs));
+    ASSERT_TRUE(parent.add_node<Consume>(Frame::Consume, readback, camera_runs, fail, rejected));
+    ASSERT_TRUE(parent.add_node<CopyIndependent>(Frame::Independent, seed, readback, independent_runs));
+    ASSERT_TRUE(parent.add_edge(CameraNode::Driver, Frame::Consume));
+
+    camera::Camera camera;
+    camera.computed.target_info = camera::RenderTargetInfo{{32, 32}};
+    main.world_mut().spawn(camera, transform::GlobalTransform{}, render::camera::CameraRenderGraph{Scene::Main});
+    // Establish a submitted baseline, record and reject a change, then recover.
+    for (unsigned frame = 0; frame < 3; ++frame) {
+        const auto input = frame == 0 ? sentinel : value;
+        fail = frame == 1;
+        queue.writeBuffer(seed, 0, &input, sizeof(input));
+        camera_runs = 0;
+        independent_runs = 0;
+        main.update();
+        target.extract(main);
+        ASSERT_TRUE(target.run_schedule(render::Render));
+        EXPECT_EQ(camera_runs, 1u);
+        EXPECT_EQ(independent_runs, 1u);
+
+        std::optional<wgpu::MapAsyncStatus> mapped;
+        std::array<std::uint32_t, 3> actual{};
+        readback.mapAsync(wgpu::MapMode::eRead, 0, sizeof(actual),
+                          wgpu::BufferMapCallbackInfo{}
+                              .setMode(wgpu::CallbackMode::eAllowProcessEvents)
+                              .setCallback([&](wgpu::MapAsyncStatus status, wgpu::StringView) { mapped = status; }));
+        device.poll(true);
+        ASSERT_EQ(mapped, wgpu::MapAsyncStatus::eSuccess);
+        std::memcpy(actual.data(), readback.getConstMappedRange(0, sizeof(actual)), sizeof(actual));
+        readback.unmap();
+        const auto expected = fail ? sentinel : input;
+        EXPECT_EQ(actual, (std::array{expected, expected, expected})) << "frame " << frame;
+    }
+    EXPECT_EQ(rejected, 1u);
 }
 
 TEST(FrameGraphRecording, parallel_recording_consumes_gpu_slots_in_submission_order) {
@@ -735,9 +873,34 @@ TEST(CameraRenderPlugin, real_manual_and_image_targets_share_resolve_swap_resize
 // A real SDL video driver is required. Enable explicitly on a window-capable test host.
 TEST(CameraRenderPlugin, hidden_sdl_window_redirects_resizes_and_presents_native_output) {
     if (!std::getenv("EPIX_TEST_SDL_PRESENT")) GTEST_SKIP() << "Set EPIX_TEST_SDL_PRESENT=1 on a desktop";
+    namespace graph = render::graph;
+    enum class Scene { Window };
+    struct ClearOutput final : graph::Node {
+        const bool& reject;
+
+        explicit ClearOutput(const bool& reject) : reject(reject) {}
+
+        STDEXEC::task<std::expected<void, graph::RunError>> run(
+            graph::GraphContext&, graph::RenderContext& ctx, const World& world, std::optional<Entity> view) const override {
+            if (!view) co_return std::unexpected(graph::RunError{graph::NodeRunError::MissingView{}});
+            if (const auto target = world.entity(*view).get<render::view::ViewTarget>()) {
+                const auto color = target->get().output().color_attachment(glm::vec4(0, 1, 0, 1));
+                ctx.command_encoder()
+                    .beginRenderPass(wgpu::RenderPassDescriptor{}.setColorAttachments(std::span{&color, 1}))
+                    .end();
+                if (reject) {
+                    co_return std::unexpected(graph::RunError{graph::NodeRunError::Custom{
+                        std::make_error_code(std::errc::operation_canceled), "discard window output"}});
+                }
+            }
+            co_return std::expected<void, graph::RunError>{};
+        }
+    };
     std::atomic_uint presented{0};
     std::atomic_bool checked_redirect{false};
     std::atomic_bool resized_presented{false};
+    bool reject_output = false;
+    bool checked_rejection = false;
     bool redirecting = false;
     glm::ivec2 redirected_extent{};
     auto main = app::App::create();
@@ -751,12 +914,18 @@ TEST(CameraRenderPlugin, hidden_sdl_window_redirects_resizes_and_presents_native
     main.world_mut().init_resource<assets::Assets<mesh::Mesh>>();
     main.world_mut().init_resource<assets::Assets<image::Image>>();
     main.add_plugins(render::RenderPlugin{});
-    main.world_mut().spawn(camera::Camera2d{});
+    main.world_mut().spawn(camera::Camera2d{}, render::camera::CameraRenderGraph{Scene::Window});
     auto& target = main.sub_app_mut(render::Render);
+    auto& root = target.world_mut().resource_mut<graph::FrameGraph>();
+    auto scene = root.add_sub_graph(Scene::Window);
+    ASSERT_TRUE(scene);
+    ASSERT_TRUE(scene->get().add_node<ClearOutput>(render::camera::CameraNode::Output, reject_output));
     target.add_systems(
         render::Render,
         into([&](Res<render::window::ExtractedWindows> windows, Res<wgpu::Device> device,
                  ResMut<render::view::ViewTargetAttachments> outputs) {
+            reject_output = presented.load() == 1 && !checked_rejection;
+            if (reject_output) return;
             if (presented.load() != 1 || checked_redirect.load()) return;
             ASSERT_TRUE(windows->primary);
             const auto& window = windows->windows.at(*windows->primary);
@@ -777,22 +946,16 @@ TEST(CameraRenderPlugin, hidden_sdl_window_redirects_resizes_and_presents_native
         }).in_set(render::RenderSystems::Create));
     target.add_systems(
         render::Render,
-        into([](Query<const render::view::ViewTarget&> targets, Res<wgpu::Device> device, Res<wgpu::Queue> queue) {
-            for (const auto& view : targets.iter()) {
-                const auto color   = view.output().color_attachment(glm::vec4(0, 1, 0, 1));
-                const auto encoder = device->createCommandEncoder();
-                encoder.beginRenderPass(wgpu::RenderPassDescriptor{}.setColorAttachments(std::span{&color, 1})).end();
-                queue->submit(encoder.finish());
-            }
-        }).in_set(render::RenderSystems::Encode));
-    target.add_systems(
-        render::Render,
         into([&](Res<render::window::ExtractedWindows> windows, Query<const render::view::ViewTarget&> targets) {
             if (!windows->primary) return;
             const auto& window = windows->windows.at(*windows->primary);
             for (const auto& view : targets.iter()) {
                 if (!view.output().was_written()) continue;
-                if (redirecting) {
+                if (reject_output) {
+                    EXPECT_TRUE(window.has_swapchain_texture());
+                    EXPECT_EQ(window.swapchain_texture_view.raw(), view.output().view().raw());
+                    checked_rejection = true;
+                } else if (redirecting) {
                     EXPECT_TRUE(window.has_swapchain_texture());
                     EXPECT_NE(window.swapchain_texture_view.raw(), view.output().view().raw());
                     checked_redirect.store(true);
@@ -823,6 +986,7 @@ TEST(CameraRenderPlugin, hidden_sdl_window_redirects_resizes_and_presents_native
                      }));
     main.run();
     EXPECT_GE(presented.load(), 2u);
+    EXPECT_TRUE(checked_rejection);
     EXPECT_TRUE(checked_redirect.load());
     EXPECT_TRUE(resized_presented.load());
 }

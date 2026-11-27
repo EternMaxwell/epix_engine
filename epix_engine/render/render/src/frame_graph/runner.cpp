@@ -1,12 +1,17 @@
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <deque>
 #include <exception>
+#include <exec/async_scope.hpp>
 #include <exec/split.hpp>
 #include <exec/static_thread_pool.hpp>
+#include <exec/variant_sender.hpp>
 #include <format>
 #include <memory_resource>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -49,11 +54,14 @@ auto graph_scheduler(std::size_t worker) {
     return workers.get_scheduler_on_thread(worker);
 }
 
-auto share_execution(STDEXEC::task<void> task, std::size_t worker) {
-    return exec::split(STDEXEC::starts_on(graph_scheduler(worker), std::move(task)),
+auto share_execution(STDEXEC::task<void> task, std::size_t worker, bool inline_start) {
+    using Scheduled = decltype(STDEXEC::starts_on(graph_scheduler(worker), std::move(task)));
+    using Work      = exec::variant_sender<STDEXEC::task<void>, Scheduled>;
+    return exec::split(inline_start ? Work{std::move(task)}
+                                    : Work{STDEXEC::starts_on(graph_scheduler(worker), std::move(task))},
                        STDEXEC::prop{STDEXEC::get_start_scheduler, STDEXEC::inline_scheduler{}});
 }
-using SharedExecution = decltype(share_execution(std::declval<STDEXEC::task<void>>(), 0));
+using SharedExecution = decltype(share_execution(std::declval<STDEXEC::task<void>>(), 0, false));
 
 struct Wait;
 
@@ -69,7 +77,11 @@ struct Execution {
     // These fields are protected by Evaluation::mutex.
     std::optional<SharedExecution> work;
     Wait* waits = nullptr;
-    bool complete = false;
+    // Publish result, slots and exception together. The completed fast path needs no write lock.
+    std::atomic<bool> complete{false};
+
+    bool is_complete() const noexcept { return complete.load(std::memory_order_acquire); }
+    void mark_complete() noexcept { complete.store(true, std::memory_order_release); }
 
     Execution(const Lookup& scope, const NodeState& definition, std::size_t worker)
         : scope(scope), definition(definition), worker(worker) {}
@@ -95,6 +107,12 @@ struct Execution {
         return {};
     }
 };
+
+template <typename T = void>
+STDEXEC::task<std::expected<T, RunError>> failed_request(Execution& caller, RunError error) {
+    caller.encoder.store(nullptr, std::memory_order_relaxed);
+    co_return std::unexpected(std::move(error));
+}
 
 // A wait lives in its calling coroutine. Keeping it linked there avoids an
 // allocation and lets duplicate requests to the same producer unlink independently.
@@ -149,7 +167,9 @@ struct Evaluation {
     // Protects the arena, the live wait graph, and insertion into the recording list.
     // Start senders and make GPU calls outside the lock.
     std::mutex mutex;
-    std::pmr::monotonic_buffer_resource memory;
+    // Inline storage for the maps and the first few execution records.
+    alignas(std::max_align_t) std::array<std::byte, 1024> initial_memory;
+    std::pmr::monotonic_buffer_resource memory{initial_memory.data(), initial_memory.size()};
     std::pmr::unordered_set<Lookup, Lookup::Hash> children{&memory};
     std::pmr::unordered_map<Key, Execution, Hash> records{&memory};
     // Insertion orders the sections. The deque keeps borrowed encoder references stable
@@ -200,7 +220,7 @@ struct Evaluation {
             }
             for (auto* wait = current->waits; wait; wait = wait->next) {
                 auto* next = wait->dependency;
-                if (!next->complete && previous.try_emplace(next, current).second) pending.push_back(next);
+                if (!next->is_complete() && previous.try_emplace(next, current).second) pending.push_back(next);
             }
         }
         return std::nullopt;
@@ -208,22 +228,19 @@ struct Evaluation {
 
     template <typename T = void>
     STDEXEC::task<std::expected<T, RunError>>
-    await_node(std::expected<NodeRef, RunError> target, Execution& caller, std::size_t slot = 0) {
+    await_node(NodeRef target, Execution& caller, std::size_t slot = 0) {
         caller.encoder.store(nullptr, std::memory_order_relaxed);
-        if (!target) co_return std::unexpected(std::move(target).error());
 
         Wait wait{mutex};
         std::optional<SharedExecution> work;
         Execution* dependency;
         {
             std::lock_guard lock(mutex);
-            dependency = &record(*target);
-            if (!dependency->complete) {
+            dependency = &record(target);
+            if (!dependency->is_complete()) {
                 if (auto cycle = find_cycle(caller, *dependency)) co_return std::unexpected(std::move(*cycle));
-                if (!dependency->work)
-                    dependency->work.emplace(share_execution(execute(*dependency), dependency->worker));
+                work = share(*dependency);
                 wait.link(caller, *dependency);
-                work = dependency->work;
             }
         }
         if (work) {
@@ -237,9 +254,17 @@ struct Evaluation {
             co_return dependency->slot_value(slot);
     }
 
-    STDEXEC::task<void> execute(Execution& r) {
+    // Called under mutex. Roots and coroutine dependencies share the same operation.
+    const SharedExecution& share(Execution& execution, bool inline_start = false) {
+        if (!execution.work)
+            execution.work.emplace(share_execution(execute(execution), execution.worker, inline_start));
+        return *execution.work;
+    }
+
+    STDEXEC::task<void> execute(Execution& r, const NodeState* satisfied = nullptr) {
         try {
             for (const auto* predecessor : r.definition.predecessors) {
+                if (predecessor == satisfied) continue;
                 auto done = co_await await_node(NodeRef{r.scope, *predecessor}, r);
                 if (!done) {
                     r.result = std::unexpected(std::move(done).error());
@@ -267,8 +292,7 @@ struct Evaluation {
             r.exception = std::current_exception();
         }
         r.encoder.store(nullptr, std::memory_order_relaxed);
-        std::lock_guard lock(mutex);
-        r.complete = true;
+        r.mark_complete();
     }
 
     std::expected<NodeRef, RunError> resolve(const Lookup& start, NodeLabel node) const {
@@ -302,10 +326,102 @@ struct Evaluation {
         return SlotRequest{*target, static_cast<std::size_t>(output - def.outputs.begin())};
     }
 
+    STDEXEC::task<std::expected<void, RunError>> run_chain(std::span<Execution* const> pending) {
+        const NodeState* previous = nullptr;
+        for (auto* execution : pending) {
+            // This root has a direct edge from the preceding successful root.
+            if (!execution->is_complete()) co_await execute(*execution, previous);
+            if (const auto& status = execution->status(); !status) co_return status;
+            previous = &execution->definition;
+        }
+        co_return std::expected<void, RunError>{};
+    }
+
+    std::expected<void, RunError> run_parallel(std::span<Execution* const> pending) {
+        exec::async_scope scope;
+        std::atomic_size_t next{0};
+        std::exception_ptr launch_error;
+        auto launch = [&]() noexcept {
+            try {
+                for (;;) {
+                    const auto index = next.fetch_add(1, std::memory_order_relaxed);
+                    if (index >= pending.size()) return;
+                    auto& execution = *pending[index];
+                    if (execution.is_complete()) continue;
+                    std::optional<SharedExecution> work;
+                    {
+                        std::lock_guard lock(mutex);
+                        if (!execution.is_complete()) work = share(execution, true);
+                    }
+                    if (work)
+                        scope.spawn(STDEXEC::unstoppable(std::move(*work)) |
+                                    STDEXEC::upon_error([this, &execution](std::exception_ptr error) noexcept {
+                                        std::lock_guard lock(mutex);
+                                        execution.exception = std::move(error);
+                                        execution.mark_complete();
+                                    }));
+                }
+            } catch (...) {
+                std::lock_guard lock(mutex);
+                if (!launch_error) launch_error = std::current_exception();
+            }
+        };
+        // Dispatch a launcher once. Roots start inline on either launcher and
+        // can suspend on the existing dependency scheduler without blocking it.
+        scope.spawn(STDEXEC::schedule(graph_scheduler(1)) | STDEXEC::then(launch));
+        launch();
+        (void)STDEXEC::sync_wait(scope.on_empty());
+        if (launch_error) std::rethrow_exception(launch_error);
+        for (const auto* execution : pending) {
+            if (!execution->is_complete()) return std::unexpected(RunError{RunError::Stopped{}, execution->location()});
+            if (const auto& status = execution->status(); !status) return status;
+        }
+        return {};
+    }
+
+    std::expected<void, RunError> run_pending(std::span<Execution* const> pending, bool is_chain) {
+        if (pending.empty()) return {};
+        if (pending.size() == 1) return run_sync(*pending.front());
+        if (!is_chain) return run_parallel(pending);
+        auto result = STDEXEC::sync_wait(run_chain(pending));
+        if (!result) return std::unexpected(RunError{RunError::Stopped{}});
+        return std::move(std::get<0>(*result));
+    }
+
+    std::expected<void, RunError> run_all() {
+        const auto* impl = root.graph->impl_.get();
+        if (!impl || impl->prepare_order.empty()) return {};
+        if (impl->prepare_order.size() == 1) return run_sync(record({root, *impl->prepare_order.front()}));
+
+        if (records.empty()) records.reserve(impl->prepare_order.size());
+        std::vector<Execution*> pending;
+        const Execution* failure = nullptr;
+        bool is_chain = true;
+        for (const auto* node : impl->prepare_order) {
+            auto& execution = record({root, *node});
+            if (execution.is_complete()) {
+                if (!execution.result || execution.exception) {
+                    // Still run the earlier requests; a known failure terminates this traversal.
+                    failure = &execution;
+                    break;
+                }
+                continue;
+            }
+            // This shortcut only recognizes roots already ordered by direct edges.
+            // It does not compute an order or need to know about dynamic dependencies.
+            if (is_chain && !pending.empty())
+                is_chain = std::ranges::contains(node->predecessors, &pending.back()->definition);
+            if (pending.empty()) pending.reserve(impl->prepare_order.size());
+            pending.push_back(&execution);
+        }
+        if (auto result = run_pending(pending, is_chain); !result || !failure) return result;
+        return failure->status();
+    }
+
     std::expected<void, RunError> run_sync(Execution& execution) {
         // Host requests are sequential. Keep the entry point on the caller; only
         // demanded producers need a worker and a sender shared by their waiters.
-        if (!execution.complete && !STDEXEC::sync_wait(execute(execution)))
+        if (!execution.is_complete() && !STDEXEC::sync_wait(execute(execution)))
             return std::unexpected(RunError{RunError::Stopped{}});
         return execution.status();
     }
@@ -329,6 +445,7 @@ RunnerContext::Scope RunnerContext::subgraph(GraphLabel g, std::optional<ecs::En
     return {*eval_, eval_->child(eval_->root, g, v)};
 }
 std::expected<void, RunError> RunnerContext::run_node(NodeLabel n) { return Scope{*eval_, eval_->root}.run_node(n); }
+std::expected<void, RunError> RunnerContext::run_all() { return eval_->run_all(); }
 std::expected<SlotValue, RunError> RunnerContext::get_slot(NodeLabel n, std::string s) {
     return Scope{*eval_, eval_->root}.get_slot(n, std::move(s));
 }
@@ -351,12 +468,14 @@ GraphContext GraphContext::subgraph(GraphLabel g, std::optional<ecs::Entity> v) 
 }
 // Ordinary forwarding functions: the task does not borrow the temporary GraphContext's this.
 STDEXEC::task<std::expected<void, RunError>> GraphContext::run_node(NodeLabel n) const {
-    return eval_.await_node(eval_.resolve(lookup_, n), execution_);
+    auto target = eval_.resolve(lookup_, n);
+    if (!target) return detail::failed_request(execution_, std::move(target).error());
+    return eval_.await_node(*target, execution_);
 }
 STDEXEC::task<std::expected<SlotValue, RunError>> GraphContext::get_slot(NodeLabel n, std::string s) const {
     // Resolve the slot name now; the task only needs the index and stable node definition.
     auto request = eval_.resolve_slot(lookup_, n, s);
-    if (!request) return eval_.await_node<SlotValue>(std::unexpected(std::move(request).error()), execution_);
+    if (!request) return detail::failed_request<SlotValue>(execution_, std::move(request).error());
     return eval_.await_node<SlotValue>(request->producer, execution_, request->index);
 }
 std::expected<void, RunError> GraphContext::set_slot(std::string_view name, SlotValue value) {

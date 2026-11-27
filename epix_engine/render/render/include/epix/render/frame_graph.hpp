@@ -317,6 +317,10 @@ EPIX_EXPORT class EPIX_API RunnerContext {
     };
     [[nodiscard]] Scope subgraph(GraphLabel, std::optional<ecs::Entity> view) &;
     [[nodiscard]] std::expected<void, RunError> run_node(NodeLabel);
+    /** Request all top-level nodes, pulling dependencies as needed.
+     * Independent nodes may run in parallel. Started work is joined before returning a failure.
+     * Child graphs only run through explicit requests. */
+    [[nodiscard]] std::expected<void, RunError> run_all();
     [[nodiscard]] std::expected<SlotValue, RunError> get_slot(NodeLabel, std::string slot);
     /** Drain recorded work in submission order. Returns an empty vector if there is no new work.
      * Submit the buffers in this order. The runner still caches the evaluated nodes. */

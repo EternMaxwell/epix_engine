@@ -9,10 +9,6 @@ namespace epix::render::detail {
 void install_camera_extractors(app::App& target);
 void install_view_gather(app::App& target);
 void install_camera_driver(app::App& target);
-
-struct CameraGraphStatus {
-    bool failed = false;
-};
 }  // namespace epix::render::detail
 
 namespace epix::render::view::detail {

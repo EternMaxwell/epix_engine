@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -10,6 +11,8 @@
 #include <epix/ecs.hpp>
 #include <epix/render/frame_graph.hpp>
 #include <epix/render/schedule.hpp>
+#include <future>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -551,6 +554,47 @@ TEST_F(GraphTest, pull_two_outputs_once_per_runner_and_only_on_the_taken_branch)
     EXPECT_EQ(unused, 0u);
 }
 
+TEST_F(GraphTest, run_all_visits_top_level_nodes_and_reuses_explicit_requests) {
+    auto& child = root.add_sub_graph(SceneGraph::PostProcess)->get();
+    std::mutex mutex;
+    std::vector<PassNode> visits;
+    auto record = [&](PassNode label) {
+        std::lock_guard lock(mutex);
+        visits.push_back(label);
+    };
+    auto note = [&](PassNode label) {
+        return [&, label](auto&, View view) -> Task {
+            EXPECT_FALSE(view);
+            record(label);
+            co_return Status{};
+        };
+    };
+    add(root, PassNode::Tail, {}, [&](auto& ctx, View view) -> Task {
+        if (auto done = co_await ctx.run_node(PassNode::Alpha); !done) co_return done;
+        EXPECT_FALSE(view);
+        record(PassNode::Tail);
+        co_return Status{};
+    });
+    add(root, PassNode::Lead, {}, note(PassNode::Lead));
+    add(root, PassNode::Alpha, {}, note(PassNode::Alpha));
+    add(root, PassNode::Depth, {}, note(PassNode::Depth));
+    add(child, PassNode::Color, {}, note(PassNode::Color));
+    ASSERT_TRUE(root.add_edge(PassNode::Lead, PassNode::Tail));
+
+    auto eval = runner();
+    ASSERT_TRUE(eval.run_all());
+    EXPECT_LT(std::ranges::find(visits, PassNode::Lead), std::ranges::find(visits, PassNode::Tail));
+    EXPECT_LT(std::ranges::find(visits, PassNode::Alpha), std::ranges::find(visits, PassNode::Tail));
+    auto sorted = visits;
+    std::ranges::sort(sorted);
+    EXPECT_EQ(sorted, (std::vector{PassNode::Lead, PassNode::Alpha, PassNode::Depth, PassNode::Tail}));
+    ASSERT_TRUE(eval.run_node(PassNode::Lead));
+    ASSERT_TRUE(eval.subgraph(SceneGraph::PostProcess, std::nullopt).run_node(PassNode::Color));
+    ASSERT_TRUE(eval.run_all());
+    ASSERT_EQ(visits.size(), 5u);
+    EXPECT_EQ(visits.back(), PassNode::Color);
+}
+
 TEST_F(GraphTest, slot_request_outlives_the_subgraph_context_and_slot_name) {
     auto& child = root.add_sub_graph(SceneGraph::PostProcess)->get();
     const std::string slot_name(256, 's');
@@ -567,6 +611,19 @@ TEST_F(GraphTest, slot_request_outlives_the_subgraph_context_and_slot_name) {
             const auto name  = slot_name;
             return scope.get_slot(PassNode::Color, name);
         }();
+        auto missing_slot = ctx.subgraph(SceneGraph::PostProcess, view)
+                                .get_slot(PassNode::Color, std::string(256, 'x'));
+        auto missing_node = ctx.subgraph(SceneGraph::PostProcess, view).run_node(PassNode::Depth);
+        auto bad_slot = co_await std::move(missing_slot);
+        EXPECT_FALSE(bad_slot);
+        if (!bad_slot) {
+            const auto* invalid = std::get_if<fg::RunError::InvalidSlot>(&bad_slot.error().data);
+            EXPECT_NE(invalid, nullptr);
+            if (invalid) EXPECT_EQ(invalid->name, std::string(256, 'x'));
+        }
+        auto bad_node = co_await std::move(missing_node);
+        EXPECT_FALSE(bad_node);
+        if (!bad_node) EXPECT_TRUE(std::holds_alternative<fg::RunError::MissingNode>(bad_node.error().data));
         EXPECT_EQ(runs, 0u);
         auto input = co_await std::move(pending);
         if (!input) co_return std::unexpected(std::move(input).error());
@@ -787,6 +844,140 @@ class TwoBranchGate {
     }
 };
 }  // namespace
+
+TEST_F(GraphTest, run_all_overlaps_roots_and_evaluates_their_shared_producer_once) {
+    TwoBranchGate parallel;
+    const auto entity = world.spawn().id();
+    std::atomic<unsigned> calls = 0;
+    for (auto label : {PassNode::Lead, PassNode::Tail}) {
+        add(root, label, {}, [&](auto& ctx, View) -> Task {
+            if (!parallel.meet()) throw std::runtime_error("top-level nodes did not overlap");
+            auto value = co_await ctx.get_slot(PassNode::Color, "entity");
+            if (!value) co_return std::unexpected(std::move(value).error());
+            EXPECT_EQ(*value, fg::SlotValue{entity});
+            co_return Status{};
+        });
+    }
+    add(root, PassNode::Color, {{"entity", fg::SlotType::Entity}}, [&](auto& ctx, View) -> Task {
+        ++calls;
+        co_return ctx.set_slot("entity", {entity});
+    });
+    auto eval = runner();
+    ASSERT_TRUE(eval.run_all());
+    const auto value = eval.get_slot(PassNode::Color, "entity");
+    ASSERT_TRUE(value);
+    EXPECT_EQ(*value, fg::SlotValue{entity});
+    ASSERT_TRUE(eval.run_all());
+    EXPECT_EQ(calls.load(), 1u);
+}
+
+TEST_F(GraphTest, run_all_joins_started_work_before_propagating_an_exception) {
+    TwoBranchGate parallel;
+    std::promise<void> unwound;
+    std::latch release_sibling{1};
+    std::atomic<unsigned> completed = 0;
+    auto& child = root.add_sub_graph(SceneGraph::PostProcess)->get();
+    add(child, PassNode::Probe, {}, [&](auto&, View) -> Task {
+        release_sibling.wait();
+        co_return Status{};
+    });
+    add(root, PassNode::Lead, {}, [&](auto&, View) -> Task {
+        if (!parallel.meet()) throw std::runtime_error("top-level nodes did not overlap");
+        struct NotifyOnUnwind {
+            std::promise<void>& signal;
+            ~NotifyOnUnwind() { signal.set_value(); }
+        } notify{unwound};
+        throw std::logic_error("failed root");
+        co_return Status{};
+    });
+    add(root, PassNode::Tail, {}, [&](auto& ctx, View) -> Task {
+        if (!parallel.meet()) throw std::runtime_error("top-level nodes did not overlap");
+        // Even if this root starts on the caller, it suspends before waiting
+        // for the latch. Without the join, the caller could return early.
+        if (auto result = co_await ctx.subgraph(SceneGraph::PostProcess, {}).run_node(PassNode::Probe); !result)
+            co_return result;
+        ++completed;
+        co_return Status{};
+    });
+    auto eval = runner();
+    auto failure = unwound.get_future();
+    auto run = std::async(std::launch::async, [&] { return eval.run_all(); });
+    const auto signaled = failure.wait_for(std::chrono::seconds(4));
+    const auto premature = run.wait_for(std::chrono::milliseconds(10));
+    release_sibling.count_down();
+    EXPECT_EQ(signaled, std::future_status::ready);
+    EXPECT_EQ(premature, std::future_status::timeout);
+    EXPECT_THROW((void)run.get(), std::logic_error);
+    EXPECT_EQ(completed.load(), 1u);
+    EXPECT_TRUE(eval.run_node(PassNode::Tail));
+    EXPECT_EQ(completed.load(), 1u);
+}
+
+TEST_F(GraphTest, run_all_checks_other_edges_in_a_direct_chain) {
+    std::vector<PassNode> seen;
+    for (auto node : {PassNode::Lead, PassNode::Color, PassNode::Tail}) {
+        add(root, node, {}, [&, node](auto&, View) -> Task {
+            seen.push_back(node);
+            co_return Status{};
+        });
+    }
+    ASSERT_TRUE(root.add_edge(PassNode::Lead, PassNode::Color));
+    ASSERT_TRUE(root.add_edge(PassNode::Color, PassNode::Tail));
+    ASSERT_TRUE(root.add_edge(PassNode::Tail, PassNode::Color));
+
+    auto eval = runner();
+    const auto result = eval.run_all();
+    ASSERT_FALSE(result);
+    EXPECT_TRUE(std::holds_alternative<fg::RunError::Cycle>(result.error().data));
+    EXPECT_EQ(seen, (std::vector<PassNode>{PassNode::Lead}));
+}
+
+TEST_F(GraphTest, run_all_visits_pending_roots_before_a_cached_failure) {
+    unsigned before = 0;
+    unsigned after = 0;
+    add(root, PassNode::Lead, {}, [&](auto&, View) -> Task {
+        ++before;
+        co_return Status{};
+    });
+    add(root, PassNode::Color, {}, [](auto&, View) -> Task {
+        co_return std::unexpected(fg::RunError{fg::NodeRunError::MissingView{}});
+    });
+    add(root, PassNode::Tail, {}, [&](auto&, View) -> Task {
+        ++after;
+        co_return Status{};
+    });
+
+    auto eval = runner();
+    ASSERT_FALSE(eval.run_node(PassNode::Color));
+    for (int i = 0; i < 2; ++i) {
+        const auto result = eval.run_all();
+        ASSERT_FALSE(result);
+        ASSERT_TRUE(result.error().location);
+        EXPECT_EQ(result.error().location->node, PassNode::Color);
+        EXPECT_EQ(before, 1u);
+        EXPECT_EQ(after, 0u);
+    }
+}
+
+TEST_F(GraphTest, run_all_detects_cycles_between_top_level_requests) {
+    TwoBranchGate parallel;
+    add(root, PassNode::Lead, {}, [&](auto& ctx, View) -> Task {
+        if (!parallel.meet()) throw std::runtime_error("top-level nodes did not overlap");
+        co_return co_await ctx.run_node(PassNode::Tail);
+    });
+    add(root, PassNode::Tail, {}, [&](auto& ctx, View) -> Task {
+        if (!parallel.meet()) throw std::runtime_error("top-level nodes did not overlap");
+        co_return co_await ctx.run_node(PassNode::Lead);
+    });
+    auto eval = runner();
+    const auto result = eval.run_all();
+    ASSERT_FALSE(result);
+    const auto* cycle = std::get_if<fg::RunError::Cycle>(&result.error().data);
+    ASSERT_NE(cycle, nullptr);
+    ASSERT_EQ(cycle->path.size(), 3u);
+    EXPECT_EQ(cycle->path.front(), cycle->path.back());
+    EXPECT_NE(cycle->path[0].node, cycle->path[1].node);
+}
 
 TEST_F(GraphTest, when_all_runs_independent_views_in_parallel_and_shares_a_root_producer) {
     TwoBranchGate before_dependency, after_dependency;

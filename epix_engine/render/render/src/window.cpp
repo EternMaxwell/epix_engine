@@ -7,6 +7,7 @@
 #include <ranges>
 
 #include "camera_systems.hpp"
+#include "frame_execution.hpp"
 
 using namespace epix::render::window;
 using namespace epix::window;
@@ -320,9 +321,9 @@ void create_surfaces(ResMut<ExtractedWindows> windows,
 void present_windows(ResMut<ExtractedWindows> windows,
                      Res<WindowSurfaces> window_surfaces,
                      Res<epix::render::view::ViewTargetAttachments> outputs,
-                     std::optional<Res<epix::render::detail::CameraGraphStatus>> camera_graph) {
+                     std::optional<Res<epix::render::detail::FrameExecution>> frame) {
     // The attachment flags are provisional until the recorded graph is submitted.
-    if (camera_graph && (*camera_graph)->failed) return;
+    if (frame && (*frame)->graph_failed) return;
     for (auto&& [entity, surface_data] : *window_surfaces) {
         auto& window = windows->windows.at(entity);
         // Gate on whether a texture is actually held: after a failed acquire

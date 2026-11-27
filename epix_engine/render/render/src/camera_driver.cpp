@@ -1,7 +1,6 @@
 #include <spdlog/spdlog.h>
 
-#include <epix/render/schedule.hpp>
-#include <exception>
+#include <epix/render/frame_graph.hpp>
 #include <stdexcept>
 
 #include "camera_systems.hpp"
@@ -51,31 +50,11 @@ class CameraDriver final : public graph::Node {
     }
 };
 
-void encode_cameras(World& world) {
-    const auto& read = std::as_const(world);
-    auto& status     = world.resource_mut<CameraGraphStatus>();
-    status.failed    = true;
-    try {
-        graph::RunnerContext runner(read.resource<graph::FrameGraph>(), read);
-        if (auto result = runner.run_node(CameraNode::Driver); !result) {
-            spdlog::error("[render.camera] {}", graph::to_string(result.error()));
-            return;
-        }
-        if (auto commands = runner.finish_commands(); !commands.empty()) read.resource<wgpu::Queue>().submit(commands);
-        status.failed = false;
-    } catch (const std::exception& error) {
-        spdlog::error("[render.camera] Camera recording threw: {}", error.what());
-    } catch (...) {
-        spdlog::error("[render.camera] Camera recording threw an unknown exception.");
-    }
-}
 }  // namespace
 
 void install_camera_driver(app::App& target) {
-    auto& world = target.world_mut();
-    auto added  = world.resource_mut<graph::FrameGraph>().add_node<CameraDriver>(CameraNode::Driver);
-    if (!added) throw std::logic_error(graph::to_string(added.error()));
-    world.init_resource<CameraGraphStatus>();
-    target.add_systems(Render, into(encode_cameras).in_set(RenderSystems::Encode).set_name("run camera graph"));
+    auto& graph = target.world_mut().resource_mut<graph::FrameGraph>();
+    if (auto result = graph.add_node<CameraDriver>(CameraNode::Driver); !result)
+        throw std::logic_error(graph::to_string(result.error()));
 }
 }  // namespace epix::render::detail
