@@ -23,6 +23,8 @@
 #include <mutex>
 #include <stdexcept>
 
+#include "../../../examples/render_f/support/clear_color_graph.hpp"
+
 namespace {
 using namespace epix;
 using namespace epix::ecs;
@@ -870,6 +872,117 @@ TEST(CameraRenderPlugin, real_manual_and_image_targets_share_resolve_swap_resize
     frame();
     EXPECT_FALSE(world.entity(peer(b)).contains<T>());
 }
+TEST(CameraRenderPlugin, cameras_composite_into_the_same_window_target_in_order) {
+    namespace graph = render::graph;
+    using render::camera::CameraNode;
+    using render::view::OutputColorAttachment;
+    using render::view::ViewTargetAttachments;
+    enum class Scene { Window };
+    enum class Pass { ReadPixels };
+
+    constexpr std::uint32_t width = 8, height = 6, row_pitch = 256;
+    struct ReadPixels final : graph::Node {
+        wgpu::Texture source;
+        wgpu::Buffer destination;
+
+        ReadPixels(wgpu::Texture source, wgpu::Buffer destination)
+            : source(std::move(source)), destination(std::move(destination)) {}
+
+        STDEXEC::task<std::expected<void, graph::RunError>> run(graph::GraphContext&,
+                                                                graph::RenderContext& ctx,
+                                                                const World&,
+                                                                std::optional<Entity>) const override {
+            ctx.command_encoder().copyTextureToBuffer(
+                wgpu::TexelCopyTextureInfo{}.setTexture(source),
+                wgpu::TexelCopyBufferInfo{}
+                    .setBuffer(destination)
+                    .setLayout(wgpu::TexelCopyBufferLayout{}.setBytesPerRow(row_pitch).setRowsPerImage(height)),
+                {width, height, 1});
+            co_return std::expected<void, graph::RunError>{};
+        }
+    };
+
+    task::IoTaskPool::get_or_init(task::TaskPoolBuilder{}.num_threads(4).build());
+    auto main = app::App::create();
+    main.add_plugins(time::TimePlugin{}, assets::AssetPlugin{}, transform::TransformPlugin{}, camera::CameraPlugin{});
+    main.world_mut().init_resource<assets::Assets<mesh::Mesh>>();
+    try {
+        main.add_plugins(render::RenderPlugin{.synchronous_pipeline_compilation = true});
+    } catch (const std::runtime_error& e) {
+        if (std::string_view(e.what()) != "Failed to request WebGPU adapter") throw;
+        GTEST_SKIP() << e.what();
+    }
+
+    auto& source = main.world_mut();
+    window::Window logical_window;
+    logical_window.physical_size = {width, height};
+    const auto window_id = source.spawn(logical_window, window::PrimaryWindow{}).id();
+    const render::camera::CameraRenderGraph route{Scene::Window};
+    camera::Camera base;
+    base.clear_color = color::Color::linear_rgba(0, 0, 1, 1);
+    camera::Camera inset;
+    inset.order       = 1;
+    inset.viewport    = camera::Viewport{{2, 1}, {3, 2}};
+    inset.clear_color = color::Color::linear_rgba(1, 0, 0, 1);
+    // Spawn the overlay first so spawn order cannot account for the result.
+    const auto overlay = source.spawn(camera::Camera2d{}, inset, route, render::view::Msaa::Off).id();
+    source.spawn(camera::Camera2d{}, base, route, render::view::Msaa::Off);
+    camera_windows::install_clear_color_graph(main, Scene::Window);
+
+    auto& target          = main.sub_app_mut(render::Render);
+    const auto& device    = target.world().resource<wgpu::Device>();
+    constexpr auto format = wgpu::TextureFormat::eRGBA8Unorm;
+    const auto texture =
+        device.createTexture(wgpu::TextureDescriptor{}
+                                 .setSize({width, height, 1})
+                                 .setFormat(format)
+                                 .setUsage(wgpu::TextureUsage::eRenderAttachment | wgpu::TextureUsage::eCopySrc));
+    const auto output   = texture.createView();
+    const auto readback = device.createBuffer(wgpu::BufferDescriptor{}
+                                                  .setSize(row_pitch * height)
+                                                  .setUsage(wgpu::BufferUsage::eCopyDst | wgpu::BufferUsage::eMapRead));
+
+    // Redirect the logical window output to a copyable attachment. This tests
+    // composition with the example's actual graph without reading a swapchain image.
+    const auto id = camera::NormalizedRenderTarget{window::NormalizedWindowRef{window_id}}.identity();
+    target.add_systems(render::Render, into([=](ResMut<ViewTargetAttachments> outputs) {
+                                           outputs->attachments.insert_or_assign(id,
+                                                                                 OutputColorAttachment{output, format});
+                                       }).in_set(render::RenderSystems::Create));
+    auto& root = target.world_mut().resource_mut<graph::FrameGraph>();
+    ASSERT_TRUE(root.add_node<ReadPixels>(Pass::ReadPixels, texture, readback));
+    ASSERT_TRUE(root.add_edge(CameraNode::Driver, Pass::ReadPixels));
+
+    using Pixel = std::array<std::uint8_t, 4>;
+    for (const bool overlay_on_top : {true, false}) {
+        if (!overlay_on_top) source.entity_mut(overlay).get_mut<camera::Camera>()->get_mut().order = -1;
+
+        main.update();
+        target.extract(main);
+        ASSERT_TRUE(target.run_schedule(render::Render));
+
+        std::optional<wgpu::MapAsyncStatus> status;
+        readback.mapAsync(wgpu::MapMode::eRead, 0, row_pitch * height,
+                          wgpu::BufferMapCallbackInfo{}
+                              .setMode(wgpu::CallbackMode::eAllowProcessEvents)
+                              .setCallback([&](wgpu::MapAsyncStatus value, wgpu::StringView) { status = value; }));
+        device.poll(true);
+        ASSERT_EQ(status, wgpu::MapAsyncStatus::eSuccess);
+        const auto* bytes = static_cast<const std::uint8_t*>(readback.getConstMappedRange(0, row_pitch * height));
+        ASSERT_NE(bytes, nullptr);
+        for (std::uint32_t y = 0; y < height; ++y) {
+            for (std::uint32_t x = 0; x < width; ++x) {
+                Pixel pixel;
+                std::memcpy(pixel.data(), bytes + y * row_pitch + x * pixel.size(), pixel.size());
+                const bool in_overlay = overlay_on_top && x >= 2 && x < 5 && y >= 1 && y < 3;
+                const auto expected   = in_overlay ? Pixel{255, 0, 0, 255} : Pixel{0, 0, 255, 255};
+                EXPECT_EQ(pixel, expected) << "pixel (" << x << ", " << y << "), overlay on top: " << overlay_on_top;
+            }
+        }
+        readback.unmap();
+    }
+}
+
 // A real SDL video driver is required. Enable explicitly on a window-capable test host.
 TEST(CameraRenderPlugin, hidden_sdl_window_redirects_resizes_and_presents_native_output) {
     if (!std::getenv("EPIX_TEST_SDL_PRESENT")) GTEST_SKIP() << "Set EPIX_TEST_SDL_PRESENT=1 on a desktop";

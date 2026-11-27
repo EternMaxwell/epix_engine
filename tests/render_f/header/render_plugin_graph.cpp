@@ -1031,6 +1031,134 @@ float4 from_snapshot() : SV_Target0 {
     EXPECT_EQ(pixels, (std::array<std::uint8_t, 8>{255, 0, 0, 255, 0, 255, 0, 255}));
 }
 
+TEST(render_plugin_graph, consumer_binds_and_samples_a_texture_from_a_graph_slot) {
+    using Result = std::expected<void, fg::RunError>;
+    enum class Pass { Produce, Sample };
+    struct Produce final : fg::Node {
+        std::vector<fg::SlotInfo> output() const override { return {{"color", fg::SlotType::TextureView}}; }
+
+        STDEXEC::task<Result> run(fg::GraphContext& ctx,
+                                  fg::RenderContext& render,
+                                  const ecs::World& world,
+                                  std::optional<ecs::Entity>) const override {
+            const auto source = world.resource<render_resource::TextureCache>().get(
+                wgpu::TextureDescriptor{}
+                    .setSize({1, 1, 1})
+                    .setFormat(wgpu::TextureFormat::eRGBA8Unorm)
+                    .setUsage(wgpu::TextureUsage::eTextureBinding | wgpu::TextureUsage::eRenderAttachment));
+            const auto attachment = wgpu::RenderPassColorAttachment{}
+                                        .setView(source.default_view)
+                                        .setDepthSlice(~0u)
+                                        .setLoadOp(wgpu::LoadOp::eClear)
+                                        .setStoreOp(wgpu::StoreOp::eStore)
+                                        .setClearValue({1, 0, 1, 1});
+            render.command_encoder()
+                .beginRenderPass(wgpu::RenderPassDescriptor{}.setColorAttachments(std::span{&attachment, 1}))
+                .end();
+            co_return ctx.set_slot("color", {source.default_view});
+        }
+    };
+
+    struct Sample final : fg::Node {
+        CachedComputePipelineId id;
+        wgpu::Sampler sampler;
+        wgpu::Buffer output;
+        wgpu::Buffer readback;
+
+        Sample(CachedComputePipelineId id, wgpu::Sampler sampler, wgpu::Buffer output, wgpu::Buffer readback)
+            : id(id), sampler(std::move(sampler)), output(std::move(output)), readback(std::move(readback)) {}
+
+        STDEXEC::task<Result> run(fg::GraphContext& ctx,
+                                  fg::RenderContext& render,
+                                  const ecs::World& world,
+                                  std::optional<ecs::Entity>) const override {
+            const auto failure = [](std::string message) {
+                return std::unexpected(fg::RunError{fg::NodeRunError::Custom{{}, std::move(message)}});
+            };
+            auto slot = co_await ctx.get_slot(Pass::Produce, "color");
+            if (!slot) co_return std::unexpected(std::move(slot.error()));
+            const auto pipeline = world.resource<PipelineServer>().get_compute_pipeline(id);
+            if (!pipeline) co_return failure("sample pipeline not ready");
+            auto args = ShaderArguments::create(pipeline->get(), 0);
+            if (!args) co_return failure("could not create reflected shader arguments");
+
+            const auto color  = args->binding("source_color");
+            const auto filter = args->binding("source_sampler");
+            const auto result = args->binding("result");
+            if (!color || !filter || !result) co_return failure("sample shader binding missing");
+            if (!args->texture(*color, std::get<wgpu::TextureView>(slot->data)))
+                co_return failure("could not bind the texture from graph slot");
+            if (!args->sampler(*filter, sampler))
+                co_return failure("could not bind the sampler");
+            if (!args->storage_buffer(*result, BufferBinding{output, 0, 4}))
+                co_return failure("could not bind the storage buffer");
+
+            auto group = args->build_group(world.resource<wgpu::Device>());
+            if (!group) co_return failure("could not build the sample bind group");
+            const auto& encoder = render.command_encoder();
+            const auto pass     = encoder.beginComputePass();
+            pass.setPipeline(pipeline->get().pipeline());
+            pass.setBindGroup(0, *group, std::span<const std::uint32_t>{});
+            pass.dispatchWorkgroups(1, 1, 1);
+            pass.end();
+            encoder.copyBufferToBuffer(output, 0, readback, 0, 4);
+            co_return Result{};
+        }
+    };
+
+    auto main = make_render_test_app(true, false);
+    if (!main) GTEST_SKIP() << "Failed to request WebGPU adapter";
+    auto& target       = main->sub_app_mut(Render);
+    const auto& device = target.world().resource<wgpu::Device>();
+    const auto output  = device.createBuffer(
+        wgpu::BufferDescriptor{}.setSize(4).setUsage(wgpu::BufferUsage::eStorage | wgpu::BufferUsage::eCopySrc));
+    const auto readback = device.createBuffer(
+        wgpu::BufferDescriptor{}.setSize(4).setUsage(wgpu::BufferUsage::eCopyDst | wgpu::BufferUsage::eMapRead));
+    const auto sampler = device.createSampler(wgpu::SamplerDescriptor{});
+    const auto shader =
+        main->resource_mut<assets::Assets<shader::Shader>>().add(shader::Shader::from_slang(R"slang(
+[[vk::binding(0, 0)]] Texture2D<float4> source_color;
+[[vk::binding(1, 0)]] SamplerState source_sampler;
+[[vk::binding(2, 0)]] RWStructuredBuffer<uint> result;
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void sample_color() {
+    float4 value = source_color.SampleLevel(source_sampler, float2(0.5, 0.5), 0);
+    uint4 rgba = uint4(round(value * 255));
+    result[0] = rgba.x | (rgba.y << 8) | (rgba.z << 16) | (rgba.w << 24);
+}
+)slang",
+                                                                                            "graph_slot_sample.slang"));
+    const auto pipeline = target.world().resource<PipelineServer>().queue_compute_pipeline({
+        .label         = "sample graph texture",
+        .layout_policy = PipelineLayoutPolicy::Reflected,
+        .shader        = shader,
+        .entry_point   = "sample_color",
+    });
+    auto& root          = target.world_mut().resource_mut<fg::FrameGraph>();
+    ASSERT_TRUE(root.add_node<Sample>(Pass::Sample, pipeline, sampler, output, readback));
+    ASSERT_TRUE(root.add_node<Produce>(Pass::Produce));
+    // The slot request is the only dependency; the test uses the built-in Encode and submit.
+    main->update();
+    target.extract(*main);
+    ASSERT_TRUE(target.run_schedule(Render));
+
+    std::optional<wgpu::MapAsyncStatus> status;
+    readback.mapAsync(wgpu::MapMode::eRead, 0, 4,
+                      wgpu::BufferMapCallbackInfo{}
+                          .setMode(wgpu::CallbackMode::eAllowProcessEvents)
+                          .setCallback([&](wgpu::MapAsyncStatus value, wgpu::StringView) { status = value; }));
+    device.poll(true);
+    ASSERT_EQ(status, wgpu::MapAsyncStatus::eSuccess);
+    std::uint32_t pixel = 0;
+    const auto* bytes   = readback.getConstMappedRange(0, sizeof(pixel));
+    ASSERT_NE(bytes, nullptr);
+    std::memcpy(&pixel, bytes, sizeof(pixel));
+    readback.unmap();
+    EXPECT_EQ(pixel, 0xffff00ffu);
+}
+
 TEST(render_plugin_graph, cleanup_retires_transient_nodes_and_preserves_retained_edges_in_subgraphs) {
     std::array<FailureControlState, 2> retained;
     std::array<CounterState, 2> transient;
