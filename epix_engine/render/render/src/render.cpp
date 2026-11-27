@@ -384,10 +384,8 @@ void encode_graph(const World& world) {
     if (root.node_count() == 0) return;
     try {
         graph::RunnerContext runner(root, world);
-        if (auto result = runner.run_all(); !result) {
+        if (auto result = runner.run_all(); !result)
             spdlog::error("[render.graph] {}", graph::to_string(result.error()));
-            return;
-        }
         if (auto commands = runner.finish_commands(); !commands.empty()) world.resource<wgpu::Queue>().submit(commands);
     } catch (const std::exception& error) {
         spdlog::error("[render.graph] Recording threw: {}", error.what());

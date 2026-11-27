@@ -503,7 +503,7 @@ TEST(CameraRenderPlugin, automatically_drives_each_routed_camera_in_order_with_p
     EXPECT_EQ(visits.size(), 3u);
 }
 
-TEST(CameraRenderPlugin, top_level_consumer_reuses_camera_output_and_failed_frame_does_not_submit) {
+TEST(CameraRenderPlugin, top_level_consumer_reuses_camera_output_and_discards_only_failed_recordings) {
     namespace graph = render::graph;
     using render::camera::CameraNode;
     using Result = std::expected<void, graph::RunError>;
@@ -544,9 +544,14 @@ TEST(CameraRenderPlugin, top_level_consumer_reuses_camera_output_and_failed_fram
             EXPECT_EQ(camera_runs, 1u);  // The Driver edge must run before this node starts.
             const auto& views = world.resource<render::camera::SortedCameras>().cameras;
             if (views.empty()) co_return std::unexpected(graph::RunError{graph::NodeRunError::MissingView{}});
-            auto output = co_await ctx.subgraph(Scene::Main, views.front()).get_slot(CameraNode::Output, "scratch");
+            const auto camera = ctx.subgraph(Scene::Main, views.front());
+            auto output = co_await camera.get_slot(CameraNode::Output, "scratch");
             if (!output) co_return std::unexpected(std::move(output.error()));
-            render.command_encoder().copyBufferToBuffer(std::get<wgpu::Buffer>(output->data), 0, readback, 4, 4);
+            const auto& scratch = std::get<wgpu::Buffer>(output->data);
+            render.command_encoder().copyBufferToBuffer(scratch, 0, readback, 4, 4);
+            // Even a cached graph request ends the current recording section.
+            if (auto done = co_await camera.run_node(CameraNode::Output); !done) co_return std::move(done);
+            render.command_encoder().copyBufferToBuffer(scratch, 0, readback, 8, 4);
             if (fail) {
                 ++rejected;
                 co_return std::unexpected(graph::RunError{graph::NodeRunError::Custom{
@@ -566,7 +571,7 @@ TEST(CameraRenderPlugin, top_level_consumer_reuses_camera_output_and_failed_fram
         STDEXEC::task<Result> run(graph::GraphContext&, graph::RenderContext& render, const World&,
                                  std::optional<Entity>) const override {
             ++runs;
-            render.command_encoder().copyBufferToBuffer(seed, 0, readback, 8, 4);
+            render.command_encoder().copyBufferToBuffer(seed, 0, readback, 12, 4);
             co_return Result{};
         }
     };
@@ -585,7 +590,7 @@ TEST(CameraRenderPlugin, top_level_consumer_reuses_camera_output_and_failed_fram
     const auto seed = device.createBuffer(
         wgpu::BufferDescriptor{}.setSize(4).setUsage(wgpu::BufferUsage::eCopySrc | wgpu::BufferUsage::eCopyDst));
     const auto readback = device.createBuffer(
-        wgpu::BufferDescriptor{}.setSize(12).setUsage(wgpu::BufferUsage::eMapRead | wgpu::BufferUsage::eCopyDst));
+        wgpu::BufferDescriptor{}.setSize(16).setUsage(wgpu::BufferUsage::eMapRead | wgpu::BufferUsage::eCopyDst));
     const std::uint32_t value = 73;
     const std::uint32_t sentinel = 19;
     const auto& queue = target.world().resource<wgpu::Queue>();
@@ -605,7 +610,7 @@ TEST(CameraRenderPlugin, top_level_consumer_reuses_camera_output_and_failed_fram
     camera::Camera camera;
     camera.computed.target_info = camera::RenderTargetInfo{{32, 32}};
     main.world_mut().spawn(camera, transform::GlobalTransform{}, render::camera::CameraRenderGraph{Scene::Main});
-    // Establish a submitted baseline, record and reject a change, then recover.
+    // Establish a baseline, reject only the consumer's two writes, then recover.
     for (unsigned frame = 0; frame < 3; ++frame) {
         const auto input = frame == 0 ? sentinel : value;
         fail = frame == 1;
@@ -619,7 +624,7 @@ TEST(CameraRenderPlugin, top_level_consumer_reuses_camera_output_and_failed_fram
         EXPECT_EQ(independent_runs, 1u);
 
         std::optional<wgpu::MapAsyncStatus> mapped;
-        std::array<std::uint32_t, 3> actual{};
+        std::array<std::uint32_t, 4> actual{};
         readback.mapAsync(wgpu::MapMode::eRead, 0, sizeof(actual),
                           wgpu::BufferMapCallbackInfo{}
                               .setMode(wgpu::CallbackMode::eAllowProcessEvents)
@@ -628,8 +633,8 @@ TEST(CameraRenderPlugin, top_level_consumer_reuses_camera_output_and_failed_fram
         ASSERT_EQ(mapped, wgpu::MapAsyncStatus::eSuccess);
         std::memcpy(actual.data(), readback.getConstMappedRange(0, sizeof(actual)), sizeof(actual));
         readback.unmap();
-        const auto expected = fail ? sentinel : input;
-        EXPECT_EQ(actual, (std::array{expected, expected, expected})) << "frame " << frame;
+        const auto consumed = fail ? sentinel : input;
+        EXPECT_EQ(actual, (std::array{input, consumed, consumed, input})) << "frame " << frame;
     }
     EXPECT_EQ(rejected, 1u);
 }

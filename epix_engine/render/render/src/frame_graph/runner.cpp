@@ -195,6 +195,11 @@ struct Wait {
 };
 
 struct Evaluation {
+    struct Recording {
+        const Execution& owner;
+        wgpu::CommandEncoder encoder;
+    };
+
     struct NodeRef {
         const Lookup& scope;
         const NodeState& definition;
@@ -226,13 +231,13 @@ struct Evaluation {
     std::pmr::unordered_map<Key, Execution, Hash> records{&memory};
     // Insertion orders the sections. The deque keeps borrowed encoder references stable
     // while other nodes append, and the host drains it after joining all work.
-    std::pmr::deque<wgpu::CommandEncoder> encoders{&memory};
+    std::pmr::deque<Recording> recordings{&memory};
 
     const wgpu::CommandEncoder& acquire_encoder(Execution& execution) {
         if (const auto* encoder = execution.encoder.load(std::memory_order_relaxed)) return *encoder;
         auto encoder = world.resource<wgpu::Device>().createCommandEncoder();
         std::lock_guard lock(mutex);
-        auto& section = encoders.emplace_back(std::move(encoder));
+        auto& section = recordings.emplace_back(execution, std::move(encoder)).encoder;
         execution.encoder.store(&section, std::memory_order_relaxed);
         return section;
     }
@@ -476,9 +481,11 @@ RunnerContext::RunnerContext(const FrameGraph& graph, const ecs::World& world)
 RunnerContext::~RunnerContext() = default;
 std::vector<wgpu::CommandBuffer> RunnerContext::finish_commands() {
     std::vector<wgpu::CommandBuffer> commands;
-    commands.reserve(eval_->encoders.size());
-    for (auto& encoder : eval_->encoders) commands.push_back(encoder.finish());
-    eval_->encoders.clear();
+    commands.reserve(eval_->recordings.size());
+    for (auto& [owner, encoder] : eval_->recordings) {
+        if (owner.result && !owner.exception) commands.push_back(encoder.finish());
+    }
+    eval_->recordings.clear();
     return commands;
 }
 

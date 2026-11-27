@@ -312,8 +312,8 @@ EPIX_EXPORT class EPIX_API RunnerContext {
      * Child graphs only run through explicit requests. */
     [[nodiscard]] std::expected<void, RunError> run_all();
     [[nodiscard]] std::expected<SlotValue, RunError> get_slot(NodeLabel, SlotLabel slot);
-    /** Drain recorded work in submission order. Returns an empty vector if there is no new work.
-     * Submit the buffers in this order. The runner still caches the evaluated nodes. */
+    /** Drain successful nodes' recordings in submission order and discard failed nodes' recordings.
+     * Submit the returned buffers in this order. The runner still caches the evaluated nodes. */
     [[nodiscard]] std::vector<wgpu::CommandBuffer> finish_commands();
 
    private:
