@@ -104,6 +104,22 @@ TEST(core, app_updates_clear_removed_component_trackers_on_the_next_boundary) {
     EXPECT_TRUE(std::ranges::empty(app.world().removed<AppTracked>()));
 }
 
+TEST(core, app_update_preserves_schedule_order_when_a_schedule_throws) {
+    App app;
+    enum class TestSchedule { Frame };
+    app.add_schedule(Schedule(TestSchedule::Frame));
+    app.schedule_order().insert_begin(TestSchedule::Frame);
+    unsigned updates = 0;
+    app.add_systems(TestSchedule::Frame, into([&](Commands commands) {
+        if (++updates == 1) commands.queue([](World&) { throw std::runtime_error("test schedule failure"); });
+    }));
+
+    EXPECT_THROW(app.update(), std::runtime_error);
+    ASSERT_TRUE(app.get_schedule_order());
+    EXPECT_NO_THROW(app.update());
+    EXPECT_EQ(updates, 2u);
+}
+
 TEST(core, world_ids_are_unique_across_apps_and_threads) {
     constexpr std::size_t thread_count = 8;
     std::array<std::array<WorldId, 4>, thread_count> ids{};

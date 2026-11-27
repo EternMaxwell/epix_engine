@@ -1,16 +1,20 @@
 #pragma once
 
 #ifndef EPIX_CXX_MODULE
+#include <epix/app/plugin.hpp>
 #include <epix/common.hpp>
 #include <memory>
 #include <webgpu/webgpu.hpp>
 #endif
 
-namespace epix::render {
-EPIX_EXPORT struct RenderPlugin;
-}
+namespace epix::render::detail {
+struct TextureCachePlugin {
+    void attach(app::App& main) const;
+};
+}  // namespace epix::render::detail
 
 namespace epix::render::render_resource {
+
 /** A GPU texture and its default view. */
 EPIX_EXPORT struct CachedTexture {
     wgpu::Texture texture;
@@ -34,7 +38,7 @@ EPIX_EXPORT class EPIX_API TextureCache {
     [[nodiscard]] bool is_empty() const;
 
    private:
-    friend struct epix::render::RenderPlugin;
+    friend struct epix::render::detail::TextureCachePlugin;
 
     void end_frame();
 

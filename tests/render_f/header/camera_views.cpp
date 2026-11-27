@@ -472,10 +472,15 @@ TEST(CameraRenderPlugin, automatically_drives_each_routed_camera_in_order_with_p
     EXPECT_NE(visits[0].uniform_offset, visits[2].uniform_offset);
     for (auto visit : visits) {
         EXPECT_EQ(visit.uniform_offset % alignment, 0u);
-        EXPECT_FALSE(world.entity(visit.entity).contains<ViewUniformOffset>());
+        const auto offset = world.entity(visit.entity).get<ViewUniformOffset>();
+        ASSERT_TRUE(offset);
+        EXPECT_EQ(offset->get().offset, visit.uniform_offset);
     }
 
     ASSERT_EQ(cleanups, 1u);
+    // Prepare overwrites the previous value without a remove/reinsert cycle.
+    constexpr auto stale_offset = std::uint32_t{1};
+    target.world_mut().entity_mut(peer(first)).insert(ViewUniformOffset{stale_offset});
     source.entity_mut(middle).insert(CameraRenderGraph{Scene::Throwing});
     visits.clear();
     main.update();
@@ -484,7 +489,10 @@ TEST(CameraRenderPlugin, automatically_drives_each_routed_camera_in_order_with_p
     EXPECT_EQ(cleanups, 2u);
     ASSERT_EQ(visits.size(), 1u);
     EXPECT_EQ(visits.front().entity, peer(first));
-    EXPECT_FALSE(world.entity(peer(first)).contains<ViewUniformOffset>());
+    EXPECT_NE(visits.front().uniform_offset, stale_offset);
+    const auto offset = world.entity(peer(first)).get<ViewUniformOffset>();
+    ASSERT_TRUE(offset);
+    EXPECT_EQ(offset->get().offset, visits.front().uniform_offset);
 
     source.entity_mut(middle).insert(CameraRenderGraph{Scene::Overlay});
     visits.clear();
@@ -1092,8 +1100,7 @@ TEST(CameraRenderPlugin, hidden_sdl_window_redirects_resizes_and_presents_native
             for (const auto& view : targets.iter()) {
                 if (!view.output().was_written()) continue;
                 if (reject_output) {
-                    EXPECT_TRUE(window.has_swapchain_texture());
-                    EXPECT_EQ(window.swapchain_texture_view.raw(), view.output().view().raw());
+                    EXPECT_FALSE(window.has_swapchain_texture());
                     checked_rejection = true;
                 } else if (redirecting) {
                     EXPECT_TRUE(window.has_swapchain_texture());

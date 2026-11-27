@@ -227,14 +227,18 @@ void App::update() {
         (void)_world.resource_scope([&](Schedules& schedules) { schedules.check_change_tick(tick); });
     });
     auto order_opt = _world.take_resource<ScheduleOrder>();
-    if (order_opt) {
+    if (!order_opt) return;
+    try {
         for (const auto& label : order_opt->iter()) {
             if (!run_schedule(label)) {
                 spdlog::error("Failed to run schedule '{}', schedule not found.", label.to_string());
             }
         }
+    } catch (...) {
         _world.insert_resource(std::move(*order_opt));
+        throw;
     }
+    _world.insert_resource(std::move(*order_opt));
 }
 
 std::unique_ptr<App> App::take_sub_app(const AppLabel& label) {

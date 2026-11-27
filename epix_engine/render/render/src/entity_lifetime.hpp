@@ -3,5 +3,7 @@
 #include <epix/app.hpp>
 
 namespace epix::render::detail {
-void install_entity_lifetime(app::App& target);
+struct RenderEntityLifetimePlugin {
+    void attach(app::App& main) const;
+};
 }  // namespace epix::render::detail

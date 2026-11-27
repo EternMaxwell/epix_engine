@@ -3,7 +3,6 @@
 #include "camera_systems.hpp"
 
 #include "entity_lifetime.hpp"
-#include "frame_execution.hpp"
 
 // include header to deal with partial specialization problem in MSVC
 #include <algorithm>
@@ -376,26 +375,20 @@ std::optional<std::uint32_t> epix::render::get_mali_driver_version(const RenderA
 
 namespace {
 void apply_extract_deferred(World& world) {
-    // Scope Schedules out of World so deferred extract commands never alias resource storage.
-    (void)world.resource_scope([](Schedules& schedules, World& inner_world) {
-        schedules.schedule_mut(epix::extract::ExtractSchedule).apply_deferred(inner_world);
-    });
+    auto& schedule = world.resource_mut<Schedules>().schedule_mut(epix::extract::ExtractSchedule);
+    if (schedule.needs_apply_deferred()) schedule.apply_deferred(world);
 }
 
-void encode_graph(World& world) {
-    const auto& read = std::as_const(world);
-    const auto& root = read.resource<graph::FrameGraph>();
+void encode_graph(const World& world) {
+    const auto& root = world.resource<graph::FrameGraph>();
     if (root.node_count() == 0) return;
-    auto& frame        = world.resource_mut<epix::render::detail::FrameExecution>();
-    frame.graph_failed = true;
     try {
-        graph::RunnerContext runner(root, read);
+        graph::RunnerContext runner(root, world);
         if (auto result = runner.run_all(); !result) {
             spdlog::error("[render.graph] {}", graph::to_string(result.error()));
             return;
         }
-        if (auto commands = runner.finish_commands(); !commands.empty()) read.resource<wgpu::Queue>().submit(commands);
-        frame.graph_failed = false;
+        if (auto commands = runner.finish_commands(); !commands.empty()) world.resource<wgpu::Queue>().submit(commands);
     } catch (const std::exception& error) {
         spdlog::error("[render.graph] Recording threw: {}", error.what());
     } catch (...) {
@@ -415,8 +408,7 @@ void RenderPlugin::attach(App& app) {
     target.add_schedule(RenderT::render_schedule());
     target.world_mut().init_resource<graph::FrameGraph>();
     target.world_mut().init_resource<phase::DrawFunctions>();
-    target.world_mut().init_resource<detail::FrameExecution>();
-    epix::render::detail::install_entity_lifetime(target);
+    app.add_plugins(detail::RenderEntityLifetimePlugin{});
     if (camera_views) {
         app.add_plugins(epix::render::camera::CameraPlugin{}, epix::render::window::WindowRenderPlugin{});
         view::detail::install_view_targets(target);
@@ -692,25 +684,14 @@ void RenderPlugin::attach(App& app) {
         render_app.world_mut().insert_resource(device.clone());
         render_app.world_mut().insert_resource(queue.clone());
         render_app.world_mut().insert_resource(limits);
-        render_app.world_mut().insert_resource(render_resource::TextureCache{device.clone()});
         render_app.world_mut().init_resource<RenderAssetBytesPerFrameLimiter>();
         render_app.world_mut().insert_resource(PipelineServer(device.clone(), synchronous_pipeline_compilation));
 
-        auto begin_graph_frame = [](ResMut<detail::FrameExecution> frame, ResMut<graph::FrameGraph> graph) {
-            // If the previous schedule skipped Cleanup, retire its transient nodes before Queue reuses labels.
-            if (frame->needs_retirement) graph->clear_transient_nodes();
-            frame->needs_retirement = true;
-            frame->graph_failed = false;
-        };
+        auto retire_graph_frame = [](ResMut<graph::FrameGraph> graph) { graph->clear_transient_nodes(); };
         auto prepare_recording = [](World& world) {
             if (auto root = world.get_resource_mut<graph::FrameGraph>()) root->get().prepare(world);
             if (auto registry = world.get_resource_mut<phase::DrawFunctions>()) registry->get().prepare(world);
         };
-        auto retire_graph_frame = [](ResMut<detail::FrameExecution> frame, ResMut<graph::FrameGraph> graph) {
-            graph->clear_transient_nodes();
-            frame->needs_retirement = false;
-        };
-
         render_app
             .add_systems(extract::ExtractSchedule, into(extract_render_asset_bytes_per_frame))
             .add_systems(extract::ExtractSchedule, into(PipelineServer::extract_shaders))
@@ -721,7 +702,6 @@ void RenderPlugin::attach(App& app) {
                                      .after(RenderSystems::Queue)
                                      .before(RenderSystems::Prepare)
                                      .set_name("process pipelines"))
-            .add_systems(Render, into(begin_graph_frame).in_set(RenderSystems::Begin).set_name("begin frame graph"))
             .add_systems(Render, into(prepare_recording)
                                      .after(RenderSystems::Prepare)
                                      .before(RenderSystems::Encode)
@@ -731,13 +711,12 @@ void RenderPlugin::attach(App& app) {
                                      .in_set(RenderSystems::Cleanup)
                                      .set_name("retire transient graph nodes"))
             .add_systems(Render, into(reset_render_asset_bytes_per_frame).in_set(RenderSystems::Cleanup))
-            .add_systems(Render, into([](ResMut<render_resource::TextureCache> textures) { textures->end_frame(); })
-                                     .after(RenderSystems::Cleanup)
-                                     .set_name("release cached textures"))
             .add_systems(Render, into([](Res<wgpu::Device> dev) { dev->poll(false); })
                                      .in_set(RenderSystems::Cleanup)
                                      .set_name("device poll"));
     });
+
+    app.add_plugins(detail::TextureCachePlugin{});
 
     app.add_systems(app::Last, into(PipelineServer::sync_main_world_shaders, PipelineServer::process_pipeline_system)
                                    .chain()

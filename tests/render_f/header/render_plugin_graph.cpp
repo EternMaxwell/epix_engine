@@ -1373,7 +1373,7 @@ TEST(render_plugin_graph, cleanup_retires_transient_nodes_and_preserves_retained
     }
 }
 
-TEST(render_plugin_graph, retained_layout_preserves_extracted_peers_and_resource_rows) {
+TEST(render_plugin_graph, cleanup_keeps_subsystem_components_on_retained_entities) {
     using namespace ecs;
     using extract::SyncToWorld;
     auto app_opt = make_render_test_app(false);
@@ -1412,19 +1412,17 @@ TEST(render_plugin_graph, retained_layout_preserves_extracted_peers_and_resource
                                    ++frames;
                                    auto row = w.entity_mut(retained);
                                    EXPECT_TRUE(row.contains<GatheredValue>());
-                                   // Replacing the marker must not reset the layout. Replacing a retained
-                                   // value persists, while a removed type is never reconstructed.
                                    row.remove<PersistentValue, RemovedValue>();
-                                   row.insert(RetainedRenderEntity{}, PersistentValue{static_cast<int>(frames + 1)},
-                                              ScratchValue{});
+                                   row.insert(PersistentValue{static_cast<int>(frames + 1)}, ScratchValue{});
                                }).in_set(RenderSystems::Queue));
     target.add_systems(Render, into([&](Commands commands) {
                                    cleanup_spawn = commands.spawn(ScratchValue{}).id();
-                                   commands.entity(retained).insert(SparseScratch{});
                                    if (frames == 1) {
+                                       commands.entity(retained).insert(SparseScratch{});
                                        commands.remove_resource<LifetimeResource>();
                                        commands.entity(resource_row).insert(ScratchValue{});
                                    } else {
+                                       commands.entity(retained).remove<SparseScratch>();
                                        commands.insert_resource(LifetimeResource{2});
                                    }
                                }).in_set(RenderSystems::Cleanup));
@@ -1443,8 +1441,8 @@ TEST(render_plugin_graph, retained_layout_preserves_extracted_peers_and_resource
     EXPECT_EQ(world.entity(retained).get<PersistentValue>()->get().value, 2);
     EXPECT_TRUE(world.entity(retained).contains<GatheredValue>());
     EXPECT_FALSE(world.entity(retained).contains<RemovedValue>());
-    EXPECT_FALSE(world.entity(retained).contains<ScratchValue>());
-    EXPECT_FALSE(world.entity(retained).contains<SparseScratch>());
+    EXPECT_TRUE(world.entity(retained).contains<ScratchValue>());
+    EXPECT_TRUE(world.entity(retained).contains<SparseScratch>());
     EXPECT_TRUE(world.entity(*peer).contains<RetainedRenderEntity>());
     EXPECT_EQ(world.entity(*peer).get<ExtractedProbe>()->get().value, 17);
     EXPECT_TRUE(world.entity(*bare_peer).contains<RetainedRenderEntity>());
@@ -1489,13 +1487,8 @@ TEST(render_plugin_graph, frame_cleanup_detaches_children_and_drains_hook_demoti
     const auto unmarked_archetype = demotable.archetype().id();
     demotable.insert(RetainedRenderEntity{});
 
-    const auto demoted_by_trim = world.spawn(RetainedRenderEntity{}).id();
-    const auto trigger         = world.spawn(DemoteOnRemove{demoted_by_despawn}).id();
+    const auto trigger = world.spawn(DemoteOnRemove{demoted_by_despawn}).id();
     ASSERT_LT(unmarked_archetype.get(), world.entity(trigger).archetype().id().get());
-    const auto retained = world.spawn(RetainedRenderEntity{}).id();
-    target.add_systems(Render, into([=](Commands commands) {
-                                   commands.entity(retained).insert(DemoteOnRemove{demoted_by_trim});
-                               }).in_set(RenderSystems::Cleanup));
 
     target.extract(main);
     target.update();
@@ -1503,18 +1496,15 @@ TEST(render_plugin_graph, frame_cleanup_detaches_children_and_drains_hook_demoti
     EXPECT_FALSE(world.get_entity(temporary_child));
     EXPECT_FALSE(world.get_entity(trigger));
     EXPECT_FALSE(world.get_entity(demoted_by_despawn));
-    EXPECT_FALSE(world.get_entity(demoted_by_trim));
     ASSERT_TRUE(world.get_entity(retained_child));
     EXPECT_FALSE(world.entity(retained_child).contains<Parent>());
     EXPECT_EQ(world.entity(retained_child).get<PersistentValue>()->get().value, 3);
     ASSERT_TRUE(world.get_entity(resource_child));
     EXPECT_FALSE(world.entity(resource_child).contains<Parent>());
     EXPECT_EQ(world.resource<LifetimeResource>().value, 4);
-    ASSERT_TRUE(world.get_entity(retained));
-    EXPECT_FALSE(world.entity(retained).contains<DemoteOnRemove>());
 }
 
-TEST(render_plugin_graph, late_mark_and_reused_index_do_not_inherit_retained_layout) {
+TEST(render_plugin_graph, cleanup_keeps_entities_marked_retained_in_queue) {
     using namespace ecs;
     auto app_opt = make_render_test_app(false);
     if (!app_opt) GTEST_SKIP() << "Failed to request WebGPU adapter";
@@ -1525,16 +1515,11 @@ TEST(render_plugin_graph, late_mark_and_reused_index_do_not_inherit_retained_lay
     const auto late     = world.spawn(PersistentValue{1}).id();
 
     Entity replacement{};
-    unsigned frames = 0;
     target.add_systems(Render, into([&](World& w) {
-                                   if (frames++ != 0) return;
                                    w.entity_mut(replaced).despawn();
                                    replacement = w.spawn(RetainedRenderEntity{}, PersistentValue{2}).id();
                                    w.entity_mut(late).insert(RetainedRenderEntity{});
                                }).in_set(RenderSystems::Queue));
-    target.add_systems(Render, into([&](Commands commands) {
-                                   if (frames == 1) commands.entity(late).insert(PersistentValue{3});
-                               }).in_set(RenderSystems::Gather));
 
     target.extract(main);
     target.update();
@@ -1543,12 +1528,10 @@ TEST(render_plugin_graph, late_mark_and_reused_index_do_not_inherit_retained_lay
     EXPECT_FALSE(world.get_entity(replaced));
     ASSERT_TRUE(world.get_entity(replacement));
     EXPECT_TRUE(world.entity(replacement).contains<RetainedRenderEntity>());
-    EXPECT_FALSE(world.entity(replacement).contains<PersistentValue>());
+    ASSERT_TRUE(world.entity(replacement).contains<PersistentValue>());
+    EXPECT_EQ(world.entity(replacement).get<PersistentValue>()->get().value, 2);
+    ASSERT_TRUE(world.get_entity(late));
     EXPECT_TRUE(world.entity(late).contains<RetainedRenderEntity>());
-    EXPECT_FALSE(world.entity(late).contains<PersistentValue>());
-
-    target.extract(main);
-    target.update();
-    EXPECT_EQ(world.entity(late).get<PersistentValue>()->get().value, 3);
-    EXPECT_TRUE(world.entity(replacement).contains<RetainedRenderEntity>());
+    ASSERT_TRUE(world.entity(late).contains<PersistentValue>());
+    EXPECT_EQ(world.entity(late).get<PersistentValue>()->get().value, 1);
 }
