@@ -185,16 +185,16 @@ concept query_filter = internal::world_query<T> && requires(WorldQuery<T>::Fetch
     { QueryFilter<T>::filter_fetch(fetch, entity, row) } -> std::same_as<bool>;
 };
 
-/** @brief Concept for query data and filter descriptors that can be iterated with `Args...`
- *  (with no runtime arguments when `Args...` is empty). */
-EPIX_EXPORT template <typename D, typename F = Filter<>, typename... Args>
-concept iterable_query = query_data<D> && query_filter<F> && internal::query_invocation<D, F, Args...>;
-
 /** @brief Composite query filter combining multiple sub-filters with AND logic.
  *  @tparam Fs Filter types, each satisfying query_filter. */
 EPIX_EXPORT template <typename... Fs>
     requires((query_filter<Fs> && ...))
 struct Filter;
+
+/** @brief Concept for query data and filter descriptors that can be iterated with `Args...`
+ *  (with no runtime arguments when `Args...` is empty). */
+EPIX_EXPORT template <typename D, typename F = Filter<>, typename... Args>
+concept iterable_query = query_data<D> && query_filter<F> && internal::query_invocation<D, F, Args...>;
 
 /** @brief Forward declaration of the query iterator. */
 EPIX_EXPORT template <query_data D, query_filter F>

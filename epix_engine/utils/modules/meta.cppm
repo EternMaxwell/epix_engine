@@ -11,6 +11,9 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#ifndef _MSC_VER
+#include <typeinfo>
+#endif
 #include <utility>
 #include <vector>
 #endif

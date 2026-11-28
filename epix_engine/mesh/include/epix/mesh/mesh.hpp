@@ -834,11 +834,9 @@ EPIX_EXPORT struct EPIX_API Mesh {
         return std::move(*this);
     }
     template <typename Values>
-        requires requires(Mesh& mesh, MeshVertexAttribute descriptor, Values&& values) {
-            mesh.try_insert_attribute(std::move(descriptor), std::forward<Values>(values));
-        }
-    std::expected<Mesh, MeshAccessError> try_with_inserted_attribute(MeshVertexAttribute attribute,
-                                                                     Values&& values) && {
+    std::expected<Mesh, MeshAccessError> try_with_inserted_attribute(MeshVertexAttribute attribute, Values&& values) &&
+        requires requires { try_insert_attribute(std::move(attribute), std::forward<Values>(values)); }
+    {
         auto result = try_insert_attribute(std::move(attribute), std::forward<Values>(values));
         if (!result) return std::unexpected(result.error());
         return std::move(*this);

@@ -48,6 +48,24 @@ struct ProbeDraw final : DrawFunction {
     Outcome outcome;
 };
 
+TEST(RenderPhase, clears_each_installed_phase_at_frame_start) {
+    auto target = app::App::create();
+    target.configure_sets(Render, sets(RenderSystems::Begin));
+    target.add_plugins(RenderPhasePlugin<Color>{}, RenderPhasePlugin<Depth>{});
+
+    auto& world     = target.world_mut();
+    const auto view = world.spawn(RenderPhase<Color>{{PhaseItem{}}}, RenderPhase<Depth>{{PhaseItem{}}}).id();
+    ASSERT_TRUE(target.run_schedule(Render));
+
+    const auto entity = world.entity(view);
+    const auto color  = entity.get<RenderPhase<Color>>();
+    const auto depth  = entity.get<RenderPhase<Depth>>();
+    ASSERT_TRUE(color);
+    ASSERT_TRUE(depth);
+    EXPECT_TRUE(color->get().items.empty());
+    EXPECT_TRUE(depth->get().items.empty());
+}
+
 TEST(RenderPhase, labels_remap_without_invalidating_draw_ids_shared_across_phases) {
     World world;
     world.init_resource<DrawFunctions>();
