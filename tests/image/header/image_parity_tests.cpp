@@ -928,14 +928,14 @@ TEST(ImageLoaderSettings, DefaultsMatchBevy) {
 
 // Bevy `BevyDefault for TextureFormat` (`bevy_image/src/image.rs`): the default
 // texture format is `Rgba8UnormSrgb`, which is what a non-HDR camera target uses.
-TEST(BevyDefault, TextureFormatMatchesBevy) {
-    static_assert(epix::image::BevyDefault<wgpu::TextureFormat>);
-    EXPECT_EQ(epix::image::bevy_default<wgpu::TextureFormat>(), wgpu::TextureFormat::eRGBA8UnormSrgb);
+TEST(EpixDefault, TextureFormatMatchesBevy) {
+    static_assert(epix::image::EpixDefault<wgpu::TextureFormat>);
+    EXPECT_EQ(epix::image::epix_default<wgpu::TextureFormat>(), wgpu::TextureFormat::eRGBA8UnormSrgb);
     // The default is the sRGB variant, so it is itself the sRGB view format of
     // the linear format rather than a format with an sRGB counterpart.
     EXPECT_EQ(epix::image::srgb_view_formats(wgpu::TextureFormat::eRGBA8Unorm).front(),
-              epix::image::bevy_default<wgpu::TextureFormat>());
-    EXPECT_EQ(epix::image::srgb_view_formats(epix::image::bevy_default<wgpu::TextureFormat>()).size(), 0u);
+              epix::image::epix_default<wgpu::TextureFormat>());
+    EXPECT_EQ(epix::image::srgb_view_formats(epix::image::epix_default<wgpu::TextureFormat>()).size(), 0u);
 }
 
 // Bevy `TextureSrgbViewFormats for TextureFormat` (`bevy_image/src/image.rs`):

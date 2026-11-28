@@ -366,32 +366,30 @@ EPIX_EXPORT struct TextureError {
 EPIX_EXPORT EPIX_API std::string to_string(const TextureError& error);
 EPIX_EXPORT EPIX_API std::exception_ptr to_exception_ptr(const TextureError& error);
 
-/** @brief Customization point for Bevy's `BevyDefault` trait
- * (`bevy_image/src/image.rs`). */
-template <typename T>
-struct BevyDefaultImpl;
+/** @brief Customization point for types with an Epix-specific default. */
+EPIX_EXPORT template <typename T>
+struct EpixDefaultImpl;
 
-/** @brief Satisfied when `BevyDefaultImpl<T>` provides Bevy's `bevy_default`. */
-template <typename T>
-concept BevyDefault = requires {
-    { BevyDefaultImpl<T>::bevy_default() } -> std::same_as<T>;
+/** @brief Satisfied when `EpixDefaultImpl<T>` provides `epix_default`. */
+EPIX_EXPORT template <typename T>
+concept EpixDefault = requires {
+    { EpixDefaultImpl<T>::epix_default() } -> std::same_as<T>;
 };
 
-/** @brief The default value for a type (Bevy `BevyDefault::bevy_default`). */
-template <BevyDefault T>
-constexpr T bevy_default() noexcept {
-    return BevyDefaultImpl<T>::bevy_default();
+/** @brief The engine default for a type. */
+EPIX_EXPORT template <EpixDefault T>
+constexpr T epix_default() noexcept {
+    return EpixDefaultImpl<T>::epix_default();
 }
 
-/** @brief Bevy's default texture format, `Rgba8UnormSrgb`, which is the format a
- * camera target uses without HDR. */
+/** @brief The default non-HDR texture format, `Rgba8UnormSrgb`. */
 template <>
-struct BevyDefaultImpl<wgpu::TextureFormat> {
-    static constexpr wgpu::TextureFormat bevy_default() noexcept { return wgpu::TextureFormat::eRGBA8UnormSrgb; }
+struct EpixDefaultImpl<wgpu::TextureFormat> {
+    static constexpr wgpu::TextureFormat epix_default() noexcept { return wgpu::TextureFormat::eRGBA8UnormSrgb; }
 };
 
-static_assert(BevyDefault<wgpu::TextureFormat>);
-static_assert(bevy_default<wgpu::TextureFormat>() == wgpu::TextureFormat::eRGBA8UnormSrgb);
+static_assert(EpixDefault<wgpu::TextureFormat>);
+static_assert(epix_default<wgpu::TextureFormat>() == wgpu::TextureFormat::eRGBA8UnormSrgb);
 
 /** @brief Returns the sRGB view formats of a texture format (Bevy
  * `TextureSrgbViewFormats::srgb_view_formats`).

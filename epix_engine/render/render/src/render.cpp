@@ -714,7 +714,7 @@ void RenderPlugin::attach(App& app) {
                                      .set_name("device poll"));
     });
 
-    app.add_plugins(detail::TextureCachePlugin{});
+    app.add_plugins(TexturePlugin{});
 
     app.add_systems(app::Last, into(PipelineServer::sync_main_world_shaders, PipelineServer::process_pipeline_system)
                                    .chain()

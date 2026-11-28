@@ -49,6 +49,7 @@ import epix.camera;
 import epix.transform;
 import epix.window;
 import epix.assets;
+import epix.image;
 import epix.shader;
 import BS.thread_pool;
 import webgpu;

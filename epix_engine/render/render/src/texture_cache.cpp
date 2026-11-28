@@ -1,8 +1,6 @@
 #include <epix/render/texture_cache.hpp>
 
 #include <algorithm>
-#include <epix/app.hpp>
-#include <epix/render/schedule.hpp>
 #include <functional>
 #include <mutex>
 #include <string_view>
@@ -109,13 +107,3 @@ void TextureCache::end_frame() {
     }
 }
 }  // namespace epix::render::render_resource
-
-void epix::render::detail::TextureCachePlugin::attach(app::App& main) const {
-    using render_resource::TextureCache;
-    auto& target = main.sub_app_mut(Render);
-    auto& world  = target.world_mut();
-    world.insert_resource(TextureCache{world.resource<wgpu::Device>().clone()});
-    target.add_systems(Render, ecs::into([](ecs::ResMut<TextureCache> cache) { cache->end_frame(); })
-                                  .after(RenderSystems::Cleanup)
-                                  .set_name("release cached textures"));
-}

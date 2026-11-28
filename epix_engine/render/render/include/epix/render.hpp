@@ -17,7 +17,9 @@
 #include <webgpu/webgpu.hpp>
 #endif
 #include <epix/render/assets.hpp>
+#include <epix/render/fallback_image.hpp>
 #include <epix/render/frame_graph.hpp>
+#include <epix/render/image.hpp>
 #include <epix/render/manual_texture_view.hpp>
 #include <epix/render/pipeline_server.hpp>
 #include <epix/render/render_phase.hpp>

@@ -726,9 +726,8 @@ wgpu::TextureFormat srgb_texture_format(wgpu::TextureFormat format) noexcept {
 }
 
 Image::Image() : data(4, std::byte{0xFF}) {
-    // Bevy's default image is an opaque white 1x1 RGBA8 image whose texture format is
-    // `TextureFormat::bevy_default()`, i.e. `Rgba8UnormSrgb`.
-    set_descriptor(*this, ImageType::e2D, 1, 1, 1, wgpu::TextureFormat::eRGBA8UnormSrgb);
+    // The default image is an opaque white 1x1 image in the engine's default texture format.
+    set_descriptor(*this, ImageType::e2D, 1, 1, 1, epix_default<wgpu::TextureFormat>());
 }
 
 Image::Image(wgpu::Extent3D size,

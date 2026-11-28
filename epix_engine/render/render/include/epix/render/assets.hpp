@@ -61,7 +61,7 @@ EPIX_EXPORT enum class RenderAssetExtractionReason {
 
 /** @brief Retains an extracted payload for a later preparation attempt
  * (Bevy `PrepareAssetError::RetryNextUpdate`). */
-template <typename E>
+EPIX_EXPORT template <typename E>
 struct RetryNextAssetUpdate {
     E asset;
 };
@@ -81,7 +81,7 @@ EPIX_EXPORT enum class GpuAssetCreationError {
 /** @brief Bevy-shaped preparation failure. The variant itself is the tagged
  * union: no parallel enum discriminator is required. The separate compact
  * creation-error alternative is required for direct nullable wgpu handles. */
-template <typename E>
+EPIX_EXPORT template <typename E>
 using PrepareAssetError = std::variant<RetryNextAssetUpdate<E>, GpuAssetCreationError>;
 
 /** @brief True when the RenderAsset specialization provides a take_gpu_data
