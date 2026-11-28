@@ -4,9 +4,12 @@ name: CMake on multiple platforms
 
 on:
   push:
-    branches: [ "master" ]
+    branches: [ "dev", "master" ]
   pull_request:
-    branches: [ "master" ]
+    branches: [ "dev", "master" ]
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -150,7 +153,13 @@ jobs:
       run: cmake --build ${{ steps.strings.outputs.build-output-dir }} --config ${{ matrix.build_type }}
 
     - name: Test
+      id: tests
       working-directory: ${{ steps.strings.outputs.build-output-dir }}
       # Execute tests defined by the CMake configuration. Note that --build-config is needed because the default Windows generator is a multi-config generator (Visual Studio generator).
       # See https://cmake.org/cmake/help/latest/manual/ctest.1.html for more detail
-      run: ctest --build-config ${{ matrix.build_type }} --rerun-failed --output-on-failure
+      run: ctest --build-config ${{ matrix.build_type }} --output-on-failure --no-tests=error
+
+    - name: Rerun failed tests with verbose output
+      if: failure() && steps.tests.outcome == 'failure'
+      working-directory: ${{ steps.strings.outputs.build-output-dir }}
+      run: ctest --build-config ${{ matrix.build_type }} --rerun-failed --verbose --output-on-failure
