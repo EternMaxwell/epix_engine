@@ -35,10 +35,12 @@ void extract_windows(ResMut<ExtractedWindows> extracted_windows,
                      Extract<Query<Item<Entity, const Window&, const SurfaceCreation&, Has<PrimaryWindow>>>> windows,
                      ResMut<WindowSurfaces> window_surfaces,
                      Extract<EventReader<WindowClosed>> closed) {
+    auto& cached_windows = extracted_windows->windows;
+    extracted_windows->primary.reset();
     // Update existing windows and add new ones
     for (auto&& [entity, window, surface_fn, primary] : windows.iter()) {
-        auto it = extracted_windows->windows.find(entity);
-        if (it != extracted_windows->windows.end()) {
+        auto it = cached_windows.find(entity);
+        if (it != cached_windows.end()) {
             // Update existing window
             auto& extracted = it->second;
             // Bevy clamps the physical size to at least 1 pixel (a 0-size
@@ -63,7 +65,7 @@ void extract_windows(ResMut<ExtractedWindows> extracted_windows,
             }
         } else {
             // Not extracted, extract.
-            extracted_windows->windows.emplace(
+            cached_windows.emplace(
                 entity, ExtractedWindow{
                             .entity                        = entity,
                             .create_surface                = surface_fn,
@@ -79,14 +81,25 @@ void extract_windows(ResMut<ExtractedWindows> extracted_windows,
         }
     }
 
+    // Windows can leave the source query without a WindowClosed event.
+    for (auto it = cached_windows.begin(); it != cached_windows.end();) {
+        const auto entity = it->first;
+        if (windows.contains(entity)) {
+            ++it;
+        } else {
+            it = cached_windows.erase(it);
+            window_surfaces->erase(entity);
+        }
+    }
+
     // Remove closed windows
     for (auto&& event : closed.read()) {
         Entity closed_entity = event.window;
         spdlog::debug("[render.window] Window entity {} closed, removing.", closed_entity.index);
-        extracted_windows->windows.erase(closed_entity);
+        cached_windows.erase(closed_entity);
         window_surfaces->erase(closed_entity);
-        if (extracted_windows->primary.has_value() && extracted_windows->primary.value() == closed_entity) {
-            extracted_windows->primary = std::nullopt;
+        if (extracted_windows->primary == closed_entity) {
+            extracted_windows->primary.reset();
         }
     }
 }

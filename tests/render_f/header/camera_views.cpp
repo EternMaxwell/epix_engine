@@ -32,6 +32,73 @@ using camera::RenderLayers;
 using render::camera::ExtractedCamera;
 using render::view::ExtractedView;
 
+class WindowExtraction : public ::testing::Test {
+   protected:
+    app::App main    = app::App::create();
+    app::App& target = main.add_sub_app(render::Render).sub_app_mut(render::Render);
+    World& src       = main.world_mut();
+
+    void SetUp() override {
+        target.add_plugins(extract::ExtractPlugin{});
+        target.add_schedule(render::RenderT::render_schedule());
+        main.add_plugins(render::window::WindowRenderPlugin{});
+    }
+
+    Entity spawn_window() {
+        return src.spawn(window::Window{}, render::window::SurfaceCreation{}).id();
+    }
+
+    const render::window::ExtractedWindows& extract_windows() {
+        target.extract(main);
+        return target.world().resource<render::window::ExtractedWindows>();
+    }
+};
+
+TEST_F(WindowExtraction, primary_follows_the_current_marker) {
+    const auto a = spawn_window();
+    const auto b = spawn_window();
+    src.entity_mut(a).insert(window::PrimaryWindow{});
+    EXPECT_EQ(extract_windows().primary, a);
+
+    src.entity_mut(a).remove<window::PrimaryWindow>();
+    EXPECT_FALSE(extract_windows().primary);
+
+    src.entity_mut(b).insert(window::PrimaryWindow{});
+    EXPECT_EQ(extract_windows().primary, b);
+
+    src.resource_mut<Events<window::WindowClosed>>().push(window::WindowClosed{b});
+    const auto& extracted = extract_windows();
+    EXPECT_FALSE(extracted.primary);
+    EXPECT_FALSE(extracted.windows.contains(b));
+    EXPECT_TRUE(extracted.windows.contains(a));
+}
+
+TEST_F(WindowExtraction, drops_windows_that_stop_matching_without_a_close_event) {
+    const auto despawned  = spawn_window();
+    const auto no_window  = spawn_window();
+    const auto no_surface = spawn_window();
+    const auto retained   = spawn_window();
+    src.entity_mut(no_surface).insert(window::PrimaryWindow{});
+    ASSERT_EQ(extract_windows().windows.size(), 4u);
+    target.world_mut().resource_mut<render::window::ExtractedWindows>()
+        .windows.at(retained).needs_initial_present = false;
+
+    src.entity_mut(despawned).despawn();
+    src.entity_mut(no_window).remove<window::Window>();
+    src.entity_mut(no_surface).remove<render::window::SurfaceCreation>();
+    const auto& extracted = extract_windows();
+    EXPECT_FALSE(extracted.primary);
+    ASSERT_EQ(extracted.windows.size(), 1u);
+    ASSERT_TRUE(extracted.windows.contains(retained));
+    EXPECT_FALSE(extracted.windows.at(retained).needs_initial_present);
+
+    src.entity_mut(no_surface).insert(render::window::SurfaceCreation{});
+    const auto& restored = extract_windows();
+    EXPECT_EQ(restored.primary, no_surface);
+    ASSERT_TRUE(restored.windows.contains(no_surface));
+    EXPECT_TRUE(restored.windows.at(no_surface).needs_initial_present);
+}
+
 class CameraViews : public ::testing::Test {
    protected:
     app::App main    = app::App::create();
