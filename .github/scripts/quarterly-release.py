@@ -16,13 +16,16 @@ def git(*args):
     return run("git", *args)
 
 
-def list_prs(repo, state, base, *args):
+def api_list(endpoint, *args):
     pages = json.loads(run(
-        "gh", "api", "--method", "GET", f"repos/{repo}/pulls",
-        "--paginate", "--slurp", "-F", "per_page=100", "-f", f"state={state}",
-        "-f", f"base={base}", *args,
+        "gh", "api", "--method", "GET", endpoint,
+        "--paginate", "--slurp", "-F", "per_page=100", *args,
     ))
-    return [pr for page in pages for pr in page]
+    return [item for page in pages for item in page]
+
+
+def list_prs(repo, state, base, *args):
+    return api_list(f"repos/{repo}/pulls", "-f", f"state={state}", "-f", f"base={base}", *args)
 
 
 def inline(text):
@@ -31,37 +34,64 @@ def inline(text):
     return re.sub(r"([\\\x60*_\[\]<>|])", r"\\\1", text)
 
 
+def pr_covered_commits(repo, history, included_prs):
+    merge_points = {pr["merge_commit_sha"] for pr in included_prs}
+    positions = {sha: i for i, (sha, *_) in enumerate(history)}
+    covered = merge_points.copy()
+    for pr in included_prs:
+        i = positions.get(pr["merge_commit_sha"])
+        if i is None or i + 1 == len(history) or len(history[i][1].split()) != 1:
+            continue
+        # Squash and rebase both look like single-parent commits. For a rebase,
+        # only group the contiguous predecessors GitHub associates with this PR.
+        number = pr["number"]
+        details = json.loads(run("gh", "api", f"repos/{repo}/pulls/{number}"))
+        for sha, parents, _, _ in history[i + 1:i + details["commits"]]:
+            if sha in merge_points or len(parents.split()) != 1:
+                break
+            if not any(other["number"] == number
+                       for other in api_list(f"repos/{repo}/commits/{sha}/pulls")):
+                break
+            covered.add(sha)
+    return covered
+
+
 def release_notes(repo, server, branch, base, snapshot):
     change_range = f"{base}..{snapshot}"
     incoming = set(git("rev-list", change_range).splitlines())
-    included_prs = sorted(
-        (pr for pr in list_prs(repo, "closed", "dev")
-         if pr["merged_at"] and pr["merge_commit_sha"] in incoming),
-        key=lambda pr: pr["number"],
-    )
-    sections = [
-        f"Promote the reviewed `dev` snapshot `{snapshot}` to `master`.",
-        f"[Full comparison]({server}/{repo}/compare/{base}...{snapshot})"
-        f" · {len(incoming)} incoming commits.",
-        "### Merged pull requests on dev",
-        "\n".join(f"- #{pr['number']} {inline(pr['title'])}" for pr in included_prs)
-        or "No merged PRs in this range. See the commit summary below.",
-        "### Recent first-parent changes",
-    ]
-    pr_commits = {pr["merge_commit_sha"] for pr in included_prs}
-    history = git("log", "--first-parent", "--format=%H%x09%s", change_range).splitlines()
+    included_prs = [pr for pr in list_prs(repo, "closed", "dev")
+                    if pr["merged_at"] and pr["merge_commit_sha"] in incoming]
+    history = [line.split("\0", 3) for line in git(
+        "log", "--first-parent", "--format=%H%x00%P%x00%cI%x00%s", change_range,
+    ).split("\n") if line]
+    covered = pr_covered_commits(repo, history, included_prs)
     changes = []
-    for line in history:
-        sha, _, subject = line.partition("\t")
-        if sha not in pr_commits:
-            changes.append(f"- `{sha[:12]}` {inline(subject)}")
-    sections.append("\n".join(changes[:20]) or "All first-parent changes are listed above.")
-    if len(changes) > 20:
-        sections.append(f"{len(changes) - 20} more entries in the full comparison.")
-    sections.append(
+    for pr in included_prs:
+        number = pr["number"]
+        changes.append((
+            datetime.fromisoformat(pr["merged_at"].replace("Z", "+00:00")),
+            f"PR [#{number}]({server}/{repo}/pull/{number}): {inline(pr['title'])}",
+        ))
+    for sha, _, date, subject in history:
+        if sha not in covered:
+            changes.append((
+                datetime.fromisoformat(date),
+                f"Commit [`{sha[:8]}`]({server}/{repo}/commit/{sha}): {inline(subject)}",
+            ))
+    changes.sort(key=lambda change: change[0], reverse=True)
+    timezone = ZoneInfo("Asia/Shanghai")
+    timeline = "\n".join(f"- {date.astimezone(timezone):%Y-%m-%d} — {change}"
+                         for date, change in changes)
+    sections = [
+        "## Quarterly release: dev → master",
+        f"Promotes the `dev` snapshot at `{snapshot}` to `master`.",
+        f"[View the full diff]({server}/{repo}/compare/{base}...{snapshot})"
+        f" · {len(incoming)} incoming commits.",
+        "## Changes",
+        timeline or "No changes in this snapshot.",
         f"`{branch}` is a fixed snapshot. Review the release scope and CI, "
-        "then use a merge commit to preserve the incoming history."
-    )
+        "then use a merge commit to preserve the incoming history.",
+    ]
     return "\n\n".join(sections)
 
 

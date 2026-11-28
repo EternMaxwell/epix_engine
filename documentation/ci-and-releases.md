@@ -9,9 +9,12 @@ blocks a passing check.
 
 On January, April, July, and October 1 at 09:17 Asia/Shanghai, the quarterly
 workflow snapshots `dev` and opens a PR from a `release/quarterly-YYYY-qN`
-branch into `master`. The PR lists the merged `dev` PRs whose merge commits are
-in the snapshot, summarizes other first-parent changes, and links the full
-comparison. Changes merged after the snapshot wait for the next promotion.
+branch into `master`. The PR links the full comparison and lists merged `dev`
+PRs and standalone first-parent commits together, newest first. Each entry
+links to its PR or commit. PRs are ordered by merge time, standalone commits
+by commit time, and dates are displayed in Asia/Shanghai. Commits covered by
+a listed PR aren't repeated. Changes merged after the snapshot wait for the
+next promotion.
 There is no automatic merge, tag, or release.
 
 The workflow skips a quarter if there are no changes, or if its PR already
