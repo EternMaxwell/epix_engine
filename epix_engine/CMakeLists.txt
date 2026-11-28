@@ -44,16 +44,6 @@ if(APPLE)
   set_source_files_properties(render/sdl3_render/src/sdl3_render.cpp PROPERTIES COMPILE_OPTIONS "-x;objective-c++")
   target_link_libraries(${EPIX_ENGINE_TARGET} PRIVATE "-framework AppKit" "-framework QuartzCore")
 endif()
-# Disabled higher-level and extension modules:
-# epix_add_module(render/core_graph)
-# epix_add_module(render/imgui)
-# epix_add_module(sprite_render)
-# epix_add_module(pbr)
-# epix_add_module(text)
-# epix_add_module(extension/grid)
-# epix_add_module(extension/grid_gpu)
-# epix_add_module(extension/fallingsand)
-# epix_add_module(experimental/pixelbody)
 epix_add_module_filesets()
 
 # ── Third-party libraries ─────────────────────────────────────────────────

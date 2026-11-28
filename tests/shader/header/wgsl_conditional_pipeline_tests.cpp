@@ -1,4 +1,4 @@
-#include "../../render/header/shared_shader_libraries_fixture.hpp"
+#include "wgsl_conditional_pipeline_fixture.hpp"
 #include <array>
 #include <string>
 

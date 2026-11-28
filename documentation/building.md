@@ -132,12 +132,8 @@ example source under `examples/<group>/{header,module}`. Some examples:
 
 - [../examples/window/sdl3/header/](../examples/window/sdl3/header/) for a simple
 	SDL3 window app.
-- [../examples/render/header/render_plugin.cpp](../examples/render/header/render_plugin.cpp)
-	for the render plugin path.
-- [../examples/sprite_render/sprite/header/basic.cpp](../examples/sprite_render/sprite/header/basic.cpp)
-	for a small 2D sprite app.
-- [../examples/sprite_render/text/header/text_interactive.cpp](../examples/sprite_render/text/header/text_interactive.cpp)
-	for text rendering.
+- [../examples/render_f/header/camera_windows.cpp](../examples/render_f/header/camera_windows.cpp)
+	for multiple cameras and windows with the render framework.
 
 Run examples from the build tree produced by your generator. For debugging,
 increase logging verbosity:

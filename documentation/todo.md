@@ -10,7 +10,6 @@ their modules so that each item can be checked against the current code:
 - [Input](input/todo.md)
 - [Window](window/todo.md)
 - [Shader](shader/todo.md)
-- [Render](render/render/todo.md)
 
 ## Repository-text integrity: never route file text through a shell
 
