@@ -2618,8 +2618,8 @@ TEST(MeshPrimitives, Capsule3dPolesEquatorsAndUvProfilesMatchBevy) {
     const auto build = [](mesh::CapsuleUvProfile profile, std::uint32_t longitudes) {
         return mesh::Capsule3dMeshBuilder{0.5f, 1.0f, longitudes, 16u}.with_uv_profile(profile).build();
     };
-    const auto attribute = [](const mesh::Mesh& value, const auto& id) {
-        return value.attribute(id)->get().get_if<mesh::VertexAttributeValues::Float32x3>();
+    const auto attribute = [](const mesh::Mesh& value, const mesh::MeshVertexAttribute& descriptor) {
+        return value.attribute(descriptor)->get().get_if<mesh::VertexAttributeValues::Float32x3>();
     };
     const auto uv_attribute = [](const mesh::Mesh& value) {
         return value.attribute(mesh::Mesh::ATTRIBUTE_UV_0)->get().get_if<mesh::VertexAttributeValues::Float32x2>();
