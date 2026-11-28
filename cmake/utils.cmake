@@ -232,8 +232,8 @@ function(_epix_add_group_executables GROUP_NAME)
           set_tests_properties(${_NAME} PROPERTIES RUN_SERIAL TRUE)
         endif()
       endif()
-      # collect shared libs
-      set(_shared_deps ${_G_SHARED_DEPS})
+      # Include plugins loaded at runtime as well as linked libraries.
+      set(_shared_deps ${_G_SHARED_DEPS} ${EPIX_RUNTIME_SHARED_LIBS})
       _epix_collect_shared_deps(_auto_deps ${_G_LINK_LIBS})
       if(_auto_deps)
         list(APPEND _shared_deps ${_auto_deps})

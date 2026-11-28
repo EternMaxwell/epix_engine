@@ -49,12 +49,13 @@ endif()
 get_filename_component(slang_DIR "${SLANG_CONFIG_FILE}" DIRECTORY)
 find_package(slang REQUIRED)
 
-# Register shared libs for runtime deployment
-set(EPIX_RUNTIME_SHARED_LIBS "${EPIX_RUNTIME_SHARED_LIBS};slang::slang" CACHE INTERNAL "Shared libs the engine needs at runtime")
+# Slang loads its SPIR-V optimizer at runtime; it is not a link dependency.
+set(EPIX_RUNTIME_SHARED_LIBS "${EPIX_RUNTIME_SHARED_LIBS};slang::slang;slang::slang-glslang"
+  CACHE INTERNAL "Shared libs the engine needs at runtime")
 
 if(EPIX_ENABLE_INSTALL)
-  install(TARGETS slang::slang
-    LIBRARY DESTINATION lib
+  install(IMPORTED_RUNTIME_ARTIFACTS slang::slang slang::slang-glslang
+    LIBRARY DESTINATION "$<IF:$<PLATFORM_ID:Windows>,bin,lib>"
     RUNTIME DESTINATION bin
   )
 endif()

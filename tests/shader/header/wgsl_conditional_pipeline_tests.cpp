@@ -1,6 +1,8 @@
 #include "wgsl_conditional_pipeline_fixture.hpp"
 #include <array>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace {
 using namespace shared_shader_test;
@@ -11,9 +13,18 @@ constexpr std::string_view vertex=R"wgsl(
 }
 @fragment fn fragment()->@location(0) vec4<f32> { return selected_color(); }
 )wgsl";
-class WgslConditionalPipelines : public Graphics,public testing::WithParamInterface<render::Backends> {};
+class WgslConditionalPipelines : public Graphics, public testing::WithParamInterface<render::Backends> {
+    void SetUp() override {
+        try {
+            initialize(GetParam());
+        } catch (const std::runtime_error& error) {
+            if (std::string_view(error.what()) != "Failed to request WebGPU adapter") throw;
+            GTEST_SKIP() << error.what();
+        }
+        ASSERT_TRUE(device);
+    }
+};
 TEST_P(WgslConditionalPipelines, DefinitionChainsProduceTheSelectedGraphicsOutput) {
-    initialize(GetParam());ASSERT_TRUE(device);
     const std::string source=std::string{R"wgsl(
 #ifdef FIRST
 fn selected_color()->vec4<f32> { return vec4(1.0,0.0,0.0,1.0); }
@@ -37,7 +48,6 @@ fn selected_color()->vec4<f32> { return vec4(0.0,0.0,1.0,1.0); }
     }
 }
 TEST_P(WgslConditionalPipelines, CompactTypedComparisonsProduceTheSelectedGraphicsOutput) {
-    initialize(GetParam());ASSERT_TRUE(device);
     const std::string source=std::string{R"wgsl(
 #if QUALITY<0
 fn selected_color()->vec4<f32> { return vec4(1.0,0.0,0.0,1.0); }

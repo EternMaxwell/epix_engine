@@ -43,9 +43,9 @@ class Graphics : public testing::Test {
         settings.backends = backend;
         if (!partially_bound) settings.disabled_features.emplace(
             std::initializer_list<wgpu::FeatureName>{wgpu::FeatureName::ePartiallyBoundBindingArray});
-        ASSERT_NO_THROW(app.add_plugins(render::RenderPlugin{
+        app.add_plugins(render::RenderPlugin{
             .render_creation = render::RenderCreation::automatic(std::move(settings)),
-            .synchronous_pipeline_compilation = true}));
+            .synchronous_pipeline_compilation = true});
         device = app.resource<wgpu::Device>();
         queue = app.resource<wgpu::Queue>();
         device.pushErrorScope(wgpu::ErrorFilter::eValidation);
