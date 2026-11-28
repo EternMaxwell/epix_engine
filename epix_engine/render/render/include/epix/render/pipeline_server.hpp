@@ -181,7 +181,8 @@ EPIX_EXPORT using CachedPipelineState = std::variant<PipelineStateQueued,
                                                      Pipeline,
                                                      PipelineServerError>;
 struct CachedPipeline {
-    PipelineDescriptor descriptor;
+    // Shared by the compilation task and compiled pipeline, including copies of it.
+    std::shared_ptr<const PipelineDescriptor> descriptor;
     CachedPipelineState state;
     std::optional<std::reference_wrapper<const Pipeline>> get_pipeline() const noexcept {
         if (std::holds_alternative<Pipeline>(state)) {

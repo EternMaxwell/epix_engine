@@ -248,8 +248,8 @@ auto PipelineServer::get_render_pipeline_descriptor(CachedRenderPipelineId id) c
     if (pipelines.size() <= id.get()) {
         return std::nullopt;
     }
-    if (std::holds_alternative<RenderPipelineDescriptor>(pipelines[id.get()].descriptor)) {
-        return std::cref(std::get<RenderPipelineDescriptor>(pipelines[id.get()].descriptor));
+    if (const auto* descriptor = std::get_if<RenderPipelineDescriptor>(pipelines[id.get()].descriptor.get())) {
+        return std::cref(*descriptor);
     }
     return std::nullopt;
 }
@@ -258,8 +258,8 @@ auto PipelineServer::get_compute_pipeline_descriptor(CachedComputePipelineId id)
     if (pipelines.size() <= id.get()) {
         return std::nullopt;
     }
-    if (std::holds_alternative<ComputePipelineDescriptor>(pipelines[id.get()].descriptor)) {
-        return std::cref(std::get<ComputePipelineDescriptor>(pipelines[id.get()].descriptor));
+    if (const auto* descriptor = std::get_if<ComputePipelineDescriptor>(pipelines[id.get()].descriptor.get())) {
+        return std::cref(*descriptor);
     }
     return std::nullopt;
 }
@@ -306,15 +306,17 @@ auto PipelineServer::get_compute_pipeline(CachedComputePipelineId id) const noex
     return std::unexpected(GetPipelineNotReady{});
 }
 CachedRenderPipelineId PipelineServer::queue_render_pipeline(RenderPipelineDescriptor descriptor) const {
+    auto shared_descriptor = std::make_shared<const PipelineDescriptor>(std::move(descriptor));
     auto queued_pipelines = new_pipelines.lock();
     CachedRenderPipelineId id{static_cast<std::uint64_t>(pipelines.size() + queued_pipelines->size())};
-    queued_pipelines->push_back(CachedPipeline{std::move(descriptor), PipelineStateQueued{}});
+    queued_pipelines->push_back(CachedPipeline{std::move(shared_descriptor), PipelineStateQueued{}});
     return id;
 }
 CachedComputePipelineId PipelineServer::queue_compute_pipeline(ComputePipelineDescriptor descriptor) const {
+    auto shared_descriptor = std::make_shared<const PipelineDescriptor>(std::move(descriptor));
     auto queued_pipelines = new_pipelines.lock();
     CachedComputePipelineId id{static_cast<std::uint64_t>(pipelines.size() + queued_pipelines->size())};
-    queued_pipelines->push_back(CachedPipeline{std::move(descriptor), PipelineStateQueued{}});
+    queued_pipelines->push_back(CachedPipeline{std::move(shared_descriptor), PipelineStateQueued{}});
     return id;
 }
 void PipelineServer::block_on_pipeline(std::uint64_t raw_id) {
@@ -388,10 +390,13 @@ void PipelineServer::process_pipeline(CachedPipeline& cached_pipeline, shader::C
             cached_pipeline.state = PipelineStateCreating{pipeline_create_task_pool->submit_task(std::move(task))};
         }
     };
-    auto create_render_pipeline = [&](const RenderPipelineDescriptor& descriptor) mutable {
-        auto task = [device = this->device, descriptor, layout_cache_ptr = layout_cache,
+    auto create_render_pipeline = [&](const RenderPipelineDescriptor& queued) {
+        auto task = [device = this->device,
+                     source = std::shared_ptr<const RenderPipelineDescriptor>(cached_pipeline.descriptor, &queued),
+                     layout_cache_ptr = layout_cache,
                      bind_group_layout_cache_ptr = bind_group_layout_cache, shader_cache_ptr = shader_cache,
-                     id]() -> std::expected<Pipeline, PipelineServerError> {
+                     id]() mutable -> std::expected<Pipeline, PipelineServerError> {
+            const auto& descriptor = *source;
             wgpu::RenderPipelineDescriptor pipelineDesc;
             wgpu::ShaderModule vertex_module;
             std::optional<wgpu::ShaderModule> fragment_module;
@@ -494,14 +499,18 @@ void PipelineServer::process_pipeline(CachedPipeline& cached_pipeline, shader::C
                 return std::unexpected(PipelineError::CreationFailure);
             }
             return Pipeline{RenderPipeline(std::move(pipeline), std::move(interface),
-                                           std::move(resolved_layout.bind_group_layouts), vertex_entry, fragment_entry)};
+                                           std::move(resolved_layout.bind_group_layouts), std::move(source),
+                                           vertex_entry, fragment_entry)};
         };
         schedule_creation(std::move(task));
     };
-    auto create_compute_pipeline = [&](const ComputePipelineDescriptor& descriptor) mutable {
-        auto task = [device = this->device, descriptor, layout_cache_ptr = layout_cache,
+    auto create_compute_pipeline = [&](const ComputePipelineDescriptor& queued) {
+        auto task = [device = this->device,
+                     source = std::shared_ptr<const ComputePipelineDescriptor>(cached_pipeline.descriptor, &queued),
+                     layout_cache_ptr = layout_cache,
                      bind_group_layout_cache_ptr = bind_group_layout_cache, shader_cache_ptr = shader_cache,
-                     id]() -> std::expected<Pipeline, PipelineServerError> {
+                     id]() mutable -> std::expected<Pipeline, PipelineServerError> {
+            const auto& descriptor = *source;
             wgpu::ComputePipelineDescriptor desc;
             std::shared_ptr<const ShaderInterface> interface;
             std::optional<shader::EntryPointId> entry_id;
@@ -541,7 +550,8 @@ void PipelineServer::process_pipeline(CachedPipeline& cached_pipeline, shader::C
             auto pipeline = device.createComputePipeline(desc);
             if (!pipeline) return std::unexpected(PipelineError::CreationFailure);
             return Pipeline{ComputePipeline(std::move(pipeline), std::move(interface),
-                                            std::move(resolved_layout.bind_group_layouts), entry_id)};
+                                            std::move(resolved_layout.bind_group_layouts), std::move(source),
+                                            entry_id)};
         };
         schedule_creation(std::move(task));
     };
@@ -549,7 +559,7 @@ void PipelineServer::process_pipeline(CachedPipeline& cached_pipeline, shader::C
                                         [](const RenderPipelineDescriptor& desc) { return desc.label; },
                                         [](const ComputePipelineDescriptor& desc) { return desc.label; },
                                     },
-                                    cached_pipeline.descriptor);
+                                    *cached_pipeline.descriptor);
 
     std::optional<PipelineStateRecoverableShaderError> previous_recoverable_shader_error;
     if (auto* recoverable_error = std::get_if<PipelineStateRecoverableShaderError>(&cached_pipeline.state)) {
@@ -559,7 +569,7 @@ void PipelineServer::process_pipeline(CachedPipeline& cached_pipeline, shader::C
 
     if (std::holds_alternative<PipelineStateQueued>(cached_pipeline.state)) {
         spdlog::trace("[render.pipeline] Creating pipeline id={} name='{}'.", id.get(), pipeline_name);
-        std::visit(utils::visitor{create_render_pipeline, create_compute_pipeline}, cached_pipeline.descriptor);
+        std::visit(utils::visitor{create_render_pipeline, create_compute_pipeline}, *cached_pipeline.descriptor);
     }
 
     if (auto* creating_state = std::get_if<PipelineStateCreating>(&cached_pipeline.state)) {

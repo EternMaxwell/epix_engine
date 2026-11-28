@@ -452,7 +452,7 @@ TEST(pipeline_reflection, schedule_processes_queued_pipeline_before_encode) {
     EXPECT_TRUE(ready_in_encode);
 }
 
-TEST(pipeline_reflection, shader_arguments_glm_uniforms_and_whole_buffer_execute_on_gpu) {
+TEST(pipeline_reflection, shader_arguments_mix_reflection_and_manual_layout_on_gpu) {
     std::optional<app::App> app_opt;
     try {
         app_opt.emplace(make_render_test_app(true));
@@ -475,22 +475,45 @@ struct DirectBlock {
 [[vk::binding(0, 0)]] ConstantBuffer<TransformBlock> xform;
 [[vk::binding(1, 0)]] ConstantBuffer<DirectBlock> direct;
 [[vk::binding(2, 0)]] RWStructuredBuffer<float4> out_buf;
+[[vk::binding(3, 0)]] ConstantBuffer<DirectBlock> other;
 [shader("compute")] [numthreads(1, 1, 1)]
 void eval_matrices(uint3 id : SV_DispatchThreadID) {
     float3 a = mul(xform.basis, xform.input_vec);
     float3 b = mul(xform.affine, float4(xform.input_vec, 1.0));
     out_buf[0] = float4(a + b + xform.bias, 1.0) + direct.offset;
 }
+[shader("compute")] [numthreads(1, 1, 1)]
+void eval_other() { out_buf[0] = other.offset; }
 )slang", "glm_matrix_eval.slang"));
 
     auto& render_app   = app.sub_app_mut(Render);
     const auto& server = render_app.world().resource<PipelineServer>();
-    const auto pid     = server.queue_compute_pipeline({
-            .label         = "glm matrix eval",
-            .layout_policy = PipelineLayoutPolicy::Reflected,
-            .shader        = handle,
-            .entry_point   = "eval_matrices",
-    });
+    const auto entry = [](std::uint32_t binding) {
+        return wgpu::BindGroupLayoutEntry{}.setBinding(binding).setVisibility(wgpu::ShaderStage::eCompute);
+    };
+    const auto uniform_entry = [&](std::uint32_t binding, std::uint64_t size) {
+        return entry(binding).setBuffer(
+            wgpu::BufferBindingLayout{}.setType(wgpu::BufferBindingType::eUniform).setMinBindingSize(size));
+    };
+    const auto main_layout = BindGroupLayoutDescriptor::create(
+        "matrix eval", std::vector<wgpu::BindGroupLayoutEntry>{
+                           uniform_entry(0, 256), uniform_entry(1, 16),
+                           entry(2).setBuffer(wgpu::BufferBindingLayout{}.setType(wgpu::BufferBindingType::eStorage)),
+                           uniform_entry(3, 16)});
+    const auto extra_layout = BindGroupLayoutDescriptor::create(
+        "shared resources", std::vector<wgpu::BindGroupLayoutEntry>{
+                                entry(0).setSampler(wgpu::SamplerBindingLayout{}.setType(
+                                    wgpu::SamplerBindingType::eNonFiltering)),
+                                entry(2).setTexture(wgpu::TextureBindingLayout{}
+                                                        .setSampleType(wgpu::TextureSampleType::eFloat)
+                                                        .setViewDimension(wgpu::TextureViewDimension::e2DArray))});
+    const auto pid = server.queue_compute_pipeline(ComputePipelineDescriptor{}
+                                                       .set_label("glm matrix eval")
+                                                       .set_layout_policy(PipelineLayoutPolicy::Reflected)
+                                                       .set_shader(handle)
+                                                       .set_entry_point("eval_matrices")
+                                                       .set_layout(0, main_layout)
+                                                       .set_layout(1, extra_layout));
 
     std::optional<ComputePipeline> pipeline;
     ASSERT_TRUE(pump_until(app, [&] {
@@ -502,14 +525,22 @@ void eval_matrices(uint3 id : SV_DispatchThreadID) {
     }));
     ASSERT_TRUE(pipeline);
 
-    const auto& device = render_app.world().resource<wgpu::Device>();
-    const auto& queue  = render_app.world().resource<wgpu::Queue>();
+    // A copied pipeline still supplies its explicit layouts after the server is gone.
+    const auto device = render_app.world().resource<wgpu::Device>();
+    const auto queue  = render_app.world().resource<wgpu::Queue>();
+    app_opt.reset();
     const auto out_native = device.createBuffer(
         wgpu::BufferDescriptor{}.setSize(16).setUsage(wgpu::BufferUsage::eStorage | wgpu::BufferUsage::eCopySrc));
     const auto direct_native = device.createBuffer(
         wgpu::BufferDescriptor{}.setSize(16).setUsage(wgpu::BufferUsage::eUniform | wgpu::BufferUsage::eCopyDst));
     const auto readback = device.createBuffer(
         wgpu::BufferDescriptor{}.setSize(16).setUsage(wgpu::BufferUsage::eMapRead | wgpu::BufferUsage::eCopyDst));
+    const auto sampler = device.createSampler();
+    const auto texture = device.createTexture(wgpu::TextureDescriptor{}
+                                                  .setSize({1, 1, 1})
+                                                  .setFormat(wgpu::TextureFormat::eRGBA8Unorm)
+                                                  .setUsage(wgpu::TextureUsage::eTextureBinding));
+    ASSERT_TRUE(sampler && texture);
 
     const glm::mat3 basis(glm::vec3(1.0f, 0.0f, 0.0f), glm::vec3(0.0f, 2.0f, 0.0f), glm::vec3(0.0f, 0.0f, 3.0f));
     const glm::mat4x3 affine(glm::vec3(1.0f, 0.0f, 0.0f), glm::vec3(0.0f, 1.0f, 0.0f),
@@ -527,9 +558,33 @@ void eval_matrices(uint3 id : SV_DispatchThreadID) {
     ASSERT_TRUE(args.set(*args.field("xform", "bias"), 0.5f));
     ASSERT_TRUE(args.uniform(*args.binding("direct"), BufferBinding{direct_native}));
     ASSERT_TRUE(args.storage_buffer(*args.binding("out_buf"), BufferBinding{out_native, 0, 16}));
+    const auto inactive_field = args.field("other", "offset");
+    ASSERT_TRUE(inactive_field);
+    ASSERT_TRUE(args.set(*inactive_field, glm::vec4{0.0f}));
+
+    const auto missing = args.build(device);
+    ASSERT_FALSE(missing);
+    const auto* missing_binding = missing.error().get_if<ShaderArgBuildError::MissingBinding>();
+    ASSERT_NE(missing_binding, nullptr);
+    EXPECT_EQ(missing_binding->binding, (shader::BindingId{1, 0}));
+
+    const auto sampler_slot = args.binding(1, 0);
+    const auto texture_slot = args.binding(1, 2);
+    ASSERT_TRUE(sampler_slot && texture_slot);
+    const auto absent = args.binding(1, 1);
+    ASSERT_FALSE(absent);
+    EXPECT_TRUE(absent.error().is<ShaderArgLookupError::BindingNotFound>());
+    const auto wrong_resource = args.texture(*sampler_slot, texture);
+    ASSERT_FALSE(wrong_resource);
+    const auto* resource_error = wrong_resource.error().get_if<ShaderArgumentError::ResourceError>();
+    ASSERT_NE(resource_error, nullptr);
+    EXPECT_TRUE(resource_error->cause.is<ResourceBindError::CategoryMismatch>());
+    ASSERT_TRUE(args.sampler(*sampler_slot, sampler));
+    ASSERT_TRUE(args.texture(*texture_slot, texture));
 
     const auto groups_res = args.build(device);
     ASSERT_TRUE(groups_res);
+    ASSERT_EQ(groups_res->size(), 2u);
 
     auto encoder = device.createCommandEncoder();
     auto pass    = encoder.beginComputePass();

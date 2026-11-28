@@ -271,6 +271,18 @@ std::expected<void, ShaderArgInitError> extract_single_set_layout(std::span<cons
     return {};
 }
 
+shader::BindingCategory layout_category(const wgpu::BindGroupLayoutEntry& entry) noexcept {
+    using shader::BindingCategory;
+    using enum wgpu::BufferBindingType;
+    if (entry.bindingArraySize != 0) return BindingCategory::Unsupported;
+    if (entry.buffer.type == eUniform || entry.buffer.type == eUndefined) return BindingCategory::Uniform;
+    if (entry.buffer.type == eStorage || entry.buffer.type == eReadOnlyStorage) return BindingCategory::StorageBuffer;
+    if (entry.texture.sampleType != wgpu::TextureSampleType::eBindingNotUsed) return BindingCategory::SampledTexture;
+    if (entry.storageTexture.access != wgpu::StorageTextureAccess::eBindingNotUsed) return BindingCategory::StorageTexture;
+    if (entry.sampler.type != wgpu::SamplerBindingType::eBindingNotUsed) return BindingCategory::Sampler;
+    return BindingCategory::Unsupported;
+}
+
 }  // namespace
 
 // ── UniformWriter ─────────────────────────────────────────────────────────────
@@ -453,12 +465,20 @@ std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::init_common(
     std::optional<std::uint32_t> target_set,
     std::vector<wgpu::BindGroupLayout> layouts,
     FallbackPipeline fallback_pipeline,
-    std::span<const shader::EntryPointId> entries) {
+    std::span<const shader::EntryPointId> entries,
+    std::span<const std::optional<BindGroupLayoutDescriptor>> layout_overrides) {
     if (!interface) return std::unexpected(ShaderArgInitError::MissingInterface{});
 
     const auto all_bindings = interface->bindings();
-    std::vector<ActiveBinding> active;
+    std::vector<BindingSlot> slots;
     std::array<std::uint32_t, 3> workgroup{};
+    const auto find_reflection = [&](shader::BindingId id) {
+        return std::lower_bound(all_bindings.begin(), all_bindings.end(), id,
+                                [](shader::BindingView bv, shader::BindingId key) { return bv.id() < key; });
+    };
+    const auto add_reflected = [&](shader::BindingView bv, std::uint32_t index) {
+        slots.push_back({bv.id(), index, bv.category(), bv.texture_view_dimension()});
+    };
 
     if (!entries.empty()) {
         for (std::size_t e = 0; e < entries.size(); ++e) {
@@ -470,36 +490,46 @@ std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::init_common(
             if (e == 0) workgroup = ep.workgroup_size();
             for (const auto bv : ep.active_bindings()) {
                 if (target_set && bv.set() != *target_set) continue;
-                const auto bid = bv.id();
-                const auto it  = std::lower_bound(
-                    all_bindings.begin(), all_bindings.end(), bid,
-                    [](shader::BindingView lhs, shader::BindingId key) { return lhs.id() < key; });
-                active.push_back({bid, static_cast<std::uint32_t>(it - all_bindings.begin())});
+                if (bv.set() < layout_overrides.size() && layout_overrides[bv.set()]) continue;
+                add_reflected(bv, static_cast<std::uint32_t>(find_reflection(bv.id()) - all_bindings.begin()));
             }
         }
-        std::sort(active.begin(), active.end(),
-                  [](const ActiveBinding& lhs, const ActiveBinding& rhs) { return lhs.id < rhs.id; });
-        active.erase(std::unique(active.begin(), active.end(),
-                                 [](const ActiveBinding& lhs, const ActiveBinding& rhs) { return lhs.id == rhs.id; }),
-                     active.end());
     } else if (target_set) {
-        for (std::uint32_t slot = 0; slot < all_bindings.size(); ++slot) {
-            const auto bv = all_bindings[slot];
-            if (bv.set() == *target_set) active.push_back({bv.id(), slot});
+        for (std::uint32_t i = 0; i < all_bindings.size(); ++i) {
+            const auto bv = all_bindings[i];
+            if (bv.set() == *target_set) add_reflected(bv, i);
         }
     } else {
         return std::unexpected(ShaderArgInitError::EntryPointNotFound{});
     }
 
-    for (const auto& entry : active) {
-        const auto bv = all_bindings[entry.slot];
-        if (!bv.is_supported()) {
-            return std::unexpected(ShaderArgInitError::UnsupportedBinding{bv.id()});
+    // An explicit layout replaces the entire set. Reflection only supplies names and fields for matching slots.
+    using shader::BindingCategory;
+    for (std::uint32_t set = 0; set < layout_overrides.size(); ++set) {
+        if ((target_set && set != *target_set) || !layout_overrides[set]) continue;
+        for (const auto& entry : layout_overrides[set]->entries) {
+            BindingSlot slot{.id = {set, entry.binding}, .category = layout_category(entry)};
+            const auto it = find_reflection(slot.id);
+            if (it != all_bindings.end() && (*it).id() == slot.id && (*it).category() == slot.category) {
+                slot.reflection_slot = static_cast<std::uint32_t>(it - all_bindings.begin());
+            }
+            if (slot.category == BindingCategory::SampledTexture) slot.view_dimension = entry.texture.viewDimension;
+            if (slot.category == BindingCategory::StorageTexture) slot.view_dimension = entry.storageTexture.viewDimension;
+            if (slot.category == BindingCategory::Uniform) slot.min_uniform_size = entry.buffer.minBindingSize;
+            slots.push_back(slot);
+        }
+    }
+    std::ranges::sort(slots, {}, &BindingSlot::id);
+    const auto duplicates = std::ranges::unique(slots, {}, &BindingSlot::id);
+    slots.erase(duplicates.begin(), duplicates.end());
+    for (const auto& slot : slots) {
+        if (slot.category == BindingCategory::Unsupported) {
+            return std::unexpected(ShaderArgInitError::UnsupportedBinding{slot.id});
         }
     }
 
     return ShaderArguments(std::move(interface), target_set, std::move(layouts), std::move(fallback_pipeline),
-                           std::move(active), workgroup);
+                           std::move(slots), workgroup);
 }
 
 std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const ComputePipeline& pipeline) {
@@ -510,7 +540,8 @@ std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const
     std::vector<wgpu::BindGroupLayout> layouts;
     FallbackPipeline fallback;
     extract_whole_pipeline_layouts(pipeline.bind_group_layouts(), pipeline.pipeline(), layouts, fallback);
-    return init_common(iface, std::nullopt, std::move(layouts), std::move(fallback), std::span{&*eid, 1});
+    return init_common(iface, std::nullopt, std::move(layouts), std::move(fallback), std::span{&*eid, 1},
+                       pipeline.descriptor_->layouts);
 }
 
 std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const ComputePipeline& pipeline,
@@ -524,7 +555,8 @@ std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const
     std::vector<wgpu::BindGroupLayout> layouts;
     FallbackPipeline fallback;
     extract_whole_pipeline_layouts(pipeline.bind_group_layouts(), pipeline.pipeline(), layouts, fallback);
-    return init_common(iface, std::nullopt, std::move(layouts), std::move(fallback), std::span{&eid, 1});
+    return init_common(iface, std::nullopt, std::move(layouts), std::move(fallback), std::span{&eid, 1},
+                       pipeline.descriptor_->layouts);
 }
 
 std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const RenderPipeline& pipeline) {
@@ -541,7 +573,7 @@ std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const
     FallbackPipeline fallback;
     extract_whole_pipeline_layouts(pipeline.bind_group_layouts(), pipeline.pipeline(), layouts, fallback);
     return init_common(iface, std::nullopt, std::move(layouts), std::move(fallback),
-                       std::span<const shader::EntryPointId>{eps.data(), count});
+                       std::span<const shader::EntryPointId>{eps.data(), count}, pipeline.descriptor_->layouts);
 }
 
 std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const RenderPipeline& pipeline,
@@ -564,7 +596,7 @@ std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const
     FallbackPipeline fallback;
     extract_whole_pipeline_layouts(pipeline.bind_group_layouts(), pipeline.pipeline(), layouts, fallback);
     return init_common(iface, std::nullopt, std::move(layouts), std::move(fallback),
-                       std::span<const shader::EntryPointId>{eps.data(), count});
+                       std::span<const shader::EntryPointId>{eps.data(), count}, pipeline.descriptor_->layouts);
 }
 
 std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const ComputePipeline& pipeline,
@@ -581,7 +613,8 @@ std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const
         !res) {
         return std::unexpected(res.error());
     }
-    return init_common(iface, set, std::move(single_layout), std::move(fallback), std::span{&*eid, 1});
+    return init_common(iface, set, std::move(single_layout), std::move(fallback), std::span{&*eid, 1},
+                       pipeline.descriptor_->layouts);
 }
 
 std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const RenderPipeline& pipeline,
@@ -605,7 +638,7 @@ std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const
         eps[count++] = *fs;
     }
     return init_common(iface, set, std::move(single_layout), std::move(fallback),
-                       std::span<const shader::EntryPointId>{eps.data(), count});
+                       std::span<const shader::EntryPointId>{eps.data(), count}, pipeline.descriptor_->layouts);
 }
 
 std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(
@@ -620,23 +653,23 @@ std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(
     return init_common(std::move(interface), set, std::move(single_layout), FallbackPipeline{}, active_entries);
 }
 
-std::expected<std::size_t, ShaderArgLookupError> ShaderArguments::lookup_active(Binding handle) const noexcept {
+std::expected<std::size_t, ShaderArgLookupError> ShaderArguments::lookup_slot(Binding handle) const noexcept {
     if (handle.interface != interface_.get()) {
         return std::unexpected(ShaderArgLookupError::ForeignBinding{handle.id});
     }
-    const auto it = std::lower_bound(active_.begin(), active_.end(), handle.id,
-                                     [](const ActiveBinding& lhs, shader::BindingId key) { return lhs.id < key; });
-    if (it == active_.end() || it->id != handle.id) {
+    const auto it = std::ranges::lower_bound(slots_, handle.id, {}, &BindingSlot::id);
+    if (it == slots_.end() || it->id != handle.id) {
         if (interface_->binding(handle.id)) {
             return std::unexpected(ShaderArgLookupError::BindingNotActive{handle.id});
         }
         return std::unexpected(ShaderArgLookupError::BindingNotFound{handle.id});
     }
-    return static_cast<std::size_t>(it - active_.begin());
+    return static_cast<std::size_t>(it - slots_.begin());
 }
 
-shader::BindingView ShaderArguments::info(std::size_t active_idx) const noexcept {
-    return interface_->bindings()[active_[active_idx].slot];
+std::optional<shader::BindingView> ShaderArguments::reflection(const BindingSlot& slot) const noexcept {
+    if (!slot.reflection_slot) return std::nullopt;
+    return interface_->bindings()[*slot.reflection_slot];
 }
 
 wgpu::BindGroupLayout ShaderArguments::layout_for_set(std::uint32_t set) const noexcept {
@@ -658,9 +691,8 @@ wgpu::BindGroupLayout ShaderArguments::layout_for_set(std::uint32_t set) const n
 
 std::expected<ShaderArguments::Binding, ShaderArgLookupError> ShaderArguments::binding(
     std::string_view name) const noexcept {
-    for (const auto& entry : active_) {
-        const auto bv = interface_->bindings()[entry.slot];
-        if (bv.name() == name) return Binding{interface_.get(), entry.id};
+    for (const auto& slot : slots_) {
+        if (auto bv = reflection(slot); bv && bv->name() == name) return Binding{interface_.get(), slot.id};
     }
     if (auto found = interface_->binding(name)) {
         return std::unexpected(ShaderArgLookupError::BindingNotActive{found->id()});
@@ -671,7 +703,7 @@ std::expected<ShaderArguments::Binding, ShaderArgLookupError> ShaderArguments::b
 std::expected<ShaderArguments::Binding, ShaderArgLookupError> ShaderArguments::binding(
     shader::BindingId id) const noexcept {
     Binding handle{interface_.get(), id};
-    if (const auto idx = lookup_active(handle); !idx) return std::unexpected(idx.error());
+    if (const auto idx = lookup_slot(handle); !idx) return std::unexpected(idx.error());
     return handle;
 }
 
@@ -682,9 +714,9 @@ std::expected<ShaderArguments::Binding, ShaderArgLookupError> ShaderArguments::b
 
 std::expected<ShaderArguments::Binding, ShaderArgLookupError> ShaderArguments::binding(
     shader::BindingView view) const noexcept {
-    const auto idx = lookup_active(Binding{interface_.get(), view.id()});
+    const auto idx = lookup_slot(Binding{interface_.get(), view.id()});
     if (!idx) return std::unexpected(idx.error());
-    if (info(*idx) != view) {
+    if (reflection(slots_[*idx]) != view) {
         return std::unexpected(ShaderArgLookupError::ForeignBinding{view.id()});
     }
     return Binding{interface_.get(), view.id()};
@@ -692,11 +724,14 @@ std::expected<ShaderArguments::Binding, ShaderArgLookupError> ShaderArguments::b
 
 std::expected<ShaderArguments::Field, ShaderArgLookupError> ShaderArguments::field(
     Binding b, std::string_view path) const noexcept {
-    const auto idx = lookup_active(b);
+    const auto idx = lookup_slot(b);
     if (!idx) return std::unexpected(idx.error());
-    const auto bv = info(*idx);
-    if (!bv.is_uniform()) return std::unexpected(ShaderArgLookupError::NotUniformBinding{b.id});
-    const auto fv = bv.field(path);
+    const auto& slot = slots_[*idx];
+    if (slot.category != shader::BindingCategory::Uniform) {
+        return std::unexpected(ShaderArgLookupError::NotUniformBinding{b.id});
+    }
+    const auto bv = reflection(slot);
+    const auto fv = bv ? bv->field(path) : std::nullopt;
     if (!fv) return std::unexpected(ShaderArgLookupError::FieldNotFound{b.id});
     return Field{b, *fv};
 }
@@ -708,30 +743,33 @@ std::expected<ShaderArguments::Field, ShaderArgLookupError> ShaderArguments::fie
     return field(*b, path);
 }
 
-std::expected<UniformWriter, ShaderArgumentError> ShaderArguments::prepare_uniform_staging(std::size_t active_idx) {
-    const auto bv = info(active_idx);
-    if (!bv.is_uniform()) {
-        return std::unexpected(ShaderArgumentError{ShaderArgLookupError::NotUniformBinding{bv.id()}});
+std::expected<UniformWriter, ShaderArgumentError> ShaderArguments::prepare_uniform_staging(std::size_t index) {
+    const auto& slot = slots_[index];
+    if (slot.category != shader::BindingCategory::Uniform) {
+        return std::unexpected(ShaderArgumentError{ShaderArgLookupError::NotUniformBinding{slot.id}});
     }
-    if (auto* staging = std::get_if<UniformStaging>(&values_[active_idx])) {
-        const auto st = bv.as_struct();
+    const auto bv = reflection(slot);
+    if (!bv) return std::unexpected(ShaderArgumentError{ShaderArgLookupError::FieldNotFound{slot.id}});
+    if (auto* staging = std::get_if<UniformStaging>(&values_[index])) {
+        const auto st = bv->as_struct();
         std::optional<UniformWriter::UnsupportedLeaf> unsup;
         if (staging->unsupported) {
             unsup = UniformWriter::UnsupportedLeaf{staging->unsupported->field_offset, staging->unsupported->field_kind};
         }
         return UniformWriter(*st, std::span<std::byte>(staging->bytes).first(st->size()), staging->leaf_mask, unsup);
     }
-    if (!std::holds_alternative<std::monostate>(values_[active_idx])) {
+    if (!std::holds_alternative<std::monostate>(values_[index])) {
         return std::unexpected(
-            ShaderArgumentError::UniformError{bv.id(), UniformWriteError::WholeBufferAlreadyBound{}});
+            ShaderArgumentError::UniformError{slot.id, UniformWriteError::WholeBufferAlreadyBound{}});
     }
-    const auto st = bv.as_struct();
+    const auto st = bv->as_struct();
     if (!st) {
         return std::unexpected(
-            ShaderArgumentError::UniformError{bv.id(), UniformWriteError::UnsupportedFieldLayout{0, bv.type_kind()}});
+            ShaderArgumentError::UniformError{slot.id, UniformWriteError::UnsupportedFieldLayout{0, bv->type_kind()}});
     }
 
-    const std::size_t alloc_bytes = std::max<std::size_t>(st->size(), (bv.size() + 3u) & ~std::size_t{3});
+    const auto required = std::max<std::size_t>({st->size(), bv->size(), slot.min_uniform_size});
+    const auto alloc_bytes = (required + 3u) & ~std::size_t{3};
     UniformStaging staging{
         .bytes     = std::vector<std::byte>(alloc_bytes, std::byte{0}),
         .leaf_mask = std::vector<std::uint8_t>(st->size(), std::uint8_t{0}),
@@ -744,8 +782,8 @@ std::expected<UniformWriter, ShaderArgumentError> ShaderArguments::prepare_unifo
         };
     }
     const auto unsup    = writer_exp.first_unsupported_;
-    values_[active_idx] = std::move(staging);
-    auto& stored        = std::get<UniformStaging>(values_[active_idx]);
+    values_[index] = std::move(staging);
+    auto& stored   = std::get<UniformStaging>(values_[index]);
     return UniformWriter(*st, std::span<std::byte>(stored.bytes).first(st->size()), stored.leaf_mask, unsup);
 }
 
@@ -754,27 +792,28 @@ std::expected<void, ShaderArgumentError> ShaderArguments::assign_resource(
     if (!non_null) {
         return std::unexpected(ShaderArgumentError::ResourceError{b.id, ResourceBindError::NullResource{}});
     }
-    const auto idx = lookup_active(b);
+    const auto idx = lookup_slot(b);
     if (!idx) return std::unexpected(ShaderArgumentError{idx.error()});
-    const auto bv = info(*idx);
+    using shader::BindingCategory;
+    const auto category = slots_[*idx].category;
     bool match    = false;
     switch (expected) {
         case ResourceBindError::ExpectedCategory::UniformBuffer:
-            match = bv.is_uniform();
+            match = category == BindingCategory::Uniform;
             break;
         case ResourceBindError::ExpectedCategory::StorageBuffer:
-            match = bv.is_buffer();
+            match = category == BindingCategory::StorageBuffer;
             break;
         case ResourceBindError::ExpectedCategory::Texture:
-            match = bv.is_texture();
+            match = category == BindingCategory::SampledTexture || category == BindingCategory::StorageTexture;
             break;
         case ResourceBindError::ExpectedCategory::Sampler:
-            match = bv.is_sampler();
+            match = category == BindingCategory::Sampler;
             break;
     }
     if (!match) {
         return std::unexpected(ShaderArgumentError::ResourceError{
-            b.id, ResourceBindError::CategoryMismatch{expected, bv.category()}});
+            b.id, ResourceBindError::CategoryMismatch{expected, category}});
     }
     if (!std::holds_alternative<std::monostate>(values_[*idx])) {
         return std::unexpected(ShaderArgumentError::ResourceError{b.id, ResourceBindError::DuplicateBinding{}});
@@ -786,7 +825,7 @@ std::expected<void, ShaderArgumentError> ShaderArguments::assign_resource(
 std::expected<void, ShaderArgumentError> ShaderArguments::set_value(const Field& f,
                                                                     const detail::ValueShape& shape,
                                                                     std::span<const std::byte> src) {
-    const auto idx = lookup_active(f.binding);
+    const auto idx = lookup_slot(f.binding);
     if (!idx) return std::unexpected(ShaderArgumentError{idx.error()});
     auto writer = prepare_uniform_staging(*idx);
     if (!writer) return std::unexpected(writer.error());
@@ -799,7 +838,7 @@ std::expected<void, ShaderArgumentError> ShaderArguments::set_array(const Field&
                                                                     const detail::ValueShape& elem_shape,
                                                                     std::size_t count,
                                                                     std::span<const std::byte> src) {
-    const auto idx = lookup_active(f.binding);
+    const auto idx = lookup_slot(f.binding);
     if (!idx) return std::unexpected(ShaderArgumentError{idx.error()});
     auto writer = prepare_uniform_staging(*idx);
     if (!writer) return std::unexpected(writer.error());
@@ -846,12 +885,10 @@ std::expected<wgpu::BindGroup, ShaderArgBuildError> ShaderArguments::build_set_i
         return std::unexpected(ShaderArgBuildError::LayoutUnavailable{set});
     }
 
-    const auto begin_it = std::lower_bound(
-        active_.begin(), active_.end(), shader::BindingId{set, 0},
-        [](const ActiveBinding& lhs, shader::BindingId key) { return lhs.id < key; });
-    const std::size_t begin_idx = static_cast<std::size_t>(begin_it - active_.begin());
+    const auto begin_it = std::ranges::lower_bound(slots_, shader::BindingId{set, 0}, {}, &BindingSlot::id);
+    const std::size_t begin_idx = static_cast<std::size_t>(begin_it - slots_.begin());
     std::size_t end_idx         = begin_idx;
-    while (end_idx < active_.size() && active_[end_idx].id.set == set) {
+    while (end_idx < slots_.size() && slots_[end_idx].id.set == set) {
         ++end_idx;
     }
 
@@ -861,13 +898,13 @@ std::expected<wgpu::BindGroup, ShaderArgBuildError> ShaderArguments::build_set_i
     entries.reserve(end_idx - begin_idx);
 
     for (std::size_t i = begin_idx; i < end_idx; ++i) {
-        const auto bv = info(i);
+        const auto& slot = slots_[i];
         if (std::holds_alternative<std::monostate>(values_[i])) {
-            return std::unexpected(ShaderArgBuildError::MissingBinding{bv.id()});
+            return std::unexpected(ShaderArgBuildError::MissingBinding{slot.id});
         }
 
         wgpu::BindGroupEntry entry;
-        entry.setBinding(bv.index());
+        entry.setBinding(slot.id.index);
 
         auto bind_buffer = [&](const BufferBinding& buf) {
             const std::uint64_t total = buf.buffer.getSize();
@@ -880,12 +917,12 @@ std::expected<wgpu::BindGroup, ShaderArgBuildError> ShaderArguments::build_set_i
             std::optional<UniformWriteError::UnsupportedFieldLayout> unsup;
             if (staging->unsupported) unsup = *staging->unsupported;
             if (const auto complete = check_leaf_completeness(staging->leaf_mask, unsup); !complete) {
-                return std::unexpected(ShaderArgBuildError::IncompleteUniform{bv.id(), complete.error()});
+                return std::unexpected(ShaderArgBuildError::IncompleteUniform{slot.id, complete.error()});
             }
-            const auto uploaded = upload_thunk ? upload_thunk(upload_ctx, bv.id(), staging->bytes)
+            const auto uploaded = upload_thunk ? upload_thunk(upload_ctx, slot.id, staging->bytes)
                                                : upload_mapped_uniform(device, staging->bytes);
             if (!uploaded || !uploaded->buffer) {
-                return std::unexpected(ShaderArgBuildError::UniformUploadFailed{bv.id()});
+                return std::unexpected(ShaderArgBuildError::UniformUploadFailed{slot.id});
             }
             if (!upload_thunk) created_buffers.push_back(uploaded->buffer);
             bind_buffer(*uploaded);
@@ -897,14 +934,13 @@ std::expected<wgpu::BindGroup, ShaderArgBuildError> ShaderArguments::build_set_i
             } else {
                 const auto& [native_tex, raw_desc] = std::get<std::pair<wgpu::Texture, wgpu::TextureViewDescriptor>>(*tex);
                 auto desc                          = raw_desc;
-                if (desc.dimension == wgpu::TextureViewDimension::eUndefined) {
-                    if (const auto dim = bv.texture_view_dimension(); dim != wgpu::TextureViewDimension::eUndefined) {
-                        desc.setDimension(dim);
-                    }
+                if (desc.dimension == wgpu::TextureViewDimension::eUndefined &&
+                    slot.view_dimension != wgpu::TextureViewDimension::eUndefined) {
+                    desc.setDimension(slot.view_dimension);
                 }
                 auto created = native_tex.createView(desc);
                 if (!created) {
-                    return std::unexpected(ShaderArgBuildError::TextureViewCreationFailed{bv.id()});
+                    return std::unexpected(ShaderArgBuildError::TextureViewCreationFailed{slot.id});
                 }
                 created_views.push_back(std::move(created));
                 entry.setTextureView(created_views.back());
@@ -936,9 +972,9 @@ std::expected<std::vector<ShaderArguments::Group>, ShaderArgBuildError> ShaderAr
     }
 
     std::optional<std::uint32_t> current_set;
-    for (const auto& entry : active_) {
-        if (current_set && *current_set == entry.id.set) continue;
-        current_set = entry.id.set;
+    for (const auto& slot : slots_) {
+        if (current_set && *current_set == slot.id.set) continue;
+        current_set = slot.id.set;
         auto group  = build_set_impl(*current_set, device, upload_ctx, upload_thunk);
         if (!group) return std::unexpected(group.error());
         prepared.push_back(Group{*current_set, std::move(*group)});

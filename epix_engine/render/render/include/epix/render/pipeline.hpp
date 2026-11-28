@@ -38,6 +38,9 @@ namespace epix::render {
 make_atomic_id(RenderPipelineId);
 make_atomic_id(ComputePipelineId);
 
+EPIX_EXPORT struct RenderPipelineDescriptor;
+EPIX_EXPORT struct ComputePipelineDescriptor;
+
 /** @brief A created render pipeline with a unique auto-incremented ID. */
 EPIX_EXPORT struct RenderPipeline {
     friend struct PipelineServer;  // Only PipelineServer can create pipelines
@@ -66,15 +69,19 @@ EPIX_EXPORT struct RenderPipeline {
     }
 
    private:
+    friend class ShaderArguments;
+
     RenderPipeline(wgpu::RenderPipeline pipeline,
                    std::shared_ptr<const shader::ShaderInterface> interface,
-                   std::vector<wgpu::BindGroupLayout> bind_group_layouts = {},
-                   std::optional<shader::EntryPointId> vertex_entry      = std::nullopt,
-                   std::optional<shader::EntryPointId> fragment_entry    = std::nullopt)
+                   std::vector<wgpu::BindGroupLayout> bind_group_layouts,
+                   std::shared_ptr<const RenderPipelineDescriptor> descriptor,
+                   std::optional<shader::EntryPointId> vertex_entry,
+                   std::optional<shader::EntryPointId> fragment_entry)
         : _id(RenderPipelineId::create()),
           _pipeline(std::move(pipeline)),
           interface_(std::move(interface)),
           bind_group_layouts_(std::move(bind_group_layouts)),
+          descriptor_(std::move(descriptor)),
           vertex_entry_(vertex_entry),
           fragment_entry_(fragment_entry) {}
 
@@ -82,6 +89,7 @@ EPIX_EXPORT struct RenderPipeline {
     wgpu::RenderPipeline _pipeline;
     std::shared_ptr<const shader::ShaderInterface> interface_;
     std::vector<wgpu::BindGroupLayout> bind_group_layouts_;
+    std::shared_ptr<const RenderPipelineDescriptor> descriptor_;
     std::optional<shader::EntryPointId> vertex_entry_;
     std::optional<shader::EntryPointId> fragment_entry_;
 };
@@ -113,20 +121,25 @@ EPIX_EXPORT struct ComputePipeline {
     }
 
    private:
+    friend class ShaderArguments;
+
     ComputePipeline(wgpu::ComputePipeline pipeline,
                     std::shared_ptr<const shader::ShaderInterface> interface,
-                    std::vector<wgpu::BindGroupLayout> bind_group_layouts = {},
-                    std::optional<shader::EntryPointId> entry             = std::nullopt)
+                    std::vector<wgpu::BindGroupLayout> bind_group_layouts,
+                    std::shared_ptr<const ComputePipelineDescriptor> descriptor,
+                    std::optional<shader::EntryPointId> entry)
         : _id(ComputePipelineId::create()),
           _pipeline(std::move(pipeline)),
           interface_(std::move(interface)),
           bind_group_layouts_(std::move(bind_group_layouts)),
+          descriptor_(std::move(descriptor)),
           entry_(entry) {}
 
     ComputePipelineId _id;
     wgpu::ComputePipeline _pipeline;
     std::shared_ptr<const shader::ShaderInterface> interface_;
     std::vector<wgpu::BindGroupLayout> bind_group_layouts_;
+    std::shared_ptr<const ComputePipelineDescriptor> descriptor_;
     std::optional<shader::EntryPointId> entry_;
 };
 

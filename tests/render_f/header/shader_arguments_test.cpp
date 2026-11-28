@@ -142,10 +142,19 @@ float4 fs_main() : SV_Target0 {
     const auto& server = render_app.world().resource<PipelineServer>();
     const auto vbl = RawVertexBufferLayout::from_vertex_formats(wgpu::VertexStepMode::eVertex,
                                                                  std::array{wgpu::VertexFormat::eFloat32x2});
+    const auto draw_layout = BindGroupLayoutDescriptor::create(
+        "shared draw layout",
+        std::vector<wgpu::BindGroupLayoutEntry>{
+            wgpu::BindGroupLayoutEntry{}.setBinding(0).setVisibility(wgpu::ShaderStage::eFragment).setBuffer(
+                wgpu::BufferBindingLayout{}.setType(wgpu::BufferBindingType::eReadOnlyStorage)),
+            wgpu::BindGroupLayoutEntry{}.setBinding(1).setVisibility(wgpu::ShaderStage::eFragment).setBuffer(
+                wgpu::BufferBindingLayout{}.setMinBindingSize(16)),
+        });
     const auto pid = server.queue_render_pipeline(
         RenderPipelineDescriptor{}
             .set_label("multi_set_quad")
             .set_layout_policy(PipelineLayoutPolicy::Reflected)
+            .set_layout(2, draw_layout)
             .set_vertex(VertexState{}.set_shader(shader_handle).set_entry_point("vs_main").set_buffer(0, vbl))
             .set_primitive(wgpu::PrimitiveState{}.setTopology(wgpu::PrimitiveTopology::eTriangleList))
             .set_multisample(wgpu::MultisampleState{}.setCount(1).setMask(~0u))
@@ -242,7 +251,7 @@ float4 fs_main() : SV_Target0 {
         });
     ASSERT_TRUE(group1_res);
 
-    // set 2: pipeline single-set storage buffer
+    // set 2: reflected draw data plus a uniform slot reserved by the shared layout
     const glm::vec4 add_c(0.1f, 0.0f, 0.2f, 0.0f);
     const auto draw_buf = device.createBuffer(wgpu::BufferDescriptor{}
                                                   .setSize(16)
@@ -251,6 +260,12 @@ float4 fs_main() : SV_Target0 {
     auto set2_args = ShaderArguments::create(pipe, 2);
     ASSERT_TRUE(set2_args);
     ASSERT_TRUE(set2_args->storage_buffer(*set2_args->binding("draw_items"), BufferBinding{draw_buf}));
+    const auto extra_uniform = set2_args->binding(2, 1);
+    ASSERT_TRUE(extra_uniform);
+    const auto no_field = set2_args->field(*extra_uniform, "tint");
+    ASSERT_FALSE(no_field);
+    EXPECT_TRUE(no_field.error().is<ShaderArgLookupError::FieldNotFound>());
+    ASSERT_TRUE(set2_args->uniform(*extra_uniform, BufferBinding{persistent_view_buf}));
     auto group2_res = set2_args->build_group(device);
     ASSERT_TRUE(group2_res);
 

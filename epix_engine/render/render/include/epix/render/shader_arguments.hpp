@@ -495,12 +495,12 @@ EPIX_EXPORT class EPIX_API ShaderArguments {
         wgpu::BindGroup group;
     };
 
-    /** @brief Create an argument set covering all active sets of a compute pipeline. */
+    /** @brief Create an argument set covering the active and explicitly supplied layouts of a compute pipeline. */
     static std::expected<ShaderArguments, ShaderArgInitError> create(const ComputePipeline& pipeline);
     /** @brief Create an argument set covering all active sets of a named compute entry point. */
     static std::expected<ShaderArguments, ShaderArgInitError> create(const ComputePipeline& pipeline,
                                                                      std::string_view entry);
-    /** @brief Create an argument set covering all active sets of a render pipeline. */
+    /** @brief Create an argument set covering the active and explicitly supplied layouts of a render pipeline. */
     static std::expected<ShaderArguments, ShaderArgInitError> create(const RenderPipeline& pipeline);
     /** @brief Create an argument set covering specific vertex and optional fragment entry points. */
     static std::expected<ShaderArguments, ShaderArgInitError> create(const RenderPipeline& pipeline,
@@ -526,6 +526,7 @@ EPIX_EXPORT class EPIX_API ShaderArguments {
 
     [[nodiscard]] std::expected<Binding, ShaderArgLookupError> binding(std::string_view name) const noexcept;
     [[nodiscard]] std::expected<Binding, ShaderArgLookupError> binding(shader::BindingId id) const noexcept;
+    /** @brief Look up a slot by coordinate, including slots present only in an explicit pipeline layout. */
     [[nodiscard]] std::expected<Binding, ShaderArgLookupError> binding(std::uint32_t set,
                                                                        std::uint32_t index) const noexcept;
     [[nodiscard]] std::expected<Binding, ShaderArgLookupError> binding(shader::BindingView view) const noexcept;
@@ -563,7 +564,7 @@ EPIX_EXPORT class EPIX_API ShaderArguments {
                                                      wgpu::TextureViewDescriptor view = {});
     std::expected<void, ShaderArgumentError> sampler(Binding b, wgpu::Sampler sampler);
 
-    /** @brief Build bind groups for every active set, creating mapped-at-creation GPU buffers for inline uniform fields. */
+    /** @brief Build bind groups for every nonempty argument set, creating GPU buffers for inline uniform fields. */
     [[nodiscard]] std::expected<std::vector<Group>, ShaderArgBuildError> build(const wgpu::Device& device) const;
     /** @brief Build bind groups for every active set using `upload_fn(BindingId, span<const byte>)` to place inline
      * uniform bytes into caller-managed buffers. */
@@ -599,9 +600,12 @@ EPIX_EXPORT class EPIX_API ShaderArguments {
     }
 
    private:
-    struct ActiveBinding {
+    struct BindingSlot {
         shader::BindingId id{};
-        std::uint32_t slot = 0;
+        std::optional<std::uint32_t> reflection_slot;
+        shader::BindingCategory category = shader::BindingCategory::Unsupported;
+        wgpu::TextureViewDimension view_dimension = wgpu::TextureViewDimension::eUndefined;
+        std::size_t min_uniform_size = 0;
     };
     struct UniformStaging {
         std::vector<std::byte> bytes;
@@ -617,14 +621,14 @@ EPIX_EXPORT class EPIX_API ShaderArguments {
                     std::optional<std::uint32_t> target_set,
                     std::vector<wgpu::BindGroupLayout> layouts,
                     FallbackPipeline fallback_pipeline,
-                    std::vector<ActiveBinding> active,
+                    std::vector<BindingSlot> slots,
                     std::array<std::uint32_t, 3> workgroup) noexcept
         : interface_(std::move(interface)),
           target_set_(target_set),
           layouts_(std::move(layouts)),
           fallback_pipeline_(std::move(fallback_pipeline)),
-          active_(std::move(active)),
-          values_(active_.size()),
+          slots_(std::move(slots)),
+          values_(slots_.size()),
           workgroup_(workgroup) {}
 
     template <typename UploadFn>
@@ -648,12 +652,13 @@ EPIX_EXPORT class EPIX_API ShaderArguments {
         std::optional<std::uint32_t> target_set,
         std::vector<wgpu::BindGroupLayout> layouts,
         FallbackPipeline fallback_pipeline,
-        std::span<const shader::EntryPointId> entries);
+        std::span<const shader::EntryPointId> entries,
+        std::span<const std::optional<BindGroupLayoutDescriptor>> layout_overrides = {});
 
-    [[nodiscard]] std::expected<std::size_t, ShaderArgLookupError> lookup_active(Binding b) const noexcept;
-    [[nodiscard]] shader::BindingView info(std::size_t active_idx) const noexcept;
+    [[nodiscard]] std::expected<std::size_t, ShaderArgLookupError> lookup_slot(Binding b) const noexcept;
+    [[nodiscard]] std::optional<shader::BindingView> reflection(const BindingSlot& slot) const noexcept;
     [[nodiscard]] wgpu::BindGroupLayout layout_for_set(std::uint32_t set) const noexcept;
-    [[nodiscard]] std::expected<UniformWriter, ShaderArgumentError> prepare_uniform_staging(std::size_t active_idx);
+    [[nodiscard]] std::expected<UniformWriter, ShaderArgumentError> prepare_uniform_staging(std::size_t index);
     [[nodiscard]] std::expected<void, ShaderArgumentError> assign_resource(Binding b,
                                                                            bool non_null,
                                                                            ResourceBindError::ExpectedCategory expected,
@@ -679,7 +684,7 @@ EPIX_EXPORT class EPIX_API ShaderArguments {
     std::optional<std::uint32_t> target_set_;
     std::vector<wgpu::BindGroupLayout> layouts_;
     FallbackPipeline fallback_pipeline_;
-    std::vector<ActiveBinding> active_;
+    std::vector<BindingSlot> slots_;
     std::vector<Value> values_;
     std::array<std::uint32_t, 3> workgroup_{};
 };
