@@ -38,6 +38,10 @@ include(cmake/utils.cmake)
 # added below, and with CMP0077 (NEW at this project's 3.30 minimum) it also stops that
 # `option()` from caching ON.
 set(BUILD_SHARED_LIBS OFF)
+if (EPIX_ENABLE_SHARED AND UNIX)
+  # Vendored static libraries are linked into the engine's shared library.
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif ()
 include(cmake/libs.cmake)
 
 set(CMAKE_CXX_SCAN_FOR_MODULES ${EPIX_CXX_MODULE})
