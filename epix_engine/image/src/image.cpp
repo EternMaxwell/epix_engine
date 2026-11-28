@@ -832,7 +832,8 @@ Image Image::new_target_texture(std::uint32_t width,
     Image image{{width, height, 1}, wgpu::TextureDimension::e2D, format,
                 static_cast<assets::RenderAssetUsages>(assets::MAIN_WORLD | assets::RENDER_WORLD)};
     image.texture_descriptor.usage = static_cast<wgpu::TextureUsage>(
-        wgpu::TextureUsage::eTextureBinding | wgpu::TextureUsage::eCopyDst | wgpu::TextureUsage::eRenderAttachment);
+        wgpu::TextureUsage::eTextureBinding | wgpu::TextureUsage::eCopySrc | wgpu::TextureUsage::eCopyDst |
+        wgpu::TextureUsage::eRenderAttachment);
     if (view_format) {
         image.texture_descriptor.setViewFormats(srgb_view_formats(format));
         image.texture_view_descriptor = wgpu::TextureViewDescriptor{}.setFormat(*view_format);

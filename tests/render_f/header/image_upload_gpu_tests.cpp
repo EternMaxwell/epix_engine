@@ -168,6 +168,21 @@ TEST_F(ImageUploadGpu, ResizeWithNoDataCopiesThePreviousTexture) {
     EXPECT_EQ(read(resized->texture, 0, 0, {2, 2, 1}, 8, 2), data);
 }
 
+TEST_F(ImageUploadGpu, DefaultTargetTexturePreservesContentsOnResize) {
+    auto asset = image::Image::new_target_texture(2, 2, wgpu::TextureFormat::eRGBA8Unorm);
+    const auto data = upload_payload(16);
+    asset.set_data(data);
+    auto original = prepare(asset);
+    ASSERT_TRUE(original);
+
+    asset.set_data(std::nullopt);
+    asset.resize({3, 3, 1});
+    auto resized = prepare(asset, &*original);
+    ASSERT_TRUE(resized);
+    EXPECT_EQ(resized->size_2d(), glm::uvec2(3, 3));
+    EXPECT_EQ(read(resized->texture, 0, 0, {2, 2, 1}, 8, 2), data);
+}
+
 TEST_F(ImageUploadGpu, ExactAndTrailingDataUploadTheSameDeclaredTexels) {
     for (const auto count : {16u, 20u}) {
         auto asset = image::Image::create2d(2, 2, wgpu::TextureFormat::eRGBA8Unorm);

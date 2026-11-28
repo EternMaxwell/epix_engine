@@ -105,7 +105,8 @@ TEST(ImageConstructors, TargetTextureHasExactUsageAndZeroPayload) {
     EXPECT_EQ(image.texture_descriptor.mipLevelCount, 1u);
     EXPECT_EQ(image.texture_descriptor.sampleCount, 1u);
     EXPECT_EQ(image.texture_descriptor.usage, static_cast<wgpu::TextureUsage>(
-        wgpu::TextureUsage::eTextureBinding|wgpu::TextureUsage::eCopyDst|wgpu::TextureUsage::eRenderAttachment));
+        wgpu::TextureUsage::eTextureBinding|wgpu::TextureUsage::eCopySrc|wgpu::TextureUsage::eCopyDst|
+        wgpu::TextureUsage::eRenderAttachment));
     EXPECT_EQ(image.usage(), default_asset_usage);
     EXPECT_TRUE(image.sampler().is_default());
     EXPECT_EQ(image.data_order, epix::image::TextureDataOrder::LayerMajor);
