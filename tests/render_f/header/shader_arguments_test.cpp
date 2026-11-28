@@ -18,7 +18,6 @@
 #include <expected>
 #include <memory>
 #include <optional>
-#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -80,14 +79,7 @@ app::App make_gpu_app() {
 }
 
 TEST(shader_arguments_test, multi_set_render_pipeline_and_inplace_uniform_writer_gpu) {
-    std::optional<app::App> app_opt;
-    try {
-        app_opt.emplace(make_gpu_app());
-    } catch (const std::runtime_error& e) {
-        if (std::string_view(e.what()) != "Failed to request WebGPU adapter") throw;
-        GTEST_SKIP() << e.what();
-    }
-    auto& app = *app_opt;
+    auto app = make_gpu_app();
 
     auto shader_handle = app.resource_mut<assets::Assets<shader::Shader>>().add(shader::Shader::from_slang(R"slang(
 struct ViewParams {
@@ -348,14 +340,7 @@ float4 fs_main() : SV_Target0 {
 }
 
 TEST(shader_arguments_test, uniform_writer_arrays_matrices_and_error_tree) {
-    std::optional<app::App> app_opt;
-    try {
-        app_opt.emplace(make_gpu_app());
-    } catch (const std::runtime_error& e) {
-        if (std::string_view(e.what()) != "Failed to request WebGPU adapter") throw;
-        GTEST_SKIP() << e.what();
-    }
-    auto& app = *app_opt;
+    auto app = make_gpu_app();
 
     auto& shaders = app.resource_mut<assets::Assets<shader::Shader>>();
     auto h1       = shaders.add(shader::Shader::from_slang(R"slang(

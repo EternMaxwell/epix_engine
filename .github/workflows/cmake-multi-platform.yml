@@ -20,9 +20,11 @@ jobs:
           - os: windows-latest
             c_compiler: cl.exe
             cpp_compiler: cl.exe
+            test_command: ctest
           - os: ubuntu-latest
             c_compiler: clang-23
             cpp_compiler: clang++-23
+            test_command: xvfb-run -a env SDL_VIDEO_DRIVER=x11 ctest
 
     steps:
     - uses: actions/checkout@v4
@@ -42,7 +44,7 @@ jobs:
         sudo apt-get install -y clang-23
         sudo update-alternatives --install /usr/bin/clang-scan-deps clang-scan-deps /usr/bin/clang-scan-deps-23 100
 
-    - name: Install Linux dependencies (SDL3/Wayland/X11/UDev)
+    - name: Install Linux dependencies (SDL3, software Vulkan, and Xvfb)
       if: runner.os == 'Linux'
       run: |
         sudo apt-get update
@@ -59,7 +61,9 @@ jobs:
           libxss-dev \
           libxtst-dev \
           libgl-dev \
-          libudev-dev
+          libudev-dev \
+          mesa-vulkan-drivers \
+          xvfb
 
     - name: Upgrade CMake (Linux)
       if: runner.os == 'Linux'
@@ -91,8 +95,8 @@ jobs:
 
     - name: Test
       id: tests
-      run: ctest --test-dir build --output-on-failure --no-tests=error
+      run: ${{ matrix.test_command }} --test-dir build --output-on-failure --no-tests=error
 
     - name: Rerun failed tests with verbose output
       if: failure() && steps.tests.outcome == 'failure'
-      run: ctest --test-dir build --rerun-failed --verbose --output-on-failure
+      run: ${{ matrix.test_command }} --test-dir build --rerun-failed --verbose --output-on-failure

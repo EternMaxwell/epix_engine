@@ -32,9 +32,9 @@ class ImageUploadGpu : public ::testing::Test {
 
     void SetUp() override {
         instance = wgpu::createInstance();
-        if (!instance) GTEST_SKIP() << "WebGPU instance is unavailable";
+        ASSERT_TRUE(instance) << "WebGPU instance is unavailable";
         adapter = instance.requestAdapter(wgpu::RequestAdapterOptions{});
-        if (!adapter) GTEST_SKIP() << "WebGPU adapter is unavailable";
+        ASSERT_TRUE(adapter) << "WebGPU adapter is unavailable";
         supports_bc = adapter.hasFeature(wgpu::FeatureName::eTextureCompressionBC);
         auto desc   = wgpu::DeviceDescriptor{};
         const std::array features{wgpu::FeatureName::eTextureCompressionBC};

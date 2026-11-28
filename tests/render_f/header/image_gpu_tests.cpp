@@ -9,8 +9,6 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
-#include <stdexcept>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -39,19 +37,19 @@ struct ReadbackRequest {
 };
 
 // Creates a device and publishes the resources needed by GpuImage preparation.
-bool initialize_image_test_app(epix::app::App& app) {
+void initialize_image_test_app(epix::app::App& app) {
     wgpu::Instance instance = wgpu::createInstance();
-    if (!instance) return false;
+    ASSERT_TRUE(instance) << "WebGPU instance is unavailable";
     auto adapter = instance.requestAdapter(wgpu::RequestAdapterOptions{});
-    if (!adapter) return false;
+    ASSERT_TRUE(adapter) << "WebGPU adapter is unavailable";
     wgpu::Device device = adapter.requestDevice(wgpu::DeviceDescriptor{});
-    if (!device) return false;
+    ASSERT_TRUE(device) << "WebGPU device is unavailable";
     wgpu::Queue queue = device.getQueue();
-    if (!queue) return false;
+    ASSERT_TRUE(queue) << "WebGPU queue is unavailable";
     wgpu::SamplerDescriptor sampler_descriptor;
     sampler_descriptor.setLabel("image_gpu_tests sampler");
     wgpu::Sampler sampler = device.createSampler(sampler_descriptor);
-    if (!sampler) return false;
+    ASSERT_TRUE(sampler) << "Failed to create test sampler";
 
     epix::ecs::World& world = app.world_mut();
     world.insert_resource(instance.clone());
@@ -59,7 +57,6 @@ bool initialize_image_test_app(epix::app::App& app) {
     world.insert_resource(device.clone());
     world.insert_resource(queue.clone());
     world.insert_resource(render::DefaultImageSampler{.sampler = sampler});
-    return true;
 }
 
 bool has_usage(wgpu::TextureUsage usage, wgpu::TextureUsage bit) noexcept {
@@ -177,13 +174,8 @@ TEST(TexturePlugin, PreparesImageAssetsBeforeRenderWork) {
     namespace assets = epix::assets;
     epix::task::IoTaskPool::get_or_init(epix::task::TaskPoolBuilder{}.num_threads(4).build());
     auto app = epix::app::App::create();
-    try {
-        app.add_plugins(epix::time::TimePlugin{}, assets::AssetPlugin{}, image::ImagePlugin::default_nearest(),
-                        render::RenderPlugin{.camera_views = false});
-    } catch (const std::runtime_error& error) {
-        if (std::string_view(error.what()) != "Failed to request WebGPU adapter") throw;
-        GTEST_SKIP() << "WebGPU adapter is unavailable";
-    }
+    app.add_plugins(epix::time::TimePlugin{}, assets::AssetPlugin{}, image::ImagePlugin::default_nearest(),
+                    render::RenderPlugin{.camera_views = false});
     auto& target = app.sub_app_mut(render::Render);
     ASSERT_TRUE(target.world().get_resource<render::RenderAssets<texture::GpuImage>>());
     ASSERT_TRUE(target.world().get_resource<render::render_resource::TextureCache>());
@@ -236,9 +228,7 @@ TEST(GpuImage, AspectRatioRejectsZeroDimensions) {
 
 TEST(GpuImageAsset, FallbackImagesMatchBevyDefaults) {
     epix::app::App app = epix::app::App::create();
-    if (!initialize_image_test_app(app)) {
-        GTEST_SKIP() << "WebGPU device is unavailable";
-    }
+    ASSERT_NO_FATAL_FAILURE(initialize_image_test_app(app));
 
     const wgpu::TextureFormat expected_format = epix::image::epix_default<wgpu::TextureFormat>();
     texture::FallbackImage fallback         = texture::FallbackImage::from_world(app.world_mut());
@@ -327,9 +317,7 @@ TEST(GpuImageAsset, FallbackImagesMatchBevyDefaults) {
 
 TEST(GpuImageAsset, PrepareAssetUsesTheDefaultViewDescriptorWhenNoneIsGiven) {
     epix::app::App app = epix::app::App::create();
-    if (!initialize_image_test_app(app)) {
-        GTEST_SKIP() << "WebGPU device is unavailable";
-    }
+    ASSERT_NO_FATAL_FAILURE(initialize_image_test_app(app));
 
     PrepareState state;
     state.pending = make_two_layer_two_mip_image(image::TextureDataOrder::LayerMajor);
@@ -349,9 +337,7 @@ TEST(GpuImageAsset, PrepareAssetUsesTheDefaultViewDescriptorWhenNoneIsGiven) {
 
 TEST(GpuImageAsset, PrepareAssetHonoursAnExplicitViewDescriptor) {
     epix::app::App app = epix::app::App::create();
-    if (!initialize_image_test_app(app)) {
-        GTEST_SKIP() << "WebGPU device is unavailable";
-    }
+    ASSERT_NO_FATAL_FAILURE(initialize_image_test_app(app));
 
     PrepareState state;
     state.pending = make_two_layer_two_mip_image(image::TextureDataOrder::LayerMajor);
@@ -378,9 +364,7 @@ class GpuImageDataOrder : public ::testing::TestWithParam<image::TextureDataOrde
 
 TEST_P(GpuImageDataOrder, PrepareAssetUploadsEveryMipAndLayerInDataOrder) {
     epix::app::App app = epix::app::App::create();
-    if (!initialize_image_test_app(app)) {
-        GTEST_SKIP() << "WebGPU device is unavailable";
-    }
+    ASSERT_NO_FATAL_FAILURE(initialize_image_test_app(app));
 
     const image::TextureDataOrder order = GetParam();
     PrepareState state;

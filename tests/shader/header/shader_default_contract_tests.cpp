@@ -957,7 +957,7 @@ TEST(ShaderCacheNative, ReturnedModuleIsARetainedHandleAndReflectionIsOptional) 
     const auto instance = wgpu::createInstance();
     ASSERT_TRUE(instance);
     const auto adapter = instance.requestAdapter(wgpu::RequestAdapterOptions{});
-    if (!adapter) GTEST_SKIP() << "No native WebGPU adapter";
+    ASSERT_TRUE(adapter) << "No native WebGPU adapter";
     const auto device = adapter.requestDevice(wgpu::DeviceDescriptor{});
     ASSERT_TRUE(device);
 
@@ -1013,7 +1013,7 @@ TEST(ShaderCacheNative, QualifiedEntriesWithTheSameShortNameDispatchIndependentl
     const auto instance = wgpu::createInstance();
     ASSERT_TRUE(instance);
     const auto adapter = instance.requestAdapter(wgpu::RequestAdapterOptions{});
-    if (!adapter) GTEST_SKIP() << "No native WebGPU adapter";
+    ASSERT_TRUE(adapter) << "No native WebGPU adapter";
     const auto device = adapter.requestDevice(wgpu::DeviceDescriptor{});
     ASSERT_TRUE(device);
     const auto queue = device.getQueue();

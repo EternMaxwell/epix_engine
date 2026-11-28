@@ -411,19 +411,12 @@ TEST(render_unit, pipeline_descriptors_and_specializers_and_schedule) {
     cd2.set_entry_point("other");
     EXPECT_NE(cd1, cd2);
 
-    std::optional<app::App> app_opt;
-    try {
-        task::IoTaskPool::get_or_init(task::TaskPoolBuilder{}.num_threads(4).build());
-        auto app = app::App::create();
-        app.add_events<window::WindowClosed>();
-        app.add_plugins(assets::AssetPlugin{}, RenderPlugin{.synchronous_pipeline_compilation = true});
-        app_opt.emplace(std::move(app));
-    } catch (const std::runtime_error& e) {
-        if (std::string_view(e.what()) != "Failed to request WebGPU adapter") throw;
-        GTEST_SKIP() << e.what();
-    }
+    task::IoTaskPool::get_or_init(task::TaskPoolBuilder{}.num_threads(4).build());
+    auto app = app::App::create();
+    app.add_events<window::WindowClosed>();
+    app.add_plugins(assets::AssetPlugin{}, RenderPlugin{.synchronous_pipeline_compilation = true});
 
-    auto& server = app_opt->sub_app_mut(Render).world_mut().resource_mut<PipelineServer>();
+    auto& server = app.sub_app_mut(Render).world_mut().resource_mut<PipelineServer>();
 
     Variants<RenderPipeline, TestRenderSpecializer> rvar(TestRenderSpecializer{}, rd1);
     const auto r_k0 = rvar.specialize(server, {0});
@@ -475,7 +468,7 @@ TEST(render_unit, pipeline_descriptors_and_specializers_and_schedule) {
     server.block_on_compute_pipeline(CachedComputePipelineId{99999});
 
     // Direct BindGroupLayoutCache + LayoutCache with push constants + move-assign no-device PipelineServer
-    const auto& dev = app_opt->sub_app_mut(Render).world().resource<wgpu::Device>();
+    const auto& dev = app.sub_app_mut(Render).world().resource<wgpu::Device>();
     BindGroupLayoutCache bgl_cache;
     auto native_bgl0 = bgl_cache.get(dev, bgl0);
     EXPECT_EQ(bgl_cache.get(dev, bgl0).id(), native_bgl0.id());
@@ -504,18 +497,10 @@ TEST(render_unit, pipeline_descriptors_and_specializers_and_schedule) {
 }
 
 TEST(render_unit, native_pipeline_with_sparse_layouts_and_push_constants_and_reflection_variants) {
-    std::optional<app::App> app_opt;
-    try {
-        task::IoTaskPool::get_or_init(task::TaskPoolBuilder{}.num_threads(4).build());
-        auto app = app::App::create();
-        app.add_events<window::WindowClosed>();
-        app.add_plugins(time::TimePlugin{}, assets::AssetPlugin{}, RenderPlugin{.synchronous_pipeline_compilation = true});
-        app_opt.emplace(std::move(app));
-    } catch (const std::runtime_error& e) {
-        if (std::string_view(e.what()) != "Failed to request WebGPU adapter") throw;
-        GTEST_SKIP() << e.what();
-    }
-    auto& app = *app_opt;
+    task::IoTaskPool::get_or_init(task::TaskPoolBuilder{}.num_threads(4).build());
+    auto app = app::App::create();
+    app.add_events<window::WindowClosed>();
+    app.add_plugins(time::TimePlugin{}, assets::AssetPlugin{}, RenderPlugin{.synchronous_pipeline_compilation = true});
 
     auto wgsl_native = app.resource_mut<assets::Assets<shader::Shader>>().add(shader::Shader::from_wgsl(R"wgsl(
 @group(1) @binding(0) var<storage, read_write> out_buf : array<u32>;

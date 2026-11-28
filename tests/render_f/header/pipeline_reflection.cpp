@@ -13,7 +13,6 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -55,14 +54,7 @@ bool pump_until(app::App& app, WaitFn&& done) {
 }
 
 TEST(pipeline_reflection, async_reload_keeps_old_pipeline_layout) {
-    std::optional<app::App> app_opt;
-    try {
-        app_opt.emplace(make_render_test_app(false));
-    } catch (const std::runtime_error& e) {
-        if (std::string_view(e.what()) != "Failed to request WebGPU adapter") throw;
-        GTEST_SKIP() << e.what();
-    }
-    auto& app          = *app_opt;
+    auto app = make_render_test_app(false);
     using Shaders      = assets::Assets<shader::Shader>;
     auto handle        = app.resource_mut<Shaders>().add(compute_shader(2, "old_output", 0));
     auto& render_app   = app.sub_app_mut(Render);
@@ -129,14 +121,7 @@ TEST(pipeline_reflection, async_reload_keeps_old_pipeline_layout) {
 }
 
 TEST(pipeline_reflection, qualified_render_entries_and_stage_visibility_isolation) {
-    std::optional<app::App> app_opt;
-    try {
-        app_opt.emplace(make_render_test_app(true));
-    } catch (const std::runtime_error& e) {
-        if (std::string_view(e.what()) != "Failed to request WebGPU adapter") throw;
-        GTEST_SKIP() << e.what();
-    }
-    auto& app = *app_opt;
+    auto app = make_render_test_app(true);
 
     auto handle = app.resource_mut<assets::Assets<shader::Shader>>().add(shader::Shader::from_slang(R"slang(
 struct Parameters { float4 value; }
@@ -206,14 +191,7 @@ namespace Surface {
 }
 
 TEST(pipeline_reflection, reflected_dedup_sparse_sets_and_per_set_override) {
-    std::optional<app::App> app_opt;
-    try {
-        app_opt.emplace(make_render_test_app(false));
-    } catch (const std::runtime_error& e) {
-        if (std::string_view(e.what()) != "Failed to request WebGPU adapter") throw;
-        GTEST_SKIP() << e.what();
-    }
-    auto& app = *app_opt;
+    auto app = make_render_test_app(false);
     app.update();
 
     auto& shaders   = app.resource_mut<assets::Assets<shader::Shader>>();
@@ -415,14 +393,7 @@ float4 fs_shared() : SV_Target0 { return shared_params.color; }
 }
 
 TEST(pipeline_reflection, schedule_processes_queued_pipeline_before_encode) {
-    std::optional<app::App> app_opt;
-    try {
-        app_opt.emplace(make_render_test_app(true));
-    } catch (const std::runtime_error& e) {
-        if (std::string_view(e.what()) != "Failed to request WebGPU adapter") throw;
-        GTEST_SKIP() << e.what();
-    }
-    auto& app = *app_opt;
+    auto app = make_render_test_app(true);
     auto handle = app.resource_mut<assets::Assets<shader::Shader>>().add(compute_shader(1, "out_buf", 0));
 
     std::optional<CachedComputePipelineId> pipeline_id;
@@ -453,13 +424,7 @@ TEST(pipeline_reflection, schedule_processes_queued_pipeline_before_encode) {
 }
 
 TEST(pipeline_reflection, shader_arguments_mix_reflection_and_manual_layout_on_gpu) {
-    std::optional<app::App> app_opt;
-    try {
-        app_opt.emplace(make_render_test_app(true));
-    } catch (const std::runtime_error& e) {
-        if (std::string_view(e.what()) != "Failed to request WebGPU adapter") throw;
-        GTEST_SKIP() << e.what();
-    }
+    std::optional app_opt{make_render_test_app(true)};
     auto& app = *app_opt;
 
     auto handle = app.resource_mut<assets::Assets<shader::Shader>>().add(shader::Shader::from_slang(R"slang(

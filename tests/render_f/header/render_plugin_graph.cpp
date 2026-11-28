@@ -71,16 +71,11 @@ struct TwoFrames final : app::AppRunner {
     void exit(app::App& main) override { main.run_schedules(app::PreExit, app::Exit, app::PostExit); }
 };
 
-std::optional<app::App> make_render_test_app(bool synchronous, bool camera_views = true) {
+app::App make_render_test_app(bool synchronous, bool camera_views = true) {
     task::IoTaskPool::get_or_init(task::TaskPoolBuilder{}.num_threads(4).build());
     auto app = app::App::create();
-    try {
-        app.add_plugins(time::TimePlugin{}, assets::AssetPlugin{},
-                        RenderPlugin{.synchronous_pipeline_compilation = synchronous, .camera_views = camera_views});
-    } catch (const std::runtime_error& e) {
-        if (std::string_view(e.what()) != "Failed to request WebGPU adapter") throw;
-        return std::nullopt;
-    }
+    app.add_plugins(time::TimePlugin{}, assets::AssetPlugin{},
+                    RenderPlugin{.synchronous_pipeline_compilation = synchronous, .camera_views = camera_views});
     return app;
 }
 
@@ -225,9 +220,7 @@ TEST(render_plugin_graph, b01_encode_runs_retained_root_without_camera_integrati
     unsigned graph_add_events    = 0;
     unsigned graph_remove_events = 0;
 
-    auto app_opt = make_render_test_app(false, false);
-    if (!app_opt) GTEST_SKIP() << "Failed to request WebGPU adapter";
-    auto& main = *app_opt;
+    auto main = make_render_test_app(false, false);
 
     auto& render_app = main.sub_app_mut(Render);
     const auto camera = main.world_mut().spawn(epix::camera::Camera{}, transform::GlobalTransform{}).id();
@@ -276,8 +269,7 @@ TEST(render_plugin_graph, b01_encode_runs_retained_root_without_camera_integrati
 
 TEST(texture_cache, loans_are_exclusive_per_frame_and_idle_entries_expire) {
     auto main = make_render_test_app(false, false);
-    if (!main) GTEST_SKIP() << "Failed to request WebGPU adapter";
-    auto& app = main->sub_app_mut(Render);
+    auto& app = main.sub_app_mut(Render);
     using render_resource::CachedTexture;
     using render_resource::TextureCache;
 
@@ -333,8 +325,7 @@ TEST(texture_cache, loans_are_exclusive_per_frame_and_idle_entries_expire) {
 
 TEST(texture_cache, descriptor_variants_reuse_only_matching_texture_and_view) {
     auto main = make_render_test_app(false, false);
-    if (!main) GTEST_SKIP() << "Failed to request WebGPU adapter";
-    auto& app = main->sub_app_mut(Render);
+    auto& app = main.sub_app_mut(Render);
     using render_resource::CachedTexture;
     using render_resource::TextureCache;
     using Format = wgpu::TextureFormat;
@@ -434,8 +425,7 @@ TEST(texture_cache, parallel_graph_nodes_borrow_distinct_textures_and_reuse_them
     };
 
     auto main = make_render_test_app(false, false);
-    if (!main) GTEST_SKIP() << "Failed to request WebGPU adapter";
-    auto& app       = main->sub_app_mut(Render);
+    auto& app       = main.sub_app_mut(Render);
     auto descriptor = wgpu::TextureDescriptor{}
                           .setSize({8, 8, 1})
                           .setFormat(wgpu::TextureFormat::eRGBA8Unorm)
@@ -481,9 +471,7 @@ TEST(render_plugin_graph, queue_prepare_encode_apply_commands_and_publish_pipeli
     OrderingProbeState state;
     unsigned render_frame = 0;
 
-    auto app_opt = make_render_test_app(true);
-    if (!app_opt) GTEST_SKIP() << "Failed to request WebGPU adapter";
-    auto& main = *app_opt;
+    auto main = make_render_test_app(true);
 
     const auto shader_handle = main.resource_mut<assets::Assets<shader::Shader>>().add(simple_compute_shader());
 
@@ -571,9 +559,7 @@ TEST(render_plugin_graph, queue_prepare_encode_apply_commands_and_publish_pipeli
 TEST(render_plugin_graph, node_error_and_runner_cycle_run_cleanup_and_recover_next_frame) {
     FailureControlState state;
 
-    auto app_opt = make_render_test_app(false);
-    if (!app_opt) GTEST_SKIP() << "Failed to request WebGPU adapter";
-    auto& main       = *app_opt;
+    auto main = make_render_test_app(false);
     auto& render_app = main.sub_app_mut(Render);
 
     {
@@ -642,9 +628,7 @@ TEST(render_plugin_graph, cpp_exception_from_node_leaves_the_root_installed_and_
     std::array<CounterState, 2> transient;
     unsigned frame = 0;
 
-    auto app_opt = make_render_test_app(false);
-    if (!app_opt) GTEST_SKIP() << "Failed to request WebGPU adapter";
-    auto& main       = *app_opt;
+    auto main = make_render_test_app(false);
     auto& render_app = main.sub_app_mut(Render);
 
     {
@@ -712,8 +696,7 @@ TEST(render_plugin_graph, prepare_refreshes_manual_query_in_an_unvisited_subgrap
     ecs::Entity entity{};
     unsigned frame = 0;
     auto app = make_render_test_app(false);
-    if (!app) GTEST_SKIP() << "Failed to request WebGPU adapter";
-    auto& render_app = app->sub_app_mut(Render);
+    auto& render_app = app.sub_app_mut(Render);
     auto& world = render_app.world_mut();
     auto child = world.resource_mut<fg::FrameGraph>().add_sub_graph(TestGraph::View);
     ASSERT_TRUE(child);
@@ -730,8 +713,8 @@ TEST(render_plugin_graph, prepare_refreshes_manual_query_in_an_unvisited_subgrap
                            }).in_set(RenderSystems::Encode));
 
     for (unsigned i = 0; i < 2; ++i) {
-        app->update();
-        render_app.extract(*app);
+        app.update();
+        render_app.extract(app);
         ASSERT_TRUE(render_app.run_schedule(Render));
     }
     EXPECT_EQ(observed, 42u);
@@ -793,8 +776,7 @@ TEST(render_plugin_graph, prepares_a_shared_drawer_once_per_frame_for_both_phase
     Trace trace;
     Trace unused;
     auto main = make_render_test_app(false, false);
-    if (!main) GTEST_SKIP() << "Failed to request WebGPU adapter";
-    auto& target = main->sub_app_mut(Render);
+    auto& target = main.sub_app_mut(Render);
     target.add_plugins(RenderPhasePlugin<Color>{}, RenderPhasePlugin<Depth>{});
     auto& world = target.world_mut();
     const auto left  = world.spawn(RetainedRenderEntity{}, RenderPhase<Color>{}, RenderPhase<Depth>{}).id();
@@ -837,8 +819,8 @@ TEST(render_plugin_graph, prepares_a_shared_drawer_once_per_frame_for_both_phase
                            }).in_set(RenderSystems::Encode));
 
     for (const int i : {1, 2}) {
-        main->update();
-        target.extract(*main);
+        main.update();
+        target.extract(main);
         ASSERT_TRUE(target.run_schedule(Render));
         EXPECT_EQ(trace.prepares, i);
         EXPECT_EQ(unused.prepares, i);
@@ -926,8 +908,7 @@ TEST(render_plugin_graph, phase_ranges_can_sample_a_snapshot_taken_between_passe
     };
 
     auto main = make_render_test_app(true, false);
-    if (!main) GTEST_SKIP() << "Failed to request WebGPU adapter";
-    auto& target = main->sub_app_mut(Render);
+    auto& target = main.sub_app_mut(Render);
     target.add_plugins(RenderPhasePlugin<SceneColor>{});
     auto& world           = target.world_mut();
     const auto& device    = world.resource<wgpu::Device>();
@@ -956,7 +937,7 @@ float4 from_snapshot() : SV_Target0 {
     return float4(0, snapshot.Load(int3(0, 0, 0)).r, 0, 1);
 }
 )slang";
-    const auto shader            = main->resource_mut<assets::Assets<shader::Shader>>().add(
+    const auto shader            = main.resource_mut<assets::Assets<shader::Shader>>().add(
         shader::Shader::from_slang(shader_source, "phase_snapshot.slang"));
     const auto& server = world.resource<PipelineServer>();
     const auto queue   = [&](const char* entry) {
@@ -1010,8 +991,8 @@ float4 from_snapshot() : SV_Target0 {
                                    ASSERT_FALSE(commands.empty());
                                    world.resource<wgpu::Queue>().submit(commands);
                                }).in_set(RenderSystems::Encode));
-    main->update();
-    target.extract(*main);
+    main.update();
+    target.extract(main);
     ASSERT_TRUE(target.run_schedule(Render));
 
     EXPECT_EQ(trace.first_pass_end, 1u);
@@ -1125,8 +1106,7 @@ TEST(render_plugin_graph, consumer_copies_and_samples_textures_from_graph_slots)
     };
 
     auto main = make_render_test_app(true, false);
-    if (!main) GTEST_SKIP() << "Failed to request WebGPU adapter";
-    auto& target       = main->sub_app_mut(Render);
+    auto& target       = main.sub_app_mut(Render);
     const auto& device = target.world().resource<wgpu::Device>();
     const auto output  = device.createBuffer(
         wgpu::BufferDescriptor{}.setSize(4).setUsage(wgpu::BufferUsage::eStorage | wgpu::BufferUsage::eCopySrc));
@@ -1134,7 +1114,7 @@ TEST(render_plugin_graph, consumer_copies_and_samples_textures_from_graph_slots)
         wgpu::BufferDescriptor{}.setSize(4).setUsage(wgpu::BufferUsage::eCopyDst | wgpu::BufferUsage::eMapRead));
     const auto sampler = device.createSampler(wgpu::SamplerDescriptor{});
     const auto shader =
-        main->resource_mut<assets::Assets<shader::Shader>>().add(shader::Shader::from_slang(R"slang(
+        main.resource_mut<assets::Assets<shader::Shader>>().add(shader::Shader::from_slang(R"slang(
 [[vk::binding(0, 0)]] Texture2D<float4> source_color;
 [[vk::binding(1, 0)]] SamplerState source_sampler;
 [[vk::binding(2, 0)]] RWStructuredBuffer<uint> result;
@@ -1159,8 +1139,8 @@ void sample_color() {
     ASSERT_TRUE(root.add_node<Copy>(Pass::Copy));
     ASSERT_TRUE(root.add_node<Produce>(Pass::Produce));
     // Slot requests are the only dependencies; the test uses the built-in Encode and submit.
-    main->update();
-    target.extract(*main);
+    main.update();
+    target.extract(main);
     ASSERT_TRUE(target.run_schedule(Render));
 
     std::optional<wgpu::MapAsyncStatus> status;
@@ -1271,9 +1251,8 @@ TEST(render_plugin_graph, headless_compute_passes_storage_outputs_through_graph_
     };
 
     auto main = make_render_test_app(true, false);
-    if (!main) GTEST_SKIP() << "Failed to request WebGPU adapter";
-    auto& target = main->sub_app_mut(Render);
-    auto& shaders = main->resource_mut<assets::Assets<shader::Shader>>();
+    auto& target = main.sub_app_mut(Render);
+    auto& shaders = main.resource_mut<assets::Assets<shader::Shader>>();
     const auto buffer_shader = shaders.add(simple_compute_shader());
     const auto texture_shader = shaders.add(shader::Shader::from_slang(R"slang(
 [[vk::binding(0, 0)]] StructuredBuffer<uint> values;
@@ -1302,8 +1281,8 @@ void write_pixel() { image.Store(uint2(0, 0), values[0] * 3u + 4u); }
     ASSERT_TRUE(root.add_node<CopyResult>(Pass::CopyResult, readback));
     ASSERT_TRUE(root.add_node<WriteTexture>(Pass::WriteTexture, write_texture));
     ASSERT_TRUE(root.add_node<WriteBuffer>(Pass::WriteBuffer, write_buffer));
-    main->update();
-    target.extract(*main);
+    main.update();
+    target.extract(main);
     ASSERT_TRUE(target.run_schedule(Render));
 
     std::optional<wgpu::MapAsyncStatus> status;
@@ -1325,8 +1304,7 @@ TEST(render_plugin_graph, cleanup_retires_transient_nodes_and_preserves_retained
     std::array<FailureControlState, 2> retained;
     std::array<CounterState, 2> transient;
     auto app = make_render_test_app(false);
-    if (!app) GTEST_SKIP() << "Failed to request WebGPU adapter";
-    auto& render_app = app->sub_app_mut(Render);
+    auto& render_app = app.sub_app_mut(Render);
     auto& root = render_app.world_mut().resource_mut<fg::FrameGraph>();
     auto child = root.add_sub_graph(TestGraph::View);
     ASSERT_TRUE(child);
@@ -1347,8 +1325,8 @@ TEST(render_plugin_graph, cleanup_retires_transient_nodes_and_preserves_retained
                            }).in_set(RenderSystems::Encode));
 
     const auto step = [&] {
-        app->update();
-        render_app.extract(*app);
+        app.update();
+        render_app.extract(app);
         ASSERT_TRUE(render_app.run_schedule(Render));
     };
     step();
@@ -1376,9 +1354,7 @@ TEST(render_plugin_graph, cleanup_retires_transient_nodes_and_preserves_retained
 TEST(render_plugin_graph, cleanup_keeps_subsystem_components_on_retained_entities) {
     using namespace ecs;
     using extract::SyncToWorld;
-    auto app_opt = make_render_test_app(false);
-    if (!app_opt) GTEST_SKIP() << "Failed to request WebGPU adapter";
-    auto& main   = *app_opt;
+    auto main = make_render_test_app(false);
     auto& target = main.sub_app_mut(Render);
     auto& world  = target.world_mut();
     target.add_plugins(extract::ExtractComponentPlugin<ExtractedProbe>{});
@@ -1467,9 +1443,7 @@ TEST(render_plugin_graph, cleanup_keeps_subsystem_components_on_retained_entitie
 
 TEST(render_plugin_graph, frame_cleanup_detaches_children_and_drains_hook_demotions) {
     using namespace ecs;
-    auto app_opt = make_render_test_app(false);
-    if (!app_opt) GTEST_SKIP() << "Failed to request WebGPU adapter";
-    auto& main   = *app_opt;
+    auto main = make_render_test_app(false);
     auto& target = main.sub_app_mut(Render);
     auto& world  = target.world_mut();
 
@@ -1506,9 +1480,7 @@ TEST(render_plugin_graph, frame_cleanup_detaches_children_and_drains_hook_demoti
 
 TEST(render_plugin_graph, cleanup_keeps_entities_marked_retained_in_queue) {
     using namespace ecs;
-    auto app_opt = make_render_test_app(false);
-    if (!app_opt) GTEST_SKIP() << "Failed to request WebGPU adapter";
-    auto& main          = *app_opt;
+    auto main = make_render_test_app(false);
     auto& target        = main.sub_app_mut(Render);
     auto& world         = target.world_mut();
     const auto replaced = world.spawn(RetainedRenderEntity{}, PersistentValue{1}).id();

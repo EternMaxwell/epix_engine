@@ -9,7 +9,6 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -83,15 +82,15 @@ struct GpuComputeContext {
     wgpu::Device device;
     wgpu::Queue queue;
 
-    bool init() {
+    void init() {
         instance = wgpu::createInstance();
-        if (!instance) return false;
+        ASSERT_TRUE(instance) << "WebGPU instance is unavailable";
         adapter = instance.requestAdapter(wgpu::RequestAdapterOptions{});
-        if (!adapter) return false;
+        ASSERT_TRUE(adapter) << "WebGPU adapter is unavailable";
         device = adapter.requestDevice(wgpu::DeviceDescriptor{});
-        if (!device) return false;
+        ASSERT_TRUE(device) << "WebGPU device is unavailable";
         queue = device.getQueue();
-        return static_cast<bool>(queue);
+        ASSERT_TRUE(queue) << "WebGPU queue is unavailable";
     }
 
     ShaderCache make_spirv_cache(int& loads) const {
@@ -192,7 +191,7 @@ std::vector<std::uint8_t> compile_ir_bytes(const char* source, const char* modul
 
 TEST(ShaderSpecializationGpu, CombinesModuleTypeParamInterleavedEntryLinksDefinesAndCacheReuse) {
     GpuComputeContext gpu;
-    if (!gpu.init()) GTEST_SKIP() << "No native WebGPU adapter";
+    ASSERT_NO_FATAL_FAILURE(gpu.init());
 
     int loads         = 0;
     ShaderCache cache = gpu.make_spirv_cache(loads);
@@ -869,12 +868,7 @@ TEST(ShaderSpecializationRenderPipeline, SharedStageSpecsAndGlobalDefinesInPipel
     auto app = App::create();
     app.add_events<epix::window::WindowClosed>();
     app.add_plugins(epix::time::TimePlugin{}, AssetPlugin{}, epix::image::ImagePlugin{}, epix::mesh::MeshPlugin{});
-    try {
-        app.add_plugins(RenderPlugin{.synchronous_pipeline_compilation = true});
-    } catch (const std::runtime_error& e) {
-        if (std::string_view(e.what()) != "Failed to request WebGPU adapter") throw;
-        GTEST_SKIP() << e.what();
-    }
+    app.add_plugins(RenderPlugin{.synchronous_pipeline_compilation = true});
 
     auto& shaders    = app.resource_mut<Assets<Shader>>();
     auto& render_app = app.sub_app_mut(Render);
