@@ -48,6 +48,8 @@ EPIX_EXPORT struct RenderPipeline {
    public:
     RenderPipelineId id() const noexcept { return _id; }
     const wgpu::RenderPipeline& pipeline() const noexcept { return _pipeline; }
+    /** @brief The original descriptor used to create this pipeline. */
+    const RenderPipelineDescriptor& descriptor() const noexcept { return *descriptor_; }
     std::optional<std::reference_wrapper<const shader::ShaderInterface>> interface() const noexcept {
         return interface_ ? std::optional{std::cref(*interface_)} : std::nullopt;
     }
@@ -69,8 +71,6 @@ EPIX_EXPORT struct RenderPipeline {
     }
 
    private:
-    friend class ShaderArguments;
-
     RenderPipeline(wgpu::RenderPipeline pipeline,
                    std::shared_ptr<const shader::ShaderInterface> interface,
                    std::vector<wgpu::BindGroupLayout> bind_group_layouts,
@@ -101,6 +101,8 @@ EPIX_EXPORT struct ComputePipeline {
    public:
     ComputePipelineId id() const noexcept { return _id; }
     const wgpu::ComputePipeline& pipeline() const noexcept { return _pipeline; }
+    /** @brief The original descriptor used to create this pipeline. */
+    const ComputePipelineDescriptor& descriptor() const noexcept { return *descriptor_; }
     std::optional<std::reference_wrapper<const shader::ShaderInterface>> interface() const noexcept {
         return interface_ ? std::optional{std::cref(*interface_)} : std::nullopt;
     }
@@ -121,8 +123,6 @@ EPIX_EXPORT struct ComputePipeline {
     }
 
    private:
-    friend class ShaderArguments;
-
     ComputePipeline(wgpu::ComputePipeline pipeline,
                     std::shared_ptr<const shader::ShaderInterface> interface,
                     std::vector<wgpu::BindGroupLayout> bind_group_layouts,

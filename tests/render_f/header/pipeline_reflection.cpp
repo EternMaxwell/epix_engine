@@ -524,6 +524,9 @@ void eval_other() { out_buf[0] = other.offset; }
         return false;
     }));
     ASSERT_TRUE(pipeline);
+    const auto descriptor = server.get_compute_pipeline_descriptor(pid);
+    ASSERT_TRUE(descriptor);
+    EXPECT_EQ(&pipeline->descriptor(), &descriptor->get());
 
     // A copied pipeline still supplies its explicit layouts after the server is gone.
     const auto device = render_app.world().resource<wgpu::Device>();

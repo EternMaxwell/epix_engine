@@ -647,6 +647,9 @@ EPIX_EXPORT class EPIX_API ShaderArguments {
         }
     }
 
+    static std::expected<ShaderArguments, ShaderArgInitError> create_for_pipeline(
+        const auto& pipeline, std::optional<std::uint32_t> target_set, std::span<const shader::EntryPointId> entries);
+
     static std::expected<ShaderArguments, ShaderArgInitError> init_common(
         std::shared_ptr<const shader::ShaderInterface> interface,
         std::optional<std::uint32_t> target_set,

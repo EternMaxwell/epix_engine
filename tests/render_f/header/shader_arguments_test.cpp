@@ -179,6 +179,9 @@ float4 fs_main() : SV_Target0 {
     }
     ASSERT_TRUE(pipe_opt);
     const auto& pipe = *pipe_opt;
+    const auto descriptor = server.get_render_pipeline_descriptor(pid);
+    ASSERT_TRUE(descriptor);
+    EXPECT_EQ(&pipe.descriptor(), &descriptor->get());
     ASSERT_EQ(pipe.bind_group_layouts().size(), 3u);
 
     const auto& device = render_app.world().resource<wgpu::Device>();

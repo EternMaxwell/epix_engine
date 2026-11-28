@@ -243,34 +243,6 @@ std::optional<BufferBinding> upload_mapped_uniform(const wgpu::Device& device, s
     return BufferBinding{std::move(buf), 0, aligned_size};
 }
 
-template <typename NativePipe, typename Fallback>
-void extract_whole_pipeline_layouts(std::span<const wgpu::BindGroupLayout> pipe_layouts,
-                                    const NativePipe& native,
-                                    std::vector<wgpu::BindGroupLayout>& out_layouts,
-                                    Fallback& out_fallback) {
-    out_layouts.assign(pipe_layouts.begin(), pipe_layouts.end());
-    if (out_layouts.empty()) out_fallback = native;
-}
-
-template <typename NativePipe, typename Fallback>
-std::expected<void, ShaderArgInitError> extract_single_set_layout(std::span<const wgpu::BindGroupLayout> pipe_layouts,
-                                                                  const NativePipe& native,
-                                                                  std::uint32_t set,
-                                                                  std::vector<wgpu::BindGroupLayout>& out_layouts,
-                                                                  Fallback& out_fallback) {
-    if (!pipe_layouts.empty()) {
-        if (set >= pipe_layouts.size()) {
-            return std::unexpected(
-                ShaderArgInitError::SetOutOfRange{set, static_cast<std::uint32_t>(pipe_layouts.size())});
-        }
-        if (!pipe_layouts[set]) return std::unexpected(ShaderArgInitError::MissingLayout{set});
-        out_layouts.push_back(pipe_layouts[set]);
-    } else {
-        out_fallback = native;
-    }
-    return {};
-}
-
 shader::BindingCategory layout_category(const wgpu::BindGroupLayoutEntry& entry) noexcept {
     using shader::BindingCategory;
     using enum wgpu::BufferBindingType;
@@ -532,16 +504,33 @@ std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::init_common(
                            std::move(slots), workgroup);
 }
 
-std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const ComputePipeline& pipeline) {
-    const auto& iface = pipeline.shared_interface();
-    if (!iface) return std::unexpected(ShaderArgInitError::MissingInterface{});
-    const auto eid = pipeline.entry_id();
-    if (!eid) return std::unexpected(ShaderArgInitError::EntryPointNotFound{wgpu::ShaderStage::eCompute});
+std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create_for_pipeline(
+    const auto& pipeline, std::optional<std::uint32_t> target_set, std::span<const shader::EntryPointId> entries) {
+    const auto pipeline_layouts = pipeline.bind_group_layouts();
     std::vector<wgpu::BindGroupLayout> layouts;
     FallbackPipeline fallback;
-    extract_whole_pipeline_layouts(pipeline.bind_group_layouts(), pipeline.pipeline(), layouts, fallback);
-    return init_common(iface, std::nullopt, std::move(layouts), std::move(fallback), std::span{&*eid, 1},
-                       pipeline.descriptor_->layouts);
+    if (pipeline_layouts.empty()) {
+        fallback = pipeline.pipeline();
+    } else if (target_set) {
+        const auto set = *target_set;
+        if (set >= pipeline_layouts.size()) {
+            return std::unexpected(
+                ShaderArgInitError::SetOutOfRange{set, static_cast<std::uint32_t>(pipeline_layouts.size())});
+        }
+        if (!pipeline_layouts[set]) return std::unexpected(ShaderArgInitError::MissingLayout{set});
+        layouts.push_back(pipeline_layouts[set]);
+    } else {
+        layouts.assign(pipeline_layouts.begin(), pipeline_layouts.end());
+    }
+    return init_common(pipeline.shared_interface(), target_set, std::move(layouts), std::move(fallback), entries,
+                       pipeline.descriptor().layouts);
+}
+
+std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const ComputePipeline& pipeline) {
+    if (!pipeline.shared_interface()) return std::unexpected(ShaderArgInitError::MissingInterface{});
+    const auto eid = pipeline.entry_id();
+    if (!eid) return std::unexpected(ShaderArgInitError::EntryPointNotFound{wgpu::ShaderStage::eCompute});
+    return create_for_pipeline(pipeline, std::nullopt, std::span{&*eid, 1});
 }
 
 std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const ComputePipeline& pipeline,
@@ -552,16 +541,11 @@ std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const
     const auto found = iface->entry(entry);
     if (!found) return std::unexpected(ShaderArgInitError::EntryPointNotFound{wgpu::ShaderStage::eCompute});
     const auto eid = found->id();
-    std::vector<wgpu::BindGroupLayout> layouts;
-    FallbackPipeline fallback;
-    extract_whole_pipeline_layouts(pipeline.bind_group_layouts(), pipeline.pipeline(), layouts, fallback);
-    return init_common(iface, std::nullopt, std::move(layouts), std::move(fallback), std::span{&eid, 1},
-                       pipeline.descriptor_->layouts);
+    return create_for_pipeline(pipeline, std::nullopt, std::span{&eid, 1});
 }
 
 std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const RenderPipeline& pipeline) {
-    const auto& iface = pipeline.shared_interface();
-    if (!iface) return std::unexpected(ShaderArgInitError::MissingInterface{});
+    if (!pipeline.shared_interface()) return std::unexpected(ShaderArgInitError::MissingInterface{});
     const auto vs = pipeline.vertex_entry_id();
     if (!vs) return std::unexpected(ShaderArgInitError::EntryPointNotFound{wgpu::ShaderStage::eVertex});
     std::array<shader::EntryPointId, 2> eps{*vs, {}};
@@ -569,11 +553,7 @@ std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const
     if (const auto fs = pipeline.fragment_entry_id()) {
         eps[count++] = *fs;
     }
-    std::vector<wgpu::BindGroupLayout> layouts;
-    FallbackPipeline fallback;
-    extract_whole_pipeline_layouts(pipeline.bind_group_layouts(), pipeline.pipeline(), layouts, fallback);
-    return init_common(iface, std::nullopt, std::move(layouts), std::move(fallback),
-                       std::span<const shader::EntryPointId>{eps.data(), count}, pipeline.descriptor_->layouts);
+    return create_for_pipeline(pipeline, std::nullopt, std::span{eps.data(), count});
 }
 
 std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const RenderPipeline& pipeline,
@@ -592,53 +572,28 @@ std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const
         if (!fs_found) return std::unexpected(ShaderArgInitError::EntryPointNotFound{wgpu::ShaderStage::eFragment});
         eps[count++] = fs_found->id();
     }
-    std::vector<wgpu::BindGroupLayout> layouts;
-    FallbackPipeline fallback;
-    extract_whole_pipeline_layouts(pipeline.bind_group_layouts(), pipeline.pipeline(), layouts, fallback);
-    return init_common(iface, std::nullopt, std::move(layouts), std::move(fallback),
-                       std::span<const shader::EntryPointId>{eps.data(), count}, pipeline.descriptor_->layouts);
+    return create_for_pipeline(pipeline, std::nullopt, std::span{eps.data(), count});
 }
 
 std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const ComputePipeline& pipeline,
                                                                            std::uint32_t set) {
-    const auto& iface = pipeline.shared_interface();
-    if (!iface) return std::unexpected(ShaderArgInitError::MissingInterface{});
+    if (!pipeline.shared_interface()) return std::unexpected(ShaderArgInitError::MissingInterface{});
     const auto eid = pipeline.entry_id();
     if (!eid) return std::unexpected(ShaderArgInitError::EntryPointNotFound{wgpu::ShaderStage::eCompute});
-
-    std::vector<wgpu::BindGroupLayout> single_layout;
-    FallbackPipeline fallback;
-    if (const auto res = extract_single_set_layout(pipeline.bind_group_layouts(), pipeline.pipeline(), set,
-                                                   single_layout, fallback);
-        !res) {
-        return std::unexpected(res.error());
-    }
-    return init_common(iface, set, std::move(single_layout), std::move(fallback), std::span{&*eid, 1},
-                       pipeline.descriptor_->layouts);
+    return create_for_pipeline(pipeline, set, std::span{&*eid, 1});
 }
 
 std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(const RenderPipeline& pipeline,
                                                                            std::uint32_t set) {
-    const auto& iface = pipeline.shared_interface();
-    if (!iface) return std::unexpected(ShaderArgInitError::MissingInterface{});
+    if (!pipeline.shared_interface()) return std::unexpected(ShaderArgInitError::MissingInterface{});
     const auto vs = pipeline.vertex_entry_id();
     if (!vs) return std::unexpected(ShaderArgInitError::EntryPointNotFound{wgpu::ShaderStage::eVertex});
-
-    std::vector<wgpu::BindGroupLayout> single_layout;
-    FallbackPipeline fallback;
-    if (const auto res = extract_single_set_layout(pipeline.bind_group_layouts(), pipeline.pipeline(), set,
-                                                   single_layout, fallback);
-        !res) {
-        return std::unexpected(res.error());
-    }
-
     std::array<shader::EntryPointId, 2> eps{*vs, {}};
     std::size_t count = 1;
     if (const auto fs = pipeline.fragment_entry_id()) {
         eps[count++] = *fs;
     }
-    return init_common(iface, set, std::move(single_layout), std::move(fallback),
-                       std::span<const shader::EntryPointId>{eps.data(), count}, pipeline.descriptor_->layouts);
+    return create_for_pipeline(pipeline, set, std::span{eps.data(), count});
 }
 
 std::expected<ShaderArguments, ShaderArgInitError> ShaderArguments::create(
@@ -907,9 +862,11 @@ std::expected<wgpu::BindGroup, ShaderArgBuildError> ShaderArguments::build_set_i
         entry.setBinding(slot.id.index);
 
         auto bind_buffer = [&](const BufferBinding& buf) {
-            const std::uint64_t total = buf.buffer.getSize();
-            const std::uint64_t size =
-                (buf.size == WGPU_WHOLE_SIZE && buf.offset <= total) ? (total - buf.offset) : buf.size;
+            auto size = buf.size;
+            if (size == WGPU_WHOLE_SIZE) {
+                const auto total = buf.buffer.getSize();
+                if (buf.offset <= total) size = total - buf.offset;
+            }
             entry.setBuffer(buf.buffer).setOffset(buf.offset).setSize(size);
         };
 
