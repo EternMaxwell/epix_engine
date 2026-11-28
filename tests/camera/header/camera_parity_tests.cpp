@@ -472,6 +472,41 @@ TEST(CameraSystem, UpdatesExplicitAndPrimaryWindowTargetsWithoutWindowEvents) {
     EXPECT_EQ(viewport->physical_size, glm::uvec2(80, 40));
 }
 
+TEST(CameraSystem, UpdatesRemainingCamerasAfterMissingWindow) {
+    namespace camera = ::epix::camera;
+    namespace window = ::epix::window;
+
+    auto app = epix::app::App::create();
+    app.add_events<window::WindowResized, window::WindowCreated, window::WindowScaleFactorChanged>();
+    auto& world = app.world_mut();
+    const auto target = world.spawn(window::Window{.physical_size = {400, 200}}).id();
+    const auto missing_target = world.spawn(window::Window{}).id();
+    const auto first = world.spawn(camera::Camera3d{}, camera::RenderTarget::from_window(target)).id();
+    const auto second = world.spawn(camera::Camera3d{}, camera::RenderTarget::from_window(target)).id();
+
+    auto system = make_system_unique(camera::camera_system);
+    system->initialize(world);
+    ASSERT_TRUE(system->run({}, world));
+    EXPECT_EQ(world.entity(second).get<camera::Camera>()->get().physical_target_size(), glm::uvec2(400, 200));
+
+    world.entity_mut(missing_target).despawn();
+    world.entity_mut(first).insert(camera::RenderTarget::from_window(missing_target));
+    world.entity_mut(target).get_mut<window::Window>()->get_mut().physical_size = {600, 400};
+    world.resource_mut<Events<window::WindowResized>>().push({target, 600, 400});
+
+    const auto result = system->run({}, world);
+    ASSERT_FALSE(result);
+    ASSERT_TRUE(std::holds_alternative<SystemResultError>(result.error()));
+    EXPECT_NE(std::get<SystemResultError>(result.error()).message.find("Camera render target window"),
+              std::string::npos);
+
+    const auto row = world.entity(second);
+    EXPECT_EQ(row.get<camera::Camera>()->get().physical_target_size(), glm::uvec2(600, 400));
+    const auto projection = row.get<camera::Projection>()->get().as_perspective();
+    ASSERT_TRUE(projection);
+    EXPECT_FLOAT_EQ((*projection)->aspect_ratio, 1.5f);
+}
+
 TEST(CameraPlugin, PreservesPreconfiguredClearColor) {
     auto app = epix::app::App::create();
     const ::epix::camera::ClearColor configured{::epix::color::Color::linear_rgba(0.25f, 0.5f, 0.75f, 1.0f)};

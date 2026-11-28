@@ -71,6 +71,7 @@ std::expected<void, CameraUpdateError> camera_system(
     const auto primary_window =
         primary_window_query.single().transform([](const auto& primary) { return std::get<0>(primary); });
 
+    std::optional<CameraUpdateError> first_error;
     std::size_t window_count = 0;
     for (auto&& [entity, camera, target, projection] : cameras.iter()) {
         const auto normalized_target = target.get().normalize(primary_window);
@@ -93,7 +94,7 @@ std::expected<void, CameraUpdateError> camera_system(
                                   camera_ref.computed.old_sub_camera_view != camera_ref.sub_camera_view;
         if (!needs_update) continue;
 
-        const auto target_info = std::visit(
+        auto target_info = std::visit(
             utils::visitor{
                 [&](const window::NormalizedWindowRef& window) -> std::expected<RenderTargetInfo, CameraUpdateError> {
                     if (const auto value = window_query.get(window.entity())) {
@@ -120,7 +121,8 @@ std::expected<void, CameraUpdateError> camera_system(
             *normalized_target);
         if (!target_info) {
             if (previous != previous_windows->end()) previous_windows->erase(previous);
-            return std::unexpected(std::move(target_info).error());
+            if (!first_error) first_error.emplace(std::move(target_info).error());
+            continue;
         }
         if (std::holds_alternative<ManualTextureViewHandle>(*normalized_target)) continue;
         if (window && !same_window) {
@@ -164,6 +166,7 @@ std::expected<void, CameraUpdateError> camera_system(
     if (previous_windows->size() > window_count) {
         std::erase_if(*previous_windows, [&](const auto& entry) { return !cameras.contains(entry.first); });
     }
+    if (first_error) return std::unexpected(std::move(*first_error));
     return {};
 }
 
