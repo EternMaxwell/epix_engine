@@ -9,6 +9,7 @@ using namespace epix::ecs;
 using namespace epix::app;
 
 namespace epix::render {
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -17,7 +18,7 @@ constexpr auto k_recoverable_shader_error_log_timeout            = std::chrono::
 constexpr std::size_t k_recoverable_shader_error_log_retry_count = 120;
 
 void note_recoverable_shader_error(PipelineStateRecoverableShaderError& state,
-                                   CachedPipelineId id,
+                                   shader::CachedPipelineId id,
                                    std::string_view pipeline_name) {
     if (state.logged) {
         return;
@@ -58,69 +59,121 @@ PipelineStateRecoverableShaderError make_recoverable_shader_error_state(
 
 std::expected<wgpu::ShaderModule, ShaderCacheError> load_module(const wgpu::Device& device,
                                                                 const ShaderCacheSource& source,
-                                                                ValidateShader) {
+                                                                ValidateShader validate_shader) {
     wgpu::ShaderModuleDescriptor desc;
     if (std::holds_alternative<ShaderCacheSource::Wgsl>(source.data)) {
         const auto& code = std::get<ShaderCacheSource::Wgsl>(source.data).source;
         desc.setNextInChain(wgpu::ShaderSourceWGSL().setCode(wgpu::StringView(std::string_view(code))));
-        auto mod = device.createShaderModule(desc);
-        if (!mod) return std::unexpected(ShaderCacheError::create_module_failed("WebGPU createShaderModule failed"));
-        return mod;
     } else {
+        // SPIR-V moved from its own descriptor and entry point to a chained
+        // `ShaderSourceSPIRV` on the ordinary shader-module descriptor, which the
+        // runtime now validates through naga before the backend sees it.
         const auto& bytes = std::get<ShaderCacheSource::SpirV>(source.data).bytes;
-        auto mod = device.createShaderModuleSpirV(wgpu::ShaderModuleDescriptorSpirV()
-                                                      .setSource(reinterpret_cast<const uint32_t*>(bytes.data()))
-                                                      .setSourceSize(bytes.size() / sizeof(uint32_t)));
-        if (!mod)
-            return std::unexpected(ShaderCacheError::create_module_failed("WebGPU createShaderModuleSpirV failed"));
-        return mod;
+        desc.setNextInChain(wgpu::ShaderSourceSPIRV()
+                                .setCode(reinterpret_cast<const std::uint32_t*>(bytes.data()))
+                                .setCodeSize(static_cast<std::uint32_t>(bytes.size() / sizeof(std::uint32_t))));
     }
+
+    // Native WebGPU may return a non-null error handle. Collect its validation
+    // error before the cache can pass that handle to pipeline creation, as in
+    // Bevy's load_module. Callback ownership also covers deferred completion.
+    auto validation = std::make_shared<std::promise<std::optional<std::string>>>();
+    auto result = validation->get_future();
+    auto callback = wgpu::PopErrorScopeCallbackInfo()
+        .setMode(wgpu::CallbackMode::eAllowSpontaneous)
+        .setCallback(wgpu::PopErrorScopeCallback(
+            [validation](wgpu::PopErrorScopeStatus status, wgpu::ErrorType type, wgpu::StringView message) {
+                if (status != wgpu::PopErrorScopeStatus::eSuccess) {
+                    validation->set_value(std::format("WebGPU popErrorScope failed: {}", wgpu::to_string(status)));
+                } else if (type != wgpu::ErrorType::eNoError) {
+                    validation->set_value(std::string(std::string_view(message)));
+                } else {
+                    validation->set_value(std::nullopt);
+                }
+            }));
+    device.pushErrorScope(wgpu::ErrorFilter::eValidation);
+    auto module = validate_shader == ValidateShader::Enabled
+        ? device.createShaderModule(desc)
+        : device.createShaderModuleTrusted(desc, wgpu::ShaderRuntimeChecks::eNone);
+    device.popErrorScope(std::move(callback));
+
+    // Match Bevy's now_or_never: native errors are immediate; asynchronous
+    // implementations do not block the pipeline worker waiting for events.
+    if (result.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        if (auto error = result.get()) {
+            return std::unexpected(ShaderCacheError::create_module_failed(std::move(*error)));
+        }
+    }
+    if (!module) return std::unexpected(ShaderCacheError::create_module_failed("WebGPU createShaderModule failed"));
+    return module;
 }
 
-PipelineServerData::PipelineServerData(wgpu::Device dev)
+PipelineServer::PipelineServer(wgpu::Device device, bool synchronous_pipeline_compilation)
     : layout_cache(std::make_shared<utils::Mutex<LayoutCache>>()),
-      shader_cache(std::make_shared<utils::Mutex<ShaderCache>>(dev, load_module)),
-      device(std::move(dev)),
-      pipeline_create_task_pool(std::make_unique<BS::thread_pool<BS::tp::none>>(std::thread::hardware_concurrency())) {}
+      shader_cache(std::make_shared<utils::Mutex<ShaderCache>>(device, load_module)),
+      bind_group_layout_cache(std::make_shared<utils::Mutex<BindGroupLayoutCache>>()),
+      device(std::move(device)),
+      pipeline_create_task_pool(std::make_unique<BS::thread_pool<BS::tp::none>>(std::thread::hardware_concurrency())),
+      synchronous_pipeline_compilation(synchronous_pipeline_compilation) {
+    // Queue/descriptor-only clients may construct a server without a device;
+    // do not query native limits until there is an actual device to describe.
+    if (this->device) {
+        wgpu::Limits limits{};
+        this->device.getLimits(&limits);
+        global_shader_defs_.push_back(ShaderDefVal::from_uint("AVAILABLE_STORAGE_BUFFER_BINDINGS",
+                                                           limits.maxStorageBuffersPerShaderStage));
+    }
+}
 
-PipelineServer::PipelineServer(wgpu::Device device) : m_data(std::make_shared<PipelineServerData>(std::move(device))) {}
+wgpu::BindGroupLayout PipelineServer::get_bind_group_layout(const BindGroupLayoutDescriptor& descriptor) const {
+    // Bevy keeps the interning cache private to the pipeline cache and exposes
+    // only this accessor (`pipeline_cache.rs:211-220` and its callers).
+    return bind_group_layout_cache->lock()->get(device, descriptor);
+}
 
-auto PipelineServer::get_pipeline_state(CachedPipelineId id) const noexcept
+auto PipelineServer::get_render_pipeline_state(CachedRenderPipelineId id) const noexcept
     -> std::optional<std::reference_wrapper<const CachedPipelineState>> {
-    if (m_data->pipelines.size() <= id.get()) {
+    if (pipelines.size() <= id.get()) {
         return std::nullopt;
     }
-    return std::cref(m_data->pipelines[id].state);
+    return std::cref(pipelines[id.get()].state);
 }
-auto PipelineServer::get_render_pipeline_descriptor(CachedPipelineId id) const noexcept
+auto PipelineServer::get_compute_pipeline_state(CachedComputePipelineId id) const noexcept
+    -> std::optional<std::reference_wrapper<const CachedPipelineState>> {
+    if (pipelines.size() <= id.get()) {
+        return std::nullopt;
+    }
+    return std::cref(pipelines[id.get()].state);
+}
+auto PipelineServer::get_render_pipeline_descriptor(CachedRenderPipelineId id) const noexcept
     -> std::optional<std::reference_wrapper<const RenderPipelineDescriptor>> {
-    if (m_data->pipelines.size() <= id.get()) {
+    if (pipelines.size() <= id.get()) {
         return std::nullopt;
     }
-    if (std::holds_alternative<RenderPipelineDescriptor>(m_data->pipelines[id].descriptor)) {
-        return std::cref(std::get<RenderPipelineDescriptor>(m_data->pipelines[id].descriptor));
+    if (std::holds_alternative<RenderPipelineDescriptor>(pipelines[id.get()].descriptor)) {
+        return std::cref(std::get<RenderPipelineDescriptor>(pipelines[id.get()].descriptor));
     }
     return std::nullopt;
 }
-auto PipelineServer::get_compute_pipeline_descriptor(CachedPipelineId id) const noexcept
+auto PipelineServer::get_compute_pipeline_descriptor(CachedComputePipelineId id) const noexcept
     -> std::optional<std::reference_wrapper<const ComputePipelineDescriptor>> {
-    if (m_data->pipelines.size() <= id.get()) {
+    if (pipelines.size() <= id.get()) {
         return std::nullopt;
     }
-    if (std::holds_alternative<ComputePipelineDescriptor>(m_data->pipelines[id].descriptor)) {
-        return std::cref(std::get<ComputePipelineDescriptor>(m_data->pipelines[id].descriptor));
+    if (std::holds_alternative<ComputePipelineDescriptor>(pipelines[id.get()].descriptor)) {
+        return std::cref(std::get<ComputePipelineDescriptor>(pipelines[id.get()].descriptor));
     }
     return std::nullopt;
 }
-auto PipelineServer::get_render_pipeline(CachedPipelineId id) const noexcept
+auto PipelineServer::get_render_pipeline(CachedRenderPipelineId id) const noexcept
     -> std::expected<std::reference_wrapper<const RenderPipeline>, GetPipelineError> {
-    if (m_data->pipelines.size() <= id.get()) {
-        if (m_data->new_pipelines.lock()->size() > (id.get() - m_data->pipelines.size())) {
+    if (pipelines.size() <= id.get()) {
+        if (new_pipelines.lock()->size() > (id.get() - pipelines.size())) {
             return std::unexpected(GetPipelineNotReady{});
         }
         return std::unexpected(GetPipelineInvalidId{});
     }
-    const auto& state = m_data->pipelines[id].state;
+    const auto& state = pipelines[id.get()].state;
     if (std::holds_alternative<Pipeline>(state)) {
         const Pipeline& pipeline = std::get<Pipeline>(state);
         if (std::holds_alternative<RenderPipeline>(pipeline)) {
@@ -133,15 +186,15 @@ auto PipelineServer::get_render_pipeline(CachedPipelineId id) const noexcept
     }
     return std::unexpected(GetPipelineNotReady{});
 }
-auto PipelineServer::get_compute_pipeline(CachedPipelineId id) const noexcept
+auto PipelineServer::get_compute_pipeline(CachedComputePipelineId id) const noexcept
     -> std::expected<std::reference_wrapper<const ComputePipeline>, GetPipelineError> {
-    if (m_data->pipelines.size() <= id.get()) {
-        if (m_data->new_pipelines.lock()->size() > (id.get() - m_data->pipelines.size())) {
+    if (pipelines.size() <= id.get()) {
+        if (new_pipelines.lock()->size() > (id.get() - pipelines.size())) {
             return std::unexpected(GetPipelineNotReady{});
         }
         return std::unexpected(GetPipelineInvalidId{});
     }
-    const auto& state = m_data->pipelines[id].state;
+    const auto& state = pipelines[id.get()].state;
     if (std::holds_alternative<Pipeline>(state)) {
         const Pipeline& pipeline = std::get<Pipeline>(state);
         if (std::holds_alternative<ComputePipeline>(pipeline)) {
@@ -154,133 +207,210 @@ auto PipelineServer::get_compute_pipeline(CachedPipelineId id) const noexcept
     }
     return std::unexpected(GetPipelineNotReady{});
 }
-CachedPipelineId PipelineServer::queue_render_pipeline(RenderPipelineDescriptor descriptor) const {
-    auto new_pipelines  = m_data->new_pipelines.lock();
-    CachedPipelineId id = static_cast<CachedPipelineId>(m_data->pipelines.size() + new_pipelines->size());
-    new_pipelines->push_back(CachedPipeline{std::move(descriptor), PipelineStateQueued{}});
+CachedRenderPipelineId PipelineServer::queue_render_pipeline(RenderPipelineDescriptor descriptor) const {
+    auto queued_pipelines = new_pipelines.lock();
+    CachedRenderPipelineId id{static_cast<std::uint64_t>(pipelines.size() + queued_pipelines->size())};
+    queued_pipelines->push_back(CachedPipeline{std::move(descriptor), PipelineStateQueued{}});
     return id;
 }
-CachedPipelineId PipelineServer::queue_compute_pipeline(ComputePipelineDescriptor descriptor) const {
-    auto new_pipelines  = m_data->new_pipelines.lock();
-    CachedPipelineId id = static_cast<CachedPipelineId>(m_data->pipelines.size() + new_pipelines->size());
-    new_pipelines->push_back(CachedPipeline{std::move(descriptor), PipelineStateQueued{}});
+CachedComputePipelineId PipelineServer::queue_compute_pipeline(ComputePipelineDescriptor descriptor) const {
+    auto queued_pipelines = new_pipelines.lock();
+    CachedComputePipelineId id{static_cast<std::uint64_t>(pipelines.size() + queued_pipelines->size())};
+    queued_pipelines->push_back(CachedPipeline{std::move(descriptor), PipelineStateQueued{}});
     return id;
+}
+void PipelineServer::block_on_render_pipeline(CachedRenderPipelineId id) {
+    // Match PipelineCache: only an id that has not yet entered the processed
+    // vector requires a queue pass; only a creating task is synchronously
+    // joined. This is safe because this resource has one owning world.
+    if (pipelines.size() <= id.get()) {
+        process_queue();
+    }
+    if (pipelines.size() <= id.get()) {
+        return;
+    }
+    auto& state = pipelines[id.get()].state;
+    if (auto* creating = std::get_if<PipelineStateCreating>(&state)) {
+        auto result = creating->get();
+        state       = result ? CachedPipelineState{std::move(*result)} : CachedPipelineState{std::move(result.error())};
+    }
 }
 void PipelineServer::set_shader(assets::AssetId<Shader> id, Shader shader) {
+    // Bevy extends the owned shader copy, not each pipeline descriptor. This
+    // reaches imports and every stage without mutating the source asset.
+    shader.shader_defs.insert(shader.shader_defs.end(), global_shader_defs_.begin(), global_shader_defs_.end());
     // TODO: MSVC partial specialization workaround - cast AssetId<T> to UntypedAssetId
     spdlog::debug("[render.pipeline] Setting shader '{}' (path: {}).", assets::UntypedAssetId(id),
                   shader.path.string());
-    auto shader_cache       = m_data->shader_cache->lock();
+    auto shader_cache       = this->shader_cache->lock();
     auto affected_pipelines = shader_cache->set_shader(id, std::move(shader));
-    for (CachedPipelineId pipeline_id : affected_pipelines) {
-        m_data->pipelines[pipeline_id].state = PipelineStateQueued{};
-        m_data->waiting_pipelines.insert(pipeline_id);
+    for (shader::CachedPipelineId pipeline_id : affected_pipelines) {
+        pipelines[pipeline_id].state = PipelineStateQueued{};
+        waiting_pipelines_.insert(pipeline_id);
     }
 }
 void PipelineServer::remove_shader(assets::AssetId<Shader> id) {
     spdlog::debug("[render.pipeline] Removing shader '{}'.", assets::UntypedAssetId(id));
-    auto shader_cache       = m_data->shader_cache->lock();
+    auto shader_cache       = this->shader_cache->lock();
     auto affected_pipelines = shader_cache->remove(id);
-    for (CachedPipelineId pipeline_id : affected_pipelines) {
-        m_data->pipelines[pipeline_id].state = PipelineStateQueued{};
-        m_data->waiting_pipelines.insert(pipeline_id);
+    for (shader::CachedPipelineId pipeline_id : affected_pipelines) {
+        pipelines[pipeline_id].state = PipelineStateQueued{};
+        waiting_pipelines_.insert(pipeline_id);
     }
 }
 
 void PipelineServer::process_queue() {
-    auto waiting_pipelines = std::move(m_data->waiting_pipelines);
+    auto waiting_pipelines = std::move(waiting_pipelines_);
     {
-        auto new_pipelines = std::move(*m_data->new_pipelines.lock());
-        if (!new_pipelines.empty()) {
-            spdlog::debug("[render.pipeline] Processing {} new pipelines.", new_pipelines.size());
+        auto queued_pipelines = std::move(*new_pipelines.lock());
+        if (!queued_pipelines.empty()) {
+            spdlog::debug("[render.pipeline] Processing {} new pipelines.", queued_pipelines.size());
         }
-        for (auto&& pipeline : new_pipelines) {
-            CachedPipelineId id = static_cast<CachedPipelineId>(m_data->pipelines.size());
-            m_data->pipelines.push_back(std::move(pipeline));
+        for (auto&& pipeline : queued_pipelines) {
+            shader::CachedPipelineId id = static_cast<shader::CachedPipelineId>(pipelines.size());
+            pipelines.push_back(std::move(pipeline));
             waiting_pipelines.insert(id);
         }
     }
     for (auto id : waiting_pipelines) {
         // processing pipeline
-        process_pipeline(m_data->pipelines[id], id);
+        process_pipeline(pipelines[id], id);
     }
 }
 
-void PipelineServer::process_pipeline(CachedPipeline& cached_pipeline, CachedPipelineId id) {
+void PipelineServer::process_pipeline(CachedPipeline& cached_pipeline, shader::CachedPipelineId id) {
+    auto schedule_creation = [&](auto task) {
+        if (synchronous_pipeline_compilation) {
+            auto result           = task();
+            cached_pipeline.state = result ? CachedPipelineState{std::move(result.value())}
+                                           : CachedPipelineState{std::move(result.error())};
+        } else {
+            cached_pipeline.state = PipelineStateCreating{pipeline_create_task_pool->submit_task(std::move(task))};
+        }
+    };
     auto create_render_pipeline = [&](const RenderPipelineDescriptor& descriptor) mutable {
-        cached_pipeline.state = PipelineStateCreating{
-            m_data->pipeline_create_task_pool->submit_task([device           = m_data->device, descriptor,
-                                                            layout_cache_ptr = m_data->layout_cache,
-                                                            shader_cache_ptr = m_data->shader_cache,
-                                                            id]() -> std::expected<Pipeline, PipelineServerError> {
-                wgpu::RenderPipelineDescriptor pipelineDesc;
-                wgpu::ShaderModule vertex_module;
-                std::optional<wgpu::ShaderModule> fragment_module;
-                wgpu::PipelineLayout layout;
-                {
-                    auto shader_cache = shader_cache_ptr->lock();
-                    auto layout_cache = layout_cache_ptr->lock();
-                    auto vertex_opt   = shader_cache->get(id, descriptor.vertex.shader, {});
-                    if (!vertex_opt) return std::unexpected(vertex_opt.error());
-                    vertex_module = *vertex_opt.value();
-                    if (descriptor.fragment) {
-                        auto fragment_opt = shader_cache->get(id, descriptor.fragment->shader, {});
-                        if (!fragment_opt) return std::unexpected(fragment_opt.error());
-                        fragment_module = *fragment_opt.value();
-                    }
-                    if (!descriptor.layouts.empty()) layout = layout_cache->get(device, descriptor.layouts);
+        auto task = [device = this->device, descriptor, layout_cache_ptr = layout_cache,
+                     bind_group_layout_cache_ptr = bind_group_layout_cache, shader_cache_ptr = shader_cache,
+                     id]() -> std::expected<Pipeline, PipelineServerError> {
+            wgpu::RenderPipelineDescriptor pipelineDesc;
+            wgpu::ShaderModule vertex_module;
+            std::optional<wgpu::ShaderModule> fragment_module;
+            wgpu::PipelineLayout layout;
+            {
+                auto layout_cache = layout_cache_ptr->lock();
+                auto shader_cache = shader_cache_ptr->lock();
+                auto vertex_opt   = shader_cache->get(id, descriptor.vertex.shader, descriptor.vertex.shader_defs);
+                if (!vertex_opt) return std::unexpected(vertex_opt.error());
+                vertex_module = *vertex_opt.value();
+                if (descriptor.fragment) {
+                    auto fragment_opt =
+                        shader_cache->get(id, descriptor.fragment->shader, descriptor.fragment->shader_defs);
+                    if (!fragment_opt) return std::unexpected(fragment_opt.error());
+                    fragment_module = *fragment_opt.value();
                 }
-                pipelineDesc.setLabel(std::string_view(descriptor.label));
-                pipelineDesc.setLayout(layout);
-                pipelineDesc.setVertex(wgpu::VertexState()
-                                           .setModule(vertex_module)
-                                           .setBuffers(descriptor.vertex.buffers)
-                                           .setEntryPoint(descriptor.vertex.entry_point
-                                                              .transform([](auto&& s) { return std::string_view(s); })
-                                                              .value_or(std::string_view("main"))));
-                pipelineDesc.setPrimitive(descriptor.primitive);
-                if (descriptor.depth_stencil) pipelineDesc.setDepthStencil(*descriptor.depth_stencil);
-                pipelineDesc.setMultisample(descriptor.multisample);
-                if (descriptor.fragment)
-                    pipelineDesc.setFragment(
-                        wgpu::FragmentState()
-                            .setModule(*fragment_module)
-                            .setTargets(descriptor.fragment->targets)
-                            .setEntryPoint(
-                                descriptor.fragment->entry_point.transform([](auto&& s) { return std::string_view(s); })
-                                    .value_or(std::string_view("main"))));
-                auto pipeline = device.createRenderPipeline(pipelineDesc);
-                if (!pipeline) return std::unexpected(PipelineError::CreationFailure);
-                return Pipeline{RenderPipeline(std::move(pipeline))};
-            }),
+                // Bevy pipeline_cache.rs:519-523: a layout is created when
+                // there are bind-group layouts OR push-constant ranges. The
+                // descriptors are interned first, and the pipeline-layout cache
+                // keys on the resulting native layout ids.
+                if (!descriptor.layouts.empty() || !descriptor.push_constant_ranges.empty()) {
+                    std::vector<wgpu::BindGroupLayout> bind_group_layouts;
+                    bind_group_layouts.reserve(descriptor.layouts.size());
+                    {
+                        auto bind_group_layout_cache = bind_group_layout_cache_ptr->lock();
+                        for (const auto& layout_descriptor : descriptor.layouts) {
+                            bind_group_layouts.push_back(bind_group_layout_cache->get(device, layout_descriptor));
+                        }
+                    }
+                    layout = layout_cache->get(device, bind_group_layouts, descriptor.push_constant_ranges);
+                }
+            }
+            pipelineDesc.setLabel(std::string_view(descriptor.label));
+            pipelineDesc.setLayout(layout);
+            // The descriptor carries `bevy_mesh::VertexBufferLayout` values, as
+            // Bevy's `VertexState` does; wgpu needs its own layout type, so each
+            // one is converted here with its attribute list.
+            std::vector<wgpu::VertexBufferLayout> wgpu_vertex_buffers;
+            wgpu_vertex_buffers.reserve(descriptor.vertex.buffers.size());
+            for (const auto& buffer : descriptor.vertex.buffers) {
+                std::vector<wgpu::VertexAttribute> attributes;
+                attributes.reserve(buffer.attributes.size());
+                for (const auto& attribute : buffer.attributes) {
+                    attributes.push_back(wgpu::VertexAttribute()
+                                             .setFormat(attribute.format)
+                                             .setOffset(attribute.offset)
+                                             .setShaderLocation(attribute.shader_location));
+                }
+                wgpu_vertex_buffers.push_back(wgpu::VertexBufferLayout()
+                                                  .setArrayStride(buffer.array_stride)
+                                                  .setStepMode(buffer.step_mode)
+                                                  .setAttributes(attributes));
+            }
+            pipelineDesc.setVertex(
+                wgpu::VertexState()
+                    .setModule(vertex_module)
+                    .setBuffers(wgpu_vertex_buffers)
+                    .setEntryPoint(descriptor.vertex.entry_point.transform([](auto&& s) { return std::string_view(s); })
+                                       .value_or(std::string_view("main"))));
+            pipelineDesc.setPrimitive(descriptor.primitive);
+            if (descriptor.depth_stencil) pipelineDesc.setDepthStencil(*descriptor.depth_stencil);
+            pipelineDesc.setMultisample(descriptor.multisample);
+            if (descriptor.fragment)
+                pipelineDesc.setFragment(wgpu::FragmentState()
+                                             .setModule(*fragment_module)
+                                             .setTargets(descriptor.fragment->targets)
+                                             .setEntryPoint(descriptor.fragment->entry_point
+                                                                .transform([](auto&& s) { return std::string_view(s); })
+                                                                .value_or(std::string_view("main"))));
+            auto pipeline = device.createRenderPipeline(pipelineDesc);
+            if (!pipeline) {
+                spdlog::error(
+                    "[render] Failed to create render pipeline '{}'",
+                    descriptor.label.empty() ? std::string_view("<unnamed>") : std::string_view(descriptor.label));
+                return std::unexpected(PipelineError::CreationFailure);
+            }
+            return Pipeline{RenderPipeline(std::move(pipeline))};
         };
+        schedule_creation(std::move(task));
     };
     auto create_compute_pipeline = [&](const ComputePipelineDescriptor& descriptor) mutable {
-        cached_pipeline.state = PipelineStateCreating{
-            m_data->pipeline_create_task_pool->submit_task(
-                [device = m_data->device, descriptor, layout_cache_ptr = m_data->layout_cache,
-                 shader_cache_ptr = m_data->shader_cache, id]() -> std::expected<Pipeline, PipelineServerError> {
-                    wgpu::ComputePipelineDescriptor desc;
-                    wgpu::PipelineLayout layout;
-                    wgpu::ShaderModule module;
+        auto task = [device = this->device, descriptor, layout_cache_ptr = layout_cache,
+                     bind_group_layout_cache_ptr = bind_group_layout_cache, shader_cache_ptr = shader_cache,
+                     id]() -> std::expected<Pipeline, PipelineServerError> {
+            wgpu::ComputePipelineDescriptor desc;
+            wgpu::PipelineLayout layout;
+            wgpu::ShaderModule module;
+            {
+                auto layout_cache = layout_cache_ptr->lock();
+                auto shader_cache = shader_cache_ptr->lock();
+                auto shader_opt   = shader_cache->get(id, descriptor.shader, descriptor.shader_defs);
+                if (!shader_opt) return std::unexpected(shader_opt.error());
+                module = *shader_opt.value();
+                // Bevy pipeline_cache.rs:519-523: a layout is created when
+                // there are bind-group layouts OR push-constant ranges. The
+                // descriptors are interned first, and the pipeline-layout cache
+                // keys on the resulting native layout ids.
+                if (!descriptor.layouts.empty() || !descriptor.push_constant_ranges.empty()) {
+                    std::vector<wgpu::BindGroupLayout> bind_group_layouts;
+                    bind_group_layouts.reserve(descriptor.layouts.size());
                     {
-                        auto layout_cache = layout_cache_ptr->lock();
-                        auto shader_cache = shader_cache_ptr->lock();
-                        auto shader_opt   = shader_cache->get(id, descriptor.shader, {});
-                        if (!shader_opt) return std::unexpected(shader_opt.error());
-                        module = *shader_opt.value();
-                        if (!descriptor.layouts.empty()) layout = layout_cache->get(device, descriptor.layouts);
+                        auto bind_group_layout_cache = bind_group_layout_cache_ptr->lock();
+                        for (const auto& layout_descriptor : descriptor.layouts) {
+                            bind_group_layouts.push_back(bind_group_layout_cache->get(device, layout_descriptor));
+                        }
                     }
-                    desc.setLabel(std::string_view(descriptor.label))
-                        .setLayout(layout)
-                        .setCompute(wgpu::ProgrammableStageDescriptor().setModule(module).setEntryPoint(
-                            descriptor.entry_point.transform([](auto&& s) { return std::string_view(s); })
-                                .value_or(std::string_view("main"))));
-                    auto pipeline = device.createComputePipeline(desc);
-                    if (!pipeline) return std::unexpected(PipelineError::CreationFailure);
-                    return Pipeline{ComputePipeline(std::move(pipeline))};
-                }),
+                    layout = layout_cache->get(device, bind_group_layouts, descriptor.push_constant_ranges);
+                }
+            }
+            desc.setLabel(std::string_view(descriptor.label))
+                .setLayout(layout)
+                .setCompute(wgpu::ComputeState().setModule(module).setEntryPoint(
+                    descriptor.entry_point.transform([](auto&& s) { return std::string_view(s); })
+                        .value_or(std::string_view("main"))));
+            auto pipeline = device.createComputePipeline(desc);
+            if (!pipeline) return std::unexpected(PipelineError::CreationFailure);
+            return Pipeline{ComputePipeline(std::move(pipeline))};
         };
+        schedule_creation(std::move(task));
     };
     auto pipeline_name = std::visit(utils::visitor{
                                         [](const RenderPipelineDescriptor& desc) { return desc.label; },
@@ -314,9 +444,12 @@ void PipelineServer::process_pipeline(CachedPipeline& cached_pipeline, CachedPip
         if (auto pipeline_error = std::get_if<PipelineError>(error)) {
             switch (*pipeline_error) {
                 case PipelineError::CreationFailure: {
+                    // Bevy treats creation failure as non-retryable (errors
+                    // surface through the wgpu error scope); a null pipeline is
+                    // a hard failure, so log once and leave the pipeline in the
+                    // error state instead of requeueing forever.
                     spdlog::error("[render.pipeline] Failed to create pipeline. Id: {}, name: {}", id.get(),
                                   pipeline_name);
-                    m_data->waiting_pipelines.insert(id);
                     break;
                 }
             }
@@ -337,7 +470,7 @@ void PipelineServer::process_pipeline(CachedPipeline& cached_pipeline, CachedPip
         }
     }
 
-    m_data->waiting_pipelines.insert(id);
+    waiting_pipelines_.insert(id);
 }
 void PipelineServer::process_pipeline_system(ResMut<PipelineServer> pipeline_server) {
     pipeline_server->process_queue();
@@ -345,11 +478,22 @@ void PipelineServer::process_pipeline_system(ResMut<PipelineServer> pipeline_ser
 void PipelineServer::extract_shaders(ResMut<PipelineServer> pipeline_server,
                                      Extract<Res<assets::Assets<Shader>>> shaders,
                                      Extract<EventReader<assets::AssetEvent<Shader>>> shader_events) {
-    auto shader_cache = pipeline_server->m_data->shader_cache->lock();
-    auto affected     = shader_cache->sync(shader_events.read(), *shaders);
-    for (CachedPipelineId id : affected) {
-        pipeline_server->m_data->pipelines[id].state = PipelineStateQueued{};
-        pipeline_server->m_data->waiting_pipelines.insert(id);
+    pipeline_server->sync_shader_events(shader_events.read(), *shaders);
+}
+void PipelineServer::sync_main_world_shaders(ResMut<PipelineServer> pipeline_server,
+                                             Res<assets::Assets<Shader>> shaders,
+                                             EventReader<assets::AssetEvent<Shader>> shader_events) {
+    pipeline_server->sync_shader_events(shader_events.read(), *shaders);
+}
+
+void PipelineServer::sync_shader_events(utils::input_iterable<assets::AssetEvent<Shader>> events,
+                                        const assets::Assets<Shader>& shaders) {
+    for (const auto& event : events) {
+        if (event.is_added() || event.is_modified()) {
+            if (auto shader = shaders.get(event.id)) set_shader(event.id, shader->get());
+        } else if (event.is_removed()) {
+            remove_shader(event.id);
+        }
     }
 }
 }  // namespace epix::render

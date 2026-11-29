@@ -1,9 +1,9 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
+#include <epix/app.hpp>
 #include <epix/assets.hpp>
+#include <epix/common.hpp>
 #include <epix/image.hpp>
 #include <tuple>
 #include <webgpu/webgpu.hpp>
@@ -17,24 +17,9 @@ EPIX_EXPORT struct DefaultImageSampler {
     /** @brief The default GPU sampler. */
     wgpu::Sampler sampler;
 };
-/** @brief GPU-side representation of an image: texture, view, and
- * sampler. */
-EPIX_EXPORT struct GPUImage {
-    /** @brief The GPU texture backing this image. */
-    wgpu::Texture texture;
-    /** @brief A texture view for binding this image in shaders. */
-    wgpu::TextureView view;
-    /** @brief The sampler used when sampling this image. */
-    wgpu::Sampler sampler;
+
+/** @brief Render texture integration (Bevy `bevy_render::texture::TexturePlugin`). */
+EPIX_EXPORT struct EPIX_API TexturePlugin {
+    void attach(app::App& app);
 };
 }  // namespace epix::render
-
-template <>
-struct epix::render::RenderAsset<epix::image::Image> {
-    using Param = std::
-        tuple<epix::ecs::Res<wgpu::Device>, epix::ecs::Res<wgpu::Queue>, epix::ecs::Res<render::DefaultImageSampler>>;
-    using ProcessedAsset = GPUImage;
-
-    ProcessedAsset process(image::Image&& asset, Param param);
-    RenderAssetUsage usage(const image::Image& asset) noexcept;
-};
