@@ -1,12 +1,12 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
 #include <cstdint>
 #include <epix/assets.hpp>
+#include <epix/common.hpp>
 #include <epix/ecs.hpp>
 #include <epix/image.hpp>
+#include <epix/utils.hpp>
 #include <optional>
 #include <string>
 #include <utility>
@@ -125,11 +125,56 @@ EPIX_EXPORT namespace epix::window {
         Fullscreen,
         BorderlessFullscreen,
     };
+
+    /** @brief A concrete window entity after primary-window resolution (Bevy
+     * `NormalizedWindowRef`). */
+    struct NormalizedWindowRef {
+        constexpr explicit NormalizedWindowRef(epix::ecs::Entity entity) noexcept : entity_(entity) {}
+        [[nodiscard]] constexpr epix::ecs::Entity entity() const noexcept { return entity_; }
+        bool operator==(const NormalizedWindowRef&) const noexcept = default;
+
+       private:
+        epix::ecs::Entity entity_;
+    };
+
+    namespace detail {
+    struct WindowRefPrimary {};
+    struct WindowRefEntity {
+        epix::ecs::Entity entity;
+    };
+    }  // namespace detail
+
+    /** @brief Reference to the primary window or to a specific window entity
+     * (Bevy `WindowRef`). */
+    struct WindowRef : std::variant<detail::WindowRefPrimary, detail::WindowRefEntity> {
+        using Primary = detail::WindowRefPrimary;
+        using Entity  = detail::WindowRefEntity;
+
+       private:
+        using Base = std::variant<Primary, Entity>;
+
+       public:
+        using Base::Base;
+        constexpr WindowRef() noexcept : Base(Primary{}) {}
+        [[nodiscard]] std::optional<NormalizedWindowRef> normalize(
+            std::optional<epix::ecs::Entity> primary_window) const {
+            return std::visit(utils::visitor{[&](const Primary&) -> std::optional<NormalizedWindowRef> {
+                                                 return primary_window.transform([](epix::ecs::Entity entity) {
+                                                     return NormalizedWindowRef(entity);
+                                                 });
+                                             },
+                                             [](const Entity& entity) -> std::optional<NormalizedWindowRef> {
+                                                 return NormalizedWindowRef(entity.entity);
+                                             }},
+                              *this);
+        }
+    };
+
     /** @brief Main window configuration component.
      *
      * Controls position, size, cursor, decorations, fullscreen mode, and
      * other OS-level window properties. Attach to an entity to create a
-     * native window through a windowing backend (GLFW or SFML).
+     * native window through a windowing backend (SDL3).
      */
     struct Window {
         /** @brief How the position is interpreted. Changing this recalculates
@@ -141,8 +186,15 @@ EPIX_EXPORT namespace epix::window {
          * Usually equals `pos` when pos_type is TopLeft and monitor is 0. */
         std::pair<int, int> final_pos = {0, 0};
 
-        /** @brief Size of the window in pixels. */
+        /** @brief Logical size of the window in platform coordinates. */
         std::pair<int, int> size = {1280, 720};
+        /** @brief Drawable framebuffer size in physical pixels (read-only).
+         * This can differ from `size` on
+         * high-DPI displays. */
+        std::pair<int, int> physical_size = {1280, 720};
+        /** @brief Logical-to-physical DPI scale reported by the backend
+         * (read-only). */
+        float scale_factor = 1.0f;
 
         /** @brief Cursor position (x, y) in client-area coordinates.
          *
@@ -199,6 +251,11 @@ EPIX_EXPORT namespace epix::window {
         CompositeAlphaMode composite_alpha_mode = CompositeAlphaMode::Auto;
         /** @brief Presentation/vsync mode. */
         PresentMode present_mode = PresentMode::AutoNoVsync;
+        /** @brief Optional upper limit on frames queued for presentation.
+         * When omitted, the renderer uses Bevy's default of two. A supplied
+         * value must be nonzero, corresponding to Bevy's
+         * `Option<NonZeroU32>`. */
+        std::optional<std::uint32_t> desired_maximum_frame_latency;
 
         /** @brief Z-ordering level relative to other windows. */
         WindowLevel window_level = WindowLevel::Normal;
@@ -242,4 +299,16 @@ struct CachedWindowMut : Window {};  // component for caching window state.
  * between frames.
  */
 EPIX_EXPORT using CachedWindow = const CachedWindowMut;  // user can only access cached window as const.
+
+/** @brief Resource holding the system clipboard text.
+ *
+ * Backend-independent. A windowing backend refreshes `text` from the OS each
+ * frame and, when another system has written to this resource, pushes the new
+ * value to the OS clipboard — so writing `text` is the request to set the
+ * clipboard, and there is no event for it.
+ */
+EPIX_EXPORT struct Clipboard {
+    /** @brief The clipboard text. */
+    std::string text;
+};
 }  // namespace epix::window
