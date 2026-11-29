@@ -5,6 +5,7 @@
 #include <epix/extract.hpp>
 #include <epix/render/schedule.hpp>
 #include <ranges>
+#include <unordered_set>
 
 #include "camera_systems.hpp"
 
@@ -108,17 +109,24 @@ void release_view_attachments(
     Commands commands,
     Res<ExtractedWindows> windows,
     ResMut<epix::render::view::ViewTargetAttachments> outputs,
-    Query<Item<Entity, const epix::render::camera::ExtractedCamera&>, With<epix::render::view::ViewTarget>> cameras) {
-    // Drop references to the old swapchain view before reconfiguring a surface
-    // (Bevy clear_view_attachments and cleanup_view_targets_for_resize).
+    Query<Item<Entity, const epix::render::view::ViewTarget&>> views) {
+    // Drop references to the old swapchain views before reconfiguring their surfaces.
+    // A camera can already have changed targets or become inactive in Extract.
+    std::unordered_set<WGPUTextureView> retiring_views;
+    for (const auto& window : windows->windows | std::views::values) {
+        if (!needs_surface_reconfigure(window)) continue;
+        if (window.swapchain_texture_view) retiring_views.insert(window.swapchain_texture_view.raw());
+
+        // A presented image no longer has a handle in ExtractedWindow, but last
+        // frame's attachments can still share its view with a ViewTarget.
+        const ::epix::camera::NormalizedRenderTarget target{NormalizedWindowRef{window.entity}};
+        if (const auto output = outputs->attachments.find(target.identity()); output != outputs->attachments.end())
+            retiring_views.insert(output->second.view().raw());
+    }
     outputs->attachments.clear();
-    if (std::ranges::none_of(windows->windows | std::views::values, needs_surface_reconfigure)) return;
-    for (auto&& [entity, camera] : cameras.iter()) {
-        if (!camera.target) continue;
-        const auto* ref = std::get_if<NormalizedWindowRef>(&*camera.target);
-        if (!ref) continue;
-        auto window = windows->windows.find(ref->entity());
-        if (window != windows->windows.end() && needs_surface_reconfigure(window->second))
+    if (retiring_views.empty()) return;
+    for (auto&& [entity, view] : views.iter()) {
+        if (retiring_views.contains(view.output().view().raw()))
             commands.entity(entity).remove<epix::render::view::ViewTarget>();
     }
 }
