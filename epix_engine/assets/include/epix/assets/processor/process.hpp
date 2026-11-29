@@ -1,12 +1,11 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
 #include <spdlog/spdlog.h>
 
 #include <concepts>
 #include <cstddef>
+#include <epix/common.hpp>
 #include <epix/meta.hpp>
 #include <epix/utils.hpp>
 #include <exception>
@@ -33,7 +32,7 @@
 namespace epix::assets {
 
 // Forward declarations
-EPIX_EXPORT struct AssetProcessor;
+EPIX_EXPORT struct EPIX_API AssetProcessor;
 EPIX_EXPORT struct ProcessContext;
 
 // ---- Process Concept ----

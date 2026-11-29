@@ -1,25 +1,9 @@
 #include <gtest/gtest.h>
-#ifndef EPIX_IMPORT_STD
-#include <algorithm>
-#include <chrono>
-#include <cstddef>
-#include <cstdint>
-#include <filesystem>
-#include <memory>
-#include <thread>
-#include <tuple>
-#include <utility>
-#include <variant>
-#include <vector>
-#endif
-#ifdef EPIX_IMPORT_STD
-import std;
-#endif
-import epix.assets;
-import epix.ecs;
-import epix.app;
-import epix.shader;
-import epix.task;
+
+#include <epix/assets.hpp>
+#include <epix/ecs.hpp>
+#include <epix/shader.hpp>
+#include <epix/task.hpp>
 
 using namespace epix::assets;
 using namespace epix::ecs;
@@ -41,6 +25,8 @@ bool wait_for_loaded(App& app,
         auto state = server.get_load_state(id);
         if (state.has_value() && std::holds_alternative<std::shared_ptr<AssetLoadError>>(*state)) return false;
         if (server.is_loaded_with_dependencies(id)) return true;
+        app.run_schedule(PreUpdate);
+        app.run_schedule(PostUpdate);
         app.run_schedule(Last);
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
@@ -105,8 +91,8 @@ TEST(SlangIrLoader, LoadsRawSlangModuleFile) {
                                  AssetSourceBuilder::create([source_dir]() -> std::unique_ptr<AssetReader> {
                                      return std::make_unique<MemoryAssetReader>(source_dir);
                                  }));
-    plugin.attach(app);
-    ShaderPlugin{}.attach(app);
+    app.add_plugins(plugin);
+    app.add_plugins(ShaderPlugin{});
 
     app.run_schedule(Startup);
     auto& server = app.resource<AssetServer>();

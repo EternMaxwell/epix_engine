@@ -3,6 +3,7 @@
 #include <asio/co_spawn.hpp>
 #include <asio/detached.hpp>
 #include <asio/io_context.hpp>
+#include <atomic>
 #include <epix/assets.hpp>
 #include <epix/async_channel.hpp>
 #include <epix/ecs.hpp>
@@ -10,6 +11,8 @@
 #include <epix/shader.hpp>
 #include <epix/task.hpp>
 #include <webgpu/webgpu.hpp>
+#include <memory>
+#include <stdexcept>
 
 using namespace epix::assets;
 using namespace epix::ecs;
@@ -25,6 +28,28 @@ struct IoTaskPoolInit {
 }  // namespace
 
 namespace {
+
+// Like Bevy's memory-backed processor fixture (processor/tests.rs:330-375),
+// these shader/metadata tests do not exercise persistent transaction recovery.
+// Do not let separate in-memory apps contend for the default on-disk log.
+struct FixtureTransactionLog final : ProcessorTransactionLog {
+    std::expected<void, std::string> begin_processing(const AssetPath&) override { return {}; }
+    std::expected<void, std::string> end_processing(const AssetPath&) override { return {}; }
+    std::expected<void, std::string> unrecoverable() override { return {}; }
+};
+
+struct FixtureTransactionLogFactory final : ProcessorTransactionLogFactory {
+    std::shared_ptr<std::atomic<unsigned>> created;
+
+    explicit FixtureTransactionLogFactory(std::shared_ptr<std::atomic<unsigned>> count)
+        : created(std::move(count)) {}
+
+    std::expected<std::vector<LogEntry>, std::string> read() const override { return std::vector<LogEntry>{}; }
+    std::expected<std::unique_ptr<ProcessorTransactionLog>, std::string> create_new_log() const override {
+        ++*created;
+        return std::make_unique<FixtureTransactionLog>();
+    }
+};
 
 static auto make_bytes(std::string_view text) {
     auto bytes = std::as_bytes(std::span(text));
@@ -67,6 +92,7 @@ AssetSourceBuilder make_processed_memory_source_builder(const memory::Directory&
 struct ProcessedShaderEnv {
     App app;
     memory::Directory processed_dir;
+    std::shared_ptr<std::atomic<unsigned>> transaction_logs_created;
 };
 
 ProcessedShaderEnv make_processed_shader_env(const memory::Directory& source_dir, bool watching = false) {
@@ -78,11 +104,16 @@ ProcessedShaderEnv make_processed_shader_env(const memory::Directory& source_dir
     plugin.watch_for_changes_override = watching;
     plugin.register_asset_source(AssetSourceId{},
                                  make_processed_memory_source_builder(source_dir, processed_dir, watching));
-    plugin.attach(app);
+    app.add_plugins(plugin);
+
+    auto created = std::make_shared<std::atomic<unsigned>>(0);
+    if (!app.resource<AssetProcessor>().get_data()->set_log_factory(
+            std::make_unique<FixtureTransactionLogFactory>(created)))
+        throw std::logic_error("Shader fixture must install its isolated transaction log before Startup");
 
     ShaderPlugin shader_plugin;
-    shader_plugin.attach(app);
-    return {std::move(app), processed_dir};
+    app.add_plugins(shader_plugin);
+    return {std::move(app), processed_dir, std::move(created)};
 }
 
 bool preprocess_shader_assets(ProcessedShaderEnv& env, std::initializer_list<std::string_view> paths) {
@@ -114,11 +145,23 @@ bool wait_for_loaded(App& app, const AssetServer& server, const UntypedAssetId& 
     std::atomic<bool> stop{false};
     std::thread pump([&app, &stop]() {
         while (!stop.load(std::memory_order_relaxed)) {
+            app.run_schedule(PreUpdate);
+            app.run_schedule(PostUpdate);
             app.run_schedule(Last);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     });
-    bool loaded = server.wait_for_asset_id(id).has_value();
+    // A safety deadline, for the same reason its sibling below has one: a single
+    // `wait_for_asset_id` call blocks the calling thread until the load settles, so a
+    // load that never settles hangs the whole test - under `ctest -j` that showed up as
+    // the suite stalling at 110/111 with this binary alive (batches 134, 138, 141, 155,
+    // 160). Retrying against a deadline turns a hang into a failure.
+    bool loaded         = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(2);
+    while (!loaded && std::chrono::steady_clock::now() < deadline) {
+        loaded = server.wait_for_asset_id(id).has_value();
+        if (!loaded) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
     stop.store(true, std::memory_order_relaxed);
     pump.join();
     return loaded;
@@ -128,6 +171,7 @@ bool wait_for_loaded_allow_transient_errors(App& app, const AssetServer& server,
     std::atomic<bool> stop{false};
     std::thread pump([&app, &stop]() {
         while (!stop.load(std::memory_order_relaxed)) {
+            app.run_schedule(PreUpdate);
             app.run_schedule(PostUpdate);
             app.run_schedule(Last);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -155,6 +199,7 @@ bool wait_until_not_loaded_with_dependencies(App& app, const AssetServer& server
     std::atomic<bool> stop{false};
     std::thread pump([&app, &stop]() {
         while (!stop.load(std::memory_order_relaxed)) {
+            app.run_schedule(PreUpdate);
             app.run_schedule(PostUpdate);
             app.run_schedule(Last);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -196,7 +241,7 @@ static AssetProcessor make_processor_for_direct_test() {
     App app = App::create();
     AssetPlugin plugin;
     plugin.mode = AssetServerMode::Processed;
-    plugin.attach(app);
+    app.add_plugins(plugin);
     auto res = app.get_resource<AssetProcessor>();
     EXPECT_TRUE(res.has_value());
     return res->get();
@@ -235,6 +280,20 @@ static void install_test_shader_cache(App& app, int& load_count) {
 }
 
 }  // namespace
+
+TEST(ShaderProcessingFixture, MemoryBackedAppsUseIndependentTransactionLogs) {
+    auto first = make_processed_shader_env(memory::Directory::create({}));
+    auto second = make_processed_shader_env(memory::Directory::create({}));
+    ASSERT_NE(first.transaction_logs_created, second.transaction_logs_created);
+    EXPECT_EQ(first.transaction_logs_created->load(), 0u);
+    EXPECT_EQ(second.transaction_logs_created->load(), 0u);
+    ASSERT_TRUE(preprocess_shader_assets(first, {}));
+    EXPECT_EQ(first.transaction_logs_created->load(), 1u);
+    EXPECT_EQ(second.transaction_logs_created->load(), 0u);
+    ASSERT_TRUE(preprocess_shader_assets(second, {}));
+    EXPECT_EQ(first.transaction_logs_created->load(), 1u);
+    EXPECT_EQ(second.transaction_logs_created->load(), 1u);
+}
 
 TEST(ShaderProcessingWgsl, WritesProcessedShaderAssetAndPreservesImports) {
     auto source      = memory::Directory::create({});
@@ -415,7 +474,11 @@ TEST(ShaderProcessingSlangModule, ProcessEnabledManualCustomDepIsVisibleAndCompi
     auto dep_handle = server.add(std::move(dep));
 
     // Flush Added/Modified events before startup so the processor-side mirror sees the dep.
+    // Bevy's placement: internal events in `PreUpdate`, the event flush in `PostUpdate`
+    // (`bevy_asset/src/lib.rs:424-439`, `:659-664`).
     env.app.run_schedule(PreStartup);
+    env.app.run_schedule(PreUpdate);
+    env.app.run_schedule(PostUpdate);
     env.app.run_schedule(Last);
     ASSERT_TRUE(server.is_loaded_with_dependencies(dep_handle.id()));
 
@@ -475,6 +538,8 @@ TEST(ShaderProcessingSlangModule, ConcurrentIrProcessingWithRegistryUpdatesRemai
 
     // Ensure initial provider registration before processing begins.
     env.app.run_schedule(PreStartup);
+    env.app.run_schedule(PreUpdate);
+    env.app.run_schedule(PostUpdate);
     env.app.run_schedule(Last);
 
     env.app.run_schedule(Startup);
@@ -491,7 +556,9 @@ TEST(ShaderProcessingSlangModule, ConcurrentIrProcessingWithRegistryUpdatesRemai
         dep_updated.import_path = ShaderImport::custom(std::filesystem::path("utility/helper"));
         auto replaced           = shaders.insert(dep_id, dep_updated);
         ASSERT_TRUE(replaced.has_value());
-        env.app.run_schedule(Last);
+        env.app.run_schedule(PreUpdate);
+    env.app.run_schedule(PostUpdate);
+    env.app.run_schedule(Last);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
@@ -545,6 +612,8 @@ TEST(ShaderProcessingSlangModule, ManualCustomProviderModifyReloadsDependentRoot
     auto dep_id     = dep_handle.id();
 
     env.app.run_schedule(PreStartup);
+    env.app.run_schedule(PreUpdate);
+    env.app.run_schedule(PostUpdate);
     env.app.run_schedule(Last);
     env.app.run_schedule(Startup);
 
@@ -709,6 +778,8 @@ TEST(ShaderProcessingSlangModule, ManualCustomProviderImportPathRemovalReloadsDe
     auto dep_id     = dep_handle.id();
 
     env.app.run_schedule(PreStartup);
+    env.app.run_schedule(PreUpdate);
+    env.app.run_schedule(PostUpdate);
     env.app.run_schedule(Last);
     env.app.run_schedule(Startup);
 

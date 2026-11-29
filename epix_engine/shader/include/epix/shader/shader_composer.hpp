@@ -1,8 +1,7 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
+#include <epix/common.hpp>
 #include <expected>
 #include <span>
 #include <string>
@@ -46,7 +45,7 @@ EPIX_EXPORT struct ComposeError {
  *
  * This is only for WGSL. Slang uses its own import system.
  */
-EPIX_EXPORT struct ShaderComposer {
+EPIX_EXPORT struct EPIX_API ShaderComposer {
     /** @brief Register one WGSL module.
      *
      * `module_name` must match what appears in source, for example
@@ -69,7 +68,10 @@ EPIX_EXPORT struct ShaderComposer {
     /** @brief Compose one WGSL source string.
      *
      * This expands all `#import ...` directives and evaluates simple
-     * conditionals like `#ifdef`, `#ifndef`, `#if`, `#else`, and `#endif`.
+     * conditionals like `#ifdef`, `#ifndef`, `#if`, `#else ifdef`,
+     * `#else ifndef`, `#else if`, `#else`, and `#endif`. Comparisons use the
+     * definition's bool/i32/u32 type; invalid values and unbalanced scopes
+     * return ParseError, including conditions inside inactive branches.
      * The returned string is the final WGSL text ready to pass to shader
      * module creation.
      */
@@ -90,10 +92,10 @@ EPIX_EXPORT struct ShaderComposer {
                                                                               std::span<const ShaderDefVal> b = {});
 
     // Evaluate a single #if / #ifdef / #ifndef condition against defs.
-    // Returns true if the block should be included.
-    static bool eval_condition(std::string_view directive,
-                               std::string_view expr,
-                               const std::unordered_map<std::string, const ShaderDefVal*>& defs);
+    // Native preprocessing evaluates comparisons even inside inactive scopes.
+    static std::expected<bool, std::string> eval_condition(
+        std::string_view directive, std::string_view expr,
+        const std::unordered_map<std::string, const ShaderDefVal*>& defs);
 
     // Internal recursive compose.
     // visiting: set of module names currently being inlined (cycle detection).

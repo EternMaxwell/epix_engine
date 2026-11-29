@@ -1,14 +1,15 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
 #include <cassert>
+#include <compare>
 #include <concepts>
 #include <epix/async_channel.hpp>
+#include <epix/common.hpp>
 #include <epix/utils.hpp>
 #include <expected>
 #include <format>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -52,7 +53,7 @@ struct StrongHandle : NonCopyNonMove {
     ~StrongHandle();
 };
 /** @brief Forward declaration. */
-EPIX_EXPORT struct UntypedHandle;
+EPIX_EXPORT struct EPIX_API UntypedHandle;
 /** @brief Forward declaration for make_strong. */
 EPIX_EXPORT template <Asset T>
 struct Assets;
@@ -86,7 +87,8 @@ struct Handle {
     /** @brief Move-construct from an UntypedHandle (throws on type mismatch). */
     Handle(UntypedHandle&& handle);
 
-    Handle()                               = delete;
+    /** @brief Non-owning handle to this type's assignable default asset. */
+    Handle() noexcept : ref(AssetId<T>{}) {}
     Handle(const Handle& other)            = default;
     Handle(Handle&& other)                 = default;
     Handle& operator=(const Handle& other) = default;
@@ -116,8 +118,17 @@ struct Handle {
         return *this;
     }
 
-    /** @brief Equality comparison between two handles. */
-    bool operator==(const Handle& other) const noexcept { return ref == other.ref; }
+    /** @brief Compare asset identity, independently of ownership. */
+    bool operator==(const Handle& other) const noexcept { return id() == other.id(); }
+    /** @brief Order handles by their asset ids. */
+    std::strong_ordering operator<=>(const Handle& other) const noexcept { return id() <=> other.id(); }
+    /** @brief Compare typed/untyped identity without an implicit downcast.
+     *  C++20 supplies the reversed operation; only an actual UntypedHandle matches. */
+    template <std::same_as<UntypedHandle> U>
+    bool operator==(const U& other) const noexcept;
+    /** @brief Compare mixed handles by id; different asset types are unordered. */
+    template <std::same_as<UntypedHandle> U>
+    std::partial_ordering operator<=>(const U& other) const noexcept;
     /** @brief Check if this is a strong (reference-counted) handle. */
     bool is_strong() const noexcept { return std::holds_alternative<std::shared_ptr<StrongHandle>>(ref); }
     /** @brief Check if this is a weak (id-only) handle. */
@@ -139,10 +150,10 @@ struct Handle {
     }
     /** @brief Convert this typed handle to an UntypedHandle. */
     UntypedHandle untyped() const noexcept;
-    /** @brief Upgrade this weak handle to a strong one if the asset exists.
+    /** @brief Epix extension: upgrade an existing weak indexed handle.
      *  If already strong, does nothing. If weak and the asset is found in
-     *  `assets`, upgrades to a strong reference-counted handle.
-     *  Matches bevy_asset's Handle::make_strong. */
+     *  `assets`, upgrades to a strong reference-counted handle. UUID handles
+     *  remain nonowning. Bevy 0.18 has no equivalent Handle::make_strong API. */
     void make_strong(Assets<T>& assets);
     /** @brief Implicit conversion to the underlying AssetId. */
     operator AssetId<T>() const noexcept { return id(); }
@@ -154,7 +165,7 @@ struct Handle {
 /** @brief Type-erased handle to an asset of any type.
  *  Works like Handle<T> but stores a type_index at runtime.
  *  Can be converted to Handle<T> via try_typed() / typed(). */
-EPIX_EXPORT struct UntypedHandle {
+EPIX_EXPORT struct EPIX_API UntypedHandle {
    private:
     std::variant<std::shared_ptr<StrongHandle>, UntypedAssetId> ref;
 
@@ -189,8 +200,13 @@ EPIX_EXPORT struct UntypedHandle {
         return *this;
     }
 
-    /** @brief Equality comparison. */
-    bool operator==(const UntypedHandle& other) const noexcept { return ref == other.ref; }
+    /** @brief Compare asset identity, including its type, independently of ownership. */
+    bool operator==(const UntypedHandle& other) const noexcept { return id() == other.id(); }
+    /** @brief Order ids within one asset type; different types are unordered. */
+    std::partial_ordering operator<=>(const UntypedHandle& other) const noexcept {
+        if (type_id() != other.type_id()) return std::partial_ordering::unordered;
+        return id().id <=> other.id().id;
+    }
     /** @brief Check if this is a strong (reference-counted) handle. */
     bool is_strong() const noexcept { return std::holds_alternative<std::shared_ptr<StrongHandle>>(ref); }
     /** @brief Check if this is a weak (id-only) handle. */
@@ -254,6 +270,21 @@ EPIX_EXPORT struct UntypedHandle {
     template <typename T>
     friend struct Handle;
 };
+
+template <typename T>
+template <std::same_as<UntypedHandle> U>
+bool Handle<T>::operator==(const U& other) const noexcept {
+    return id() == other.id();
+}
+
+template <typename T>
+template <std::same_as<UntypedHandle> U>
+std::partial_ordering Handle<T>::operator<=>(const U& other) const noexcept {
+    const auto other_id = other.id();
+    if (other_id.type != meta::type_id<T>{}) return std::partial_ordering::unordered;
+    return id() <=> AssetId<T>(other_id.id);
+}
+
 template <typename T>
 Handle<T>::Handle(const UntypedHandle& handle) {
     if (handle.type() != meta::type_id<T>{}) {
@@ -301,7 +332,7 @@ Handle<T>& Handle<T>::operator=(UntypedHandle&& other) {
     return *this;
 }
 
-EPIX_EXPORT struct HandleProvider {
+EPIX_EXPORT struct EPIX_API HandleProvider {
    private:
     AssetIndexAllocator index_allocator;
     epix::async_channel::Sender<DestructionEvent> event_sender;
@@ -352,3 +383,19 @@ Handle<T> uuid_handle(std::string_view uuid_str) {
 }
 
 }  // namespace epix::assets
+
+EPIX_EXPORT namespace std {
+    template <typename T>
+    struct hash<epix::assets::Handle<T>> {
+        std::size_t operator()(const epix::assets::Handle<T>& handle) const noexcept {
+            return std::hash<epix::assets::AssetId<T>>{}(handle.id());
+        }
+    };
+
+    template <>
+    struct hash<epix::assets::UntypedHandle> {
+        std::size_t operator()(const epix::assets::UntypedHandle& handle) const noexcept {
+            return std::hash<epix::assets::UntypedAssetId>{}(handle.id());
+        }
+    };
+}  // namespace std

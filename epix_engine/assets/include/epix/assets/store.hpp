@@ -1,7 +1,5 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
 #include <spdlog/spdlog.h>
 
@@ -9,6 +7,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <epix/common.hpp>
 #include <epix/ecs.hpp>
 #include <epix/utils.hpp>
 #include <exception>
@@ -25,14 +24,15 @@
 #include <variant>
 #include <vector>
 #endif
+#include <epix/assets/asset_changed.hpp>
 #include <epix/assets/concepts.hpp>
 #include <epix/assets/handle.hpp>
 
 namespace epix::assets {
 /** @brief Forward declaration of AssetServer. */
-EPIX_EXPORT struct AssetServer;
+EPIX_EXPORT struct EPIX_API AssetServer;
 
-bool asset_server_process_handle_destruction(const AssetServer& server, const UntypedAssetId& id);
+EPIX_API bool asset_server_process_handle_destruction(const AssetServer& server, const UntypedAssetId& id);
 
 template <typename T>
 struct Entry {
@@ -138,7 +138,7 @@ struct AssetStorage {
         }
         bool res = m_storage[index.index()]->asset.has_value();
         m_storage[index.index()]->asset.emplace(std::forward<Args>(args)...);
-        m_size++;
+        if (!res) m_size++;
         return res;
     }
 
@@ -330,7 +330,7 @@ struct AssetEvent {
     }
 };
 
-void log_asset_error(const AssetError& err, const std::string_view& header, const std::string_view& operation);
+EPIX_API void log_asset_error(const AssetError& err, const std::string_view& header, const std::string_view& operation);
 
 /** @brief A collection of asset handles loaded from a directory/folder.
  *  Matches bevy_asset's LoadedFolder. */
@@ -532,19 +532,19 @@ struct Assets {
     }
 
     /**
-     * @brief Create a strong handle to the asset at the given index.
+     * @brief Create a strong handle to an existing indexed asset.
      *
      * This will increment the reference count of the asset and return a strong
-     * handle to it. If the asset is not valid, std::nullopt is returned.
+     * handle to it. UUID assets do not support strong ownership. Missing
+     * assets and UUID ids return an AssetError.
      *
      * @param id The asset identifier.
      * @return The strong handle to the asset, or an error if not found.
      */
     std::expected<Handle<T>, AssetError> get_strong_handle(const AssetId<T>& id) {
-        return try_get(id).and_then([this, &id](const T& asset) -> std::expected<Handle<T>, AssetError> {
-            std::visit(utils::visitor{[this](const AssetIndex& index) { m_references[index.index()]++; },
-                                      [this](const uuids::uuid& id) { m_mapped_assets_ref.at(id)++; }},
-                       id);
+        if (id.is_uuid()) return std::unexpected(AssetNotPresent(std::get<uuids::uuid>(id)));
+        return try_get(id).and_then([this, &id](const T&) -> std::expected<Handle<T>, AssetError> {
+            m_references[std::get<AssetIndex>(id).index()]++;
             return m_handle_provider->get_handle(id, false, std::nullopt);
         });
     }
@@ -825,7 +825,20 @@ struct Assets {
     }
 
     /** @brief System that flushes cached asset events to the event writer. */
-    static void asset_events(ecs::ResMut<Assets<T>> assets, ecs::EventWriter<AssetEvent<T>> writer) {
+    static void asset_events(ecs::ResMut<Assets<T>> assets,
+                             ecs::EventWriter<AssetEvent<T>> writer,
+                             std::optional<ecs::ResMut<detail::AssetChanges<T>>> asset_changes,
+                             ecs::SystemChangeTick ticks) {
+        if (asset_changes && !assets->m_cached_events.empty()) {
+            auto& changes = asset_changes->get_mut();
+            for (const auto& event : assets->m_cached_events) {
+                if (event.is_removed() || event.is_unused()) {
+                    changes.remove(event.id);
+                } else {
+                    changes.insert(event.id, ticks.this_run());
+                }
+            }
+        }
         for (auto&& event : assets->m_cached_events) {
             writer.write(event);
         }
@@ -833,8 +846,7 @@ struct Assets {
     }
 };
 
-/** @brief Out-of-line definition of Handle<T>::make_strong (requires complete Assets<T>).
- *  Matches bevy_asset's Handle::make_strong. */
+/** @brief Epix's weak-index upgrade extension (requires complete Assets<T>). */
 template <typename T>
 void Handle<T>::make_strong(Assets<T>& assets) {
     if (is_strong()) return;

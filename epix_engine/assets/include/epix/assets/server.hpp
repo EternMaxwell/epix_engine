@@ -1,11 +1,10 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
 #include <spdlog/spdlog.h>
 
 #include <concepts>
+#include <epix/common.hpp>
 #include <epix/ecs.hpp>
 #include <epix/meta.hpp>
 #include <epix/task.hpp>
@@ -63,7 +62,7 @@ EPIX_EXPORT struct MissingAssetSourceError {
 
 /** @brief Central server that manages asset loading, tracking, and lifecycle.
  *  Thread-safe: all accesses go through internal RwLock guards. */
-EPIX_EXPORT struct AssetServer {
+EPIX_EXPORT struct EPIX_API AssetServer {
    private:
     std::shared_ptr<AssetServerData> data;
 
@@ -478,7 +477,7 @@ EPIX_EXPORT struct AssetServer {
     bool process_handle_destruction(const UntypedAssetId& id) const;
 
     /** @brief Process internal asset events (called from system). */
-    static void handle_internal_events(ecs::ParamSet<ecs::World&, ecs::Res<AssetServer>> params);
+    static void handle_internal_events(ecs::World& world);
 
    private:
     /** @brief Increment started_load_tasks counter while caller holds the infos write lock.

@@ -24,6 +24,7 @@ module;
 #include <zpp_bits.h>
 
 #include <asio/awaitable.hpp>
+#include <stdexec/execution.hpp>
 
 export module epix.shader;
 #ifdef EPIX_IMPORT_STD

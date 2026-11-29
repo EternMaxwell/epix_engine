@@ -1,9 +1,8 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
 #include <cstdint>
+#include <epix/common.hpp>
 #include <epix/ecs.hpp>
 #include <epix/utils.hpp>
 #include <expected>
@@ -83,7 +82,7 @@ EPIX_EXPORT struct ShaderCacheSource {
  * - Slang compilation failed,
  * - backend shader-module creation failed.
  */
-EPIX_EXPORT struct ShaderCacheError {
+EPIX_EXPORT struct EPIX_API ShaderCacheError {
     /** @brief The requested shader asset is missing from the cache. */
     struct ShaderNotLoaded {
         assets::AssetId<Shader> id;
@@ -187,7 +186,7 @@ EPIX_EXPORT struct ShaderCacheError {
  * caches compiled modules by definition set, and tells you which pipelines need
  * to rebuild when something changes.
  */
-EPIX_EXPORT struct ShaderCache {
+EPIX_EXPORT struct EPIX_API ShaderCache {
     /** @brief Callback that turns final WGSL or SPIR-V into a backend shader module. */
     using LoadModuleFn = std::function<std::expected<wgpu::ShaderModule, ShaderCacheError>(
         const wgpu::Device&, const ShaderCacheSource&, ValidateShader)>;
@@ -220,8 +219,8 @@ EPIX_EXPORT struct ShaderCache {
 
     /** @brief Apply a batch of shader asset events, and return affected pipelines.
      *
-     * `set_shader` when `LoadedWithDependencies` or `Modified`, this will take the shader from `shaders` to this cache.
-     * `remove` when `Unused` (but not `Removed`, removed asset may still have living handles).
+     * `Added` and `Modified` publish the asset; `Removed` removes it. `Unused`
+     * and `LoadedWithDependencies` are ignored, as in Bevy's pipeline cache.
      *
      * The return value is the full list of pipelines that should rebuild.
      */
