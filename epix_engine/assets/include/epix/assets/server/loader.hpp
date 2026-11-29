@@ -1,11 +1,10 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
-#include <asio/awaitable.hpp>
 #include <concepts>
 #include <cstddef>
+#include <epix/common.hpp>
+#include <epix/ecs.hpp>
 #include <epix/meta.hpp>
 #include <epix/utils.hpp>
 #include <exception>
@@ -16,6 +15,7 @@
 #include <ranges>
 #include <span>
 #include <stdexcept>
+#include <stdexec/execution.hpp>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -50,7 +50,7 @@ std::exception_ptr asset_loader_error_to_exception(const E& err) {
     }
 }
 
-EPIX_EXPORT struct AssetServer;
+EPIX_EXPORT struct EPIX_API AssetServer;
 struct AssetInfos;
 EPIX_EXPORT struct ProcessContext;
 EPIX_EXPORT struct LoadContext;
@@ -66,9 +66,9 @@ template <typename T>
 struct ErasedAssetLoaderImpl;
 
 EPIX_EXPORT struct AssetContainer {
-    virtual ~AssetContainer()                                         = default;
-    virtual meta::type_index type() const                             = 0;
-    virtual void insert(const UntypedAssetId& id, core::World& world) = 0;
+    virtual ~AssetContainer()                                        = default;
+    virtual meta::type_index type() const                            = 0;
+    virtual void insert(const UntypedAssetId& id, ecs::World& world) = 0;
     /** @brief Visit all asset handle dependencies within this container.
      *  Matches bevy_asset's VisitAssetDependencies::visit_dependencies. */
     virtual void visit_dependencies(utils::function_ref<void(UntypedAssetId)> visit) const {}
@@ -76,7 +76,7 @@ EPIX_EXPORT struct AssetContainer {
 struct LabeledAsset;
 
 /** @brief Type-erased loaded asset with dependency tracking. */
-EPIX_EXPORT struct ErasedLoadedAsset {
+EPIX_EXPORT struct EPIX_API ErasedLoadedAsset {
    private:
     std::unique_ptr<AssetContainer> value;
     std::unordered_set<UntypedAssetId> dependencies;
@@ -151,7 +151,7 @@ struct AssetContainerImpl : AssetContainer {
     AssetContainerImpl(T&& asset) : asset(std::move(asset)) {}
     ~AssetContainerImpl() override = default;
     meta::type_index type() const override { return meta::type_id<T>{}; }
-    void insert(const UntypedAssetId& id, core::World& world) override {
+    void insert(const UntypedAssetId& id, ecs::World& world) override {
         auto&& assets                       = world.resource_mut<Assets<T>>();
         [[maybe_unused]] auto insert_result = assets.insert(id.typed<T>(), std::move(asset));
     }
@@ -393,12 +393,12 @@ EPIX_EXPORT using WaitForAssetError =
 
 /** @brief Format an AssetLoadError into either a human-readable string or an exception_ptr.
  *  Used to populate UntypedAssetLoadFailedEvent and AssetLoadFailedEvent. */
-EPIX_EXPORT std::variant<std::string, std::exception_ptr> format_asset_load_error(const AssetLoadError& error);
+EPIX_EXPORT EPIX_API std::variant<std::string, std::exception_ptr> format_asset_load_error(const AssetLoadError& error);
 
 /** @brief Log an AssetLoadError via spdlog::error with a consistent "[asset_server]" prefix.
  *  @param error    The load error.
  *  @param path     The asset path being loaded (used for context in multi-part errors). */
-EPIX_EXPORT void log_asset_load_error(const AssetLoadError& error, const AssetPath& path);
+EPIX_EXPORT EPIX_API void log_asset_load_error(const AssetLoadError& error, const AssetPath& path);
 
 namespace internal_asset_event {
 struct Loaded {
@@ -419,7 +419,7 @@ using InternalAssetEvent =
 
 /** @brief A builder for performing nested asset loads within a LoadContext.
  *  Matches bevy_asset's NestedLoader. */
-EPIX_EXPORT struct NestedLoader;
+EPIX_EXPORT struct EPIX_API NestedLoader;
 
 EPIX_EXPORT struct LoadContext {
    private:
@@ -489,20 +489,24 @@ EPIX_EXPORT struct LoadContext {
      *  @tparam A The expected asset type.
      *  Matches bevy_asset's LoadContext::load_direct (async). */
     template <Asset A>
-    asio::awaitable<std::expected<LoadedAsset<A>, AssetLoadError>> load_direct(const AssetPath& path) const;
+    STDEXEC::task<std::expected<LoadedAsset<A>, AssetLoadError>> load_direct(const AssetPath& path) const;
 
     /** @brief Load an asset directly using an already-open reader.
      *  @tparam A The expected asset type.
      *  Matches bevy_asset's LoadContext::load_direct_with_reader. */
     template <Asset A>
-    asio::awaitable<std::expected<LoadedAsset<A>, AssetLoadError>> load_direct_with_reader(const AssetPath& path,
-                                                                                           Reader& reader) const;
+    STDEXEC::task<std::expected<LoadedAsset<A>, AssetLoadError>> load_direct_with_reader(const AssetPath& path,
+                                                                                         Reader& reader) const;
 
     /** @brief Begin a labeled asset scope, returning a new LoadContext
      *  whose path includes the given label. The caller is responsible for
      *  adding the resulting loaded asset via add_loaded_labeled_asset.
      *  Matches bevy_asset's LoadContext::begin_labeled_asset. */
-    LoadContext begin_labeled_asset() const { return LoadContext(m_server, m_path); }
+    LoadContext begin_labeled_asset() const {
+        auto child = LoadContext(m_server, m_path);
+        child.set_should_load_dependencies(should_load_dependencies());
+        return child;
+    }
 
     /** @brief Execute a callback with a scoped LoadContext for a labeled asset,
      *  and register the result under the given label.
@@ -529,7 +533,7 @@ EPIX_EXPORT struct LoadContext {
 
 /** @brief A builder for performing nested asset loads within a LoadContext.
  *  Matches bevy_asset's NestedLoader. */
-EPIX_EXPORT struct NestedLoader {
+EPIX_EXPORT struct EPIX_API NestedLoader {
    private:
     LoadContext& m_context;
     std::optional<MetaTransform> m_meta_transform = std::nullopt;
@@ -574,7 +578,7 @@ concept AssetLoader = requires(const T& t, Reader& reader, LoadContext& context)
     { t.extensions() } -> std::same_as<std::span<std::string_view>>;
     {
         t.load(reader, std::declval<const typename T::Settings&>(), context)
-    } -> std::same_as<asio::awaitable<std::expected<typename T::Asset, typename T::Error>>>;
+    } -> std::same_as<STDEXEC::task<std::expected<typename T::Asset, typename T::Error>>>;
     { asset_loader_error_to_exception(std::declval<const typename T::Error&>()) } -> std::same_as<std::exception_ptr>;
 };
 EPIX_EXPORT struct ErasedAssetLoader {
@@ -599,10 +603,10 @@ EPIX_EXPORT struct ErasedAssetLoader {
      *  Returns an error string on failure; use default_meta() when bytes are unavailable.
      *  Matches bevy_asset's ErasedAssetLoader::deserialize_meta. */
     virtual std::expected<std::unique_ptr<AssetMetaDyn>, std::string> deserialize_meta(
-        std::span<const std::byte> bytes) const                                                                    = 0;
-    virtual asio::awaitable<std::expected<ErasedLoadedAsset, std::exception_ptr>> load(Reader& reader,
-                                                                                       const Settings& settings,
-                                                                                       LoadContext& context) const = 0;
+        std::span<const std::byte> bytes, const AssetServer& asset_server) const                                  = 0;
+    virtual STDEXEC::task<std::expected<ErasedLoadedAsset, std::exception_ptr>> load(Reader& reader,
+                                                                                     const Settings& settings,
+                                                                                     LoadContext& context) const = 0;
 };
 template <typename T>
 struct ErasedAssetLoaderImpl : T, ErasedAssetLoader {
@@ -625,16 +629,16 @@ struct ErasedAssetLoaderImpl : T, ErasedAssetLoader {
         return m;
     }
     std::expected<std::unique_ptr<AssetMetaDyn>, std::string> deserialize_meta(
-        std::span<const std::byte> bytes) const override {
-        auto result = deserialize_asset_meta<typename T::Settings, EmptySettings>(bytes);
+        std::span<const std::byte> bytes, const AssetServer& asset_server) const override {
+        auto result = deserialize_asset_meta<typename T::Settings, EmptySettings>(bytes, asset_server);
         if (!result) {
             return std::unexpected(std::make_error_code(result.error()).message());
         }
         return std::make_unique<AssetMeta<typename T::Settings, EmptySettings>>(std::move(*result));
     }
-    asio::awaitable<std::expected<ErasedLoadedAsset, std::exception_ptr>> load(Reader& reader,
-                                                                               const Settings& settings,
-                                                                               LoadContext& context) const override {
+    STDEXEC::task<std::expected<ErasedLoadedAsset, std::exception_ptr>> load(Reader& reader,
+                                                                             const Settings& settings,
+                                                                             LoadContext& context) const override {
         try {
             auto* settings_ptr = dynamic_cast<const SettingsImpl<typename T::Settings>*>(&settings);
             if (!settings_ptr) {
@@ -655,7 +659,7 @@ struct ErasedAssetLoaderImpl : T, ErasedAssetLoader {
 
 /** @brief Concept for an asset saver. Savers write assets to a Writer.
  *  Implementations must provide: Asset, Settings, save().
- *  Matches bevy_asset's AssetSaver trait — associated type is named `Asset`. */
+ *  Matches bevy_asset's AssetSaver trait - associated type is named `Asset`. */
 EPIX_EXPORT template <typename T>
 concept AssetSaver = requires(const T& t, Writer& writer, const typename T::Settings& settings) {
     typename T::Asset;
@@ -666,7 +670,7 @@ concept AssetSaver = requires(const T& t, Writer& writer, const typename T::Sett
     requires std::is_default_constructible_v<typename T::Settings>;
     {
         t.save(writer, std::declval<SavedAsset<typename T::Asset>>(), settings, std::declval<const AssetPath&>())
-    } -> std::same_as<asio::awaitable<std::expected<typename T::OutputLoader::Settings, typename T::Error>>>;
+    } -> std::same_as<STDEXEC::task<std::expected<typename T::OutputLoader::Settings, typename T::Error>>>;
 };
 
 /** @brief Concept for an asset transformer. Transforms one asset type to another.
@@ -683,7 +687,7 @@ concept AssetTransformer = requires(const T& t, const typename T::Settings& sett
     requires std::is_default_constructible_v<typename T::Settings>;
     {
         t.transform(std::declval<TransformedAsset<typename T::AssetInput>>(), settings)
-    } -> std::same_as<asio::awaitable<std::expected<TransformedAsset<typename T::AssetOutput>, typename T::Error>>>;
+    } -> std::same_as<STDEXEC::task<std::expected<TransformedAsset<typename T::AssetOutput>, typename T::Error>>>;
 };
 
 // --- Template implementations for LoadContext / NestedLoader ---

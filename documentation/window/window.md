@@ -1,10 +1,10 @@
-﻿# Window
+# Window
 
 Component-based OS window — attach a `Window` to an entity to create and control a native window through the active windowing backend.
 
 ## Overview
 
-`Window` is the central configuration component. Spawning an entity with a `Window` causes the active backend (`GLFWPlugin` or `SFMLPlugin`) to create a native OS window. Mutating the component's fields on a subsequent frame causes the backend to apply the change (title, cursor, size limits, fullscreen mode, etc.). Read-only fields are written back by the backend each frame (focused, iconified, cursor position, etc.).
+`Window` is the central configuration component. Spawning an entity with a `Window` causes the active backend (`SDL3Plugin`) to create a native OS window. Mutating the component's fields on a subsequent frame causes the backend to apply the change (title, cursor, size limits, fullscreen mode, etc.). Read-only fields are written back by the backend each frame (focused, iconified, cursor position, etc.).
 
 The ECS entity representing the window is the authoritative identity. Events carry the entity ID so systems can route event handling per-window.
 
@@ -242,3 +242,27 @@ enum class WindowLevel { AlwaysOnBottom, Normal, AlwaysOnTop };
 ### `CompositeAlphaMode`
 
 Hint read by the **rendering system** for surface compositing — not applied by the windowing backend itself. `Auto` selects the best available mode.
+
+---
+
+## `Clipboard`
+
+Belongs to this module rather than to a backend, so any windowing backend can
+serve it. It holds the clipboard text and is kept in sync with the OS by the
+active backend each frame.
+
+**Writing the resource is the request to set the clipboard** — there is no event:
+
+```cpp
+void write_clip(ResMut<Clipboard> clipboard) {
+    clipboard->text = "hello";
+}
+
+void read_clip(Res<Clipboard> clipboard) {
+    const std::string& text = clipboard->text;
+}
+```
+
+The backend preserves a write instead of overwriting it with the OS value: it
+compares a modified `text` against the last value it pushed (see
+[the SDL3 backend](./sdl3-backend.md#clipboard) for the exact rule).

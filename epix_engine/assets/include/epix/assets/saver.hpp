@@ -1,10 +1,8 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
-#include <asio/awaitable.hpp>
 #include <concepts>
+#include <epix/common.hpp>
 #include <epix/meta.hpp>
 #include <exception>
 #include <expected>
@@ -12,6 +10,7 @@
 #include <optional>
 #include <ranges>
 #include <stdexcept>
+#include <stdexec/execution.hpp>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -121,10 +120,10 @@ struct SavedAsset {
 EPIX_EXPORT struct ErasedAssetSaver {
     virtual ~ErasedAssetSaver() = default;
     /** @brief Save a type-erased loaded asset to an async Writer. */
-    virtual asio::awaitable<std::expected<void, std::exception_ptr>> save(Writer& writer,
-                                                                          const ErasedLoadedAsset& asset,
-                                                                          const Settings& settings,
-                                                                          const AssetPath& asset_path) const = 0;
+    virtual STDEXEC::task<std::expected<void, std::exception_ptr>> save(Writer& writer,
+                                                                        const ErasedLoadedAsset& asset,
+                                                                        const Settings& settings,
+                                                                        const AssetPath& asset_path) const = 0;
     /** @brief Get the type name of this saver. */
     virtual std::string_view type_name() const noexcept = 0;
 };
@@ -138,10 +137,10 @@ struct ErasedAssetSaverImpl : T, ErasedAssetSaver {
 
     const T& as_concrete() const noexcept { return static_cast<const T&>(*this); }
 
-    asio::awaitable<std::expected<void, std::exception_ptr>> save(Writer& writer,
-                                                                  const ErasedLoadedAsset& asset,
-                                                                  const Settings& settings,
-                                                                  const AssetPath& asset_path) const override {
+    STDEXEC::task<std::expected<void, std::exception_ptr>> save(Writer& writer,
+                                                                const ErasedLoadedAsset& asset,
+                                                                const Settings& settings,
+                                                                const AssetPath& asset_path) const override {
         try {
             auto* typed_settings = dynamic_cast<const typename T::Settings*>(&settings);
             if (!typed_settings) {

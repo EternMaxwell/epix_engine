@@ -4,12 +4,14 @@
 #include <ranges>
 
 using namespace epix::window;
-using namespace epix::core;
+using namespace epix::ecs;
+using namespace epix::app;
 
 void WindowPlugin::attach(App& app) {
     app.add_events<WindowResized>()
         .add_events<WindowMoved>()
         .add_events<WindowCreated>()
+        .add_events<WindowScaleFactorChanged>()
         .add_events<WindowClosed>()
         .add_events<WindowCloseRequested>()
         .add_events<WindowDestroyed>()

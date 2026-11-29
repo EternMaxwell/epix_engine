@@ -2,10 +2,13 @@
 #include <slang.h>
 #include <spdlog/spdlog.h>
 
+#include "slang_directives.hpp"
+
 #include <algorithm>
 #include <array>
 #include <asio/awaitable.hpp>
 #include <cstdint>
+#include <cctype>
 #include <epix/shader.hpp>
 #include <exception>
 #include <expected>
@@ -19,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -104,7 +108,7 @@ struct ProcessorCustomShaderRegistry {
 };
 
 constexpr std::array<std::uint8_t, 8> k_processed_shader_magic = {'E', 'P', 'S', 'H', 'P', 'R', '0', '1'};
-constexpr std::uint32_t k_processed_shader_version             = 1;
+constexpr std::uint32_t k_processed_shader_version             = 2;
 
 enum class ProcessedSourceKind : std::uint8_t {
     Wgsl    = 1,
@@ -151,6 +155,80 @@ bool validate_utf8_bytes(const std::vector<uint8_t>& bytes, std::size_t& invalid
     return true;
 }
 
+std::expected<std::optional<epix::assets::AssetPath>, std::errc> resolve_owner_path(
+    const std::optional<epix::assets::UntypedAssetId>& owner, const epix::assets::AssetServer& asset_server) {
+    if (!owner.has_value()) return std::optional<epix::assets::AssetPath>{};
+    auto resolved = asset_server.get_path(*owner);
+    if (!resolved.has_value() || resolved->path.empty()) return std::unexpected(std::errc::invalid_argument);
+    return resolved;
+}
+
+zpp::bits::errc write_parameters(epix::assets::MetaArchiveOut& archive, const ShaderSpecializations::Parameters& params) {
+    std::vector<std::pair<std::string_view, const ShaderSpecialization*>> sorted;
+    sorted.reserve(params.size());
+    for (const auto& [name, value] : params) sorted.emplace_back(name, &value);
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    const auto count = static_cast<std::uint32_t>(sorted.size());
+    if (auto err = archive(count); zpp::bits::failure(err)) return err;
+    for (const auto& [name, value] : sorted) {
+        if (auto err = archive(std::string(name), *value); zpp::bits::failure(err)) return err;
+    }
+    return {};
+}
+
+zpp::bits::errc read_parameters(epix::assets::MetaArchiveIn& archive, ShaderSpecializations::Parameters& out_params) {
+    std::uint32_t count = 0;
+    if (auto err = archive(count); zpp::bits::failure(err)) return err;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        std::string name;
+        ShaderSpecialization value;
+        if (auto err = archive(name, value); zpp::bits::failure(err)) return err;
+        if (!out_params.try_emplace(std::move(name), std::move(value)).second) return std::errc::invalid_argument;
+    }
+    return {};
+}
+
+std::string normalize_path_string(std::string path);
+
+zpp::bits::errc write_owner_path(epix::assets::MetaArchiveOut& archive,
+                                 const std::optional<epix::assets::AssetPath>& owner) {
+    const bool has_owner = owner.has_value();
+    if (auto err = archive(has_owner); zpp::bits::failure(err)) return err;
+    if (!has_owner) return {};
+    std::optional<std::string> source;
+    if (!owner->source.is_default()) source = std::string(*owner->source.as_str());
+    return archive(source, normalize_path_string(owner->path.generic_string()), owner->label);
+}
+
+zpp::bits::errc read_owner_shader_id(epix::assets::MetaArchiveIn& archive,
+                                     const epix::assets::AssetServer& asset_server,
+                                     std::optional<epix::assets::UntypedAssetId>& out_owner) {
+    bool has_owner = false;
+    if (auto err = archive(has_owner); zpp::bits::failure(err)) return err;
+    if (!has_owner) {
+        out_owner = std::nullopt;
+        return {};
+    }
+    std::optional<std::string> source;
+    std::string path_str;
+    std::optional<std::string> label;
+    if (auto err = archive(source, path_str, label); zpp::bits::failure(err)) return err;
+    if (path_str.empty()) return std::errc::invalid_argument;
+    epix::assets::AssetSourceId source_id;
+    if (source.has_value()) source_id = epix::assets::AssetSourceId(std::move(*source));
+    epix::assets::AssetPath asset_path(std::move(source_id), std::filesystem::path(std::move(path_str)),
+                                       std::move(label));
+    if (asset_path.path.empty()) return std::errc::invalid_argument;
+    try {
+        auto handle = asset_server.get_or_create_path_handle<Shader>(asset_path, std::nullopt);
+        out_owner   = epix::assets::UntypedAssetId(handle.id());
+        return {};
+    } catch (...) {
+        return std::errc::invalid_argument;
+    }
+}
+
 std::string normalize_path_string(std::string path) {
     std::ranges::replace(path, '\\', '/');
     return path;
@@ -187,6 +265,12 @@ std::filesystem::path normalize_custom_shader_path(std::string_view name) {
     if (auto scheme = name.find("://"); scheme != std::string_view::npos) {
         name = name.substr(scheme + 3);
     }
+
+    std::string compact;
+    compact.reserve(name.size());
+    for (const char character : name)
+        if (!std::isspace(static_cast<unsigned char>(character))) compact.push_back(character);
+    name = compact;
 
     std::string normalized;
     normalized.reserve(name.size());
@@ -291,10 +375,15 @@ std::vector<std::uint8_t> serialize_processed_shader(const Shader& shader) {
         write_u8(out, static_cast<std::uint8_t>(ProcessedSourceKind::Slang));
         write_string(out, shader.source.as_str());
     } else if (shader.source.is_slang_ir()) {
-        const auto& bytes = std::get<Source::SlangIr>(shader.source.data).bytes;
+        const auto& slang_ir = std::get<Source::SlangIr>(shader.source.data);
         write_u8(out, static_cast<std::uint8_t>(ProcessedSourceKind::SlangIr));
-        write_u32(out, static_cast<std::uint32_t>(bytes.size()));
-        out.insert(out.end(), bytes.begin(), bytes.end());
+        write_u32(out, static_cast<std::uint32_t>(slang_ir.bytes.size()));
+        out.insert(out.end(), slang_ir.bytes.begin(), slang_ir.bytes.end());
+        write_u32(out, static_cast<std::uint32_t>(slang_ir.baked_defines.size()));
+        for (const auto& [name, val] : slang_ir.baked_defines) {
+            write_string(out, name);
+            write_string(out, val);
+        }
     } else {
         write_u8(out, static_cast<std::uint8_t>(ProcessedSourceKind::SpirV));
         const auto& bytes = std::get<Source::SpirV>(shader.source.data).bytes;
@@ -389,7 +478,19 @@ std::optional<ProcessedDecodedShader> deserialize_processed_shader(const std::ve
         ir_bytes.reserve(len);
         for (std::uint32_t i = 0; i < len; ++i) ir_bytes.push_back(static_cast<std::uint8_t>(bytes[pos + i]));
         pos += len;
-        source = Source::slang_ir(std::move(ir_bytes));
+
+        std::uint32_t baked_count = 0;
+        if (!read_u32(bytes, pos, baked_count)) return std::nullopt;
+        std::vector<std::pair<std::string, std::string>> baked_defines;
+        baked_defines.reserve(baked_count);
+        for (std::uint32_t i = 0; i < baked_count; ++i) {
+            std::string key;
+            std::string val;
+            if (!read_string(bytes, pos, key) || !read_string(bytes, pos, val)) return std::nullopt;
+            baked_defines.emplace_back(std::move(key), std::move(val));
+        }
+
+        source = Source::slang_ir(std::move(ir_bytes), std::move(baked_defines));
     } else if (source_kind == ProcessedSourceKind::SpirV) {
         std::uint32_t len = 0;
         if (!read_u32(bytes, pos, len) || pos + len > bytes.size()) return std::nullopt;
@@ -525,9 +626,6 @@ class ProcessorSlangVFS : public ISlangFileSystemExt {
 // This is a simplified version of preprocess_slang_compile_source from shader_cache.cpp.
 static std::string processor_preprocess_slang_source(std::string_view source,
                                                      const epix::assets::AssetPath& importer_path) {
-    std::string out;
-    out.reserve(source.size() + 64);
-
     auto rewrite_path = [&](std::string_view name, bool force_custom) -> std::string {
         if (force_custom || name.empty() || name.front() != '"') {
             // Custom name: normalize to canonical asset path string
@@ -551,67 +649,19 @@ static std::string processor_preprocess_slang_source(std::string_view source,
         return '"' + normalize_asset_path_string(resolved) + '"';
     };
 
-    std::size_t pos = 0;
-    while (pos < source.size()) {
-        std::size_t nl        = source.find('\n', pos);
-        std::string_view line = (nl == std::string_view::npos) ? source.substr(pos) : source.substr(pos, nl - pos);
-        pos                   = (nl == std::string_view::npos) ? source.size() : nl + 1;
-
-        std::size_t ws = line.find_first_not_of(" \t\r");
-        if (ws == std::string_view::npos) {
-            out.append(line);
-            if (nl != std::string_view::npos) out.push_back('\n');
-            continue;
-        }
-        std::string_view indent  = line.substr(0, ws);
-        std::string_view trimmed = line.substr(ws);
-        if (trimmed.starts_with("//")) {
-            out.append(line);
-            if (nl != std::string_view::npos) out.push_back('\n');
-            continue;
-        }
-
-        auto try_rewrite = [&](std::string_view directive, bool force_custom) -> bool {
-            if (!(trimmed.starts_with(directive) &&
-                  (trimmed.size() == directive.size() || trimmed[directive.size()] == ' ' ||
-                   trimmed[directive.size()] == '\t')))
-                return false;
-            auto rest      = trimmed.substr(directive.size());
-            std::size_t rs = rest.find_first_not_of(" \t");
-            if (rs == std::string_view::npos) return false;
-            rest                  = rest.substr(rs);
-            std::size_t semi      = rest.find(';');
-            std::string_view name = (semi == std::string_view::npos) ? rest : rest.substr(0, semi);
-            std::string_view tail = (semi == std::string_view::npos) ? std::string_view{} : rest.substr(semi + 1);
-            while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) name.remove_suffix(1);
-            if (name.empty()) return false;
-            out.append(indent);
-            out.append(directive);
-            out.push_back(' ');
-            out.append(rewrite_path(name, force_custom));
-            out.push_back(';');
-            out.append(tail);
-            if (nl != std::string_view::npos) out.push_back('\n');
-            return true;
-        };
-
-        if (try_rewrite("module", true) || try_rewrite("import", false) || try_rewrite("__include", false)) {
-            continue;
-        }
-        out.append(line);
-        if (nl != std::string_view::npos) out.push_back('\n');
-    }
-    return out;
+    return internal::rewrite_slang_directives(source, [&](const auto& directive) {
+        return rewrite_path(directive.name, directive.keyword == "module");
+    });
 }
 
 // Recursively populate the VFS with all transitive source deps of `current_path`.
 // Reads directly from the asset source (not processed) so this works during processing.
-static asio::awaitable<void> populate_processor_vfs(ProcessorSlangVFS& vfs,
-                                                    const epix::assets::AssetPath& current_path,
-                                                    std::string_view source_text,
-                                                    const epix::assets::AssetProcessor& processor,
-                                                    const std::shared_ptr<ProcessorCustomShaderRegistry>& registry,
-                                                    std::unordered_set<std::string>& visited) {
+static STDEXEC::task<void> populate_processor_vfs(ProcessorSlangVFS& vfs,
+                                                  const epix::assets::AssetPath& current_path,
+                                                  std::string_view source_text,
+                                                  const epix::assets::AssetProcessor& processor,
+                                                  const std::shared_ptr<ProcessorCustomShaderRegistry>& registry,
+                                                  std::unordered_set<std::string>& visited) {
     auto identity = normalize_asset_path_string(current_path);
     if (!visited.insert(identity).second) co_return;
 
@@ -662,13 +712,26 @@ static asio::awaitable<void> populate_processor_vfs(ProcessorSlangVFS& vfs,
     }
 }
 
+static std::optional<std::vector<std::pair<std::string, std::string>>> canonical_sorted_defines(
+    const ShaderSpecializations::Parameters& defs) {
+    std::vector<std::pair<std::string, std::string>> result;
+    result.reserve(defs.size());
+    for (const auto& [name, spec] : defs) {
+        if (spec.kind() != ShaderSpecialization::Kind::Define) return std::nullopt;
+        result.emplace_back(name, std::string(spec.text()));
+    }
+    std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    return result;
+}
+
 // Try to compile a Slang module to a serialized IR blob.
 // Returns the blob bytes on success, nullopt on any failure.
-static asio::awaitable<std::optional<std::vector<std::uint8_t>>> try_compile_slang_to_ir(
+static STDEXEC::task<std::optional<std::vector<std::uint8_t>>> try_compile_slang_to_ir(
     const std::string& source_text,
     const epix::assets::AssetPath& path,
     const epix::assets::AssetProcessor& processor,
-    const std::shared_ptr<ProcessorCustomShaderRegistry>& registry) {
+    const std::shared_ptr<ProcessorCustomShaderRegistry>& registry,
+    const std::vector<std::pair<std::string, std::string>>& baked_defines) {
     Slang::ComPtr<slang::IGlobalSession> global_session;
     if (SLANG_FAILED(slang::createGlobalSession(global_session.writeRef()))) co_return std::nullopt;
 
@@ -676,11 +739,19 @@ static asio::awaitable<std::optional<std::vector<std::uint8_t>>> try_compile_sla
     std::unordered_set<std::string> visited;
     co_await populate_processor_vfs(vfs, path, source_text, processor, registry, visited);
 
-    const char* search_paths[]      = {""};
-    slang::SessionDesc session_desc = {};
-    session_desc.searchPaths        = search_paths;
-    session_desc.searchPathCount    = 1;
-    session_desc.fileSystem         = &vfs;
+    std::vector<slang::PreprocessorMacroDesc> macros;
+    macros.reserve(baked_defines.size());
+    for (const auto& [name, value] : baked_defines) {
+        macros.push_back({name.c_str(), value.c_str()});
+    }
+
+    const char* search_paths[]            = {""};
+    slang::SessionDesc session_desc       = {};
+    session_desc.searchPaths              = search_paths;
+    session_desc.searchPathCount          = 1;
+    session_desc.preprocessorMacros       = macros.empty() ? nullptr : macros.data();
+    session_desc.preprocessorMacroCount   = static_cast<SlangInt>(macros.size());
+    session_desc.fileSystem               = &vfs;
 
     Slang::ComPtr<slang::ISession> session;
     if (SLANG_FAILED(global_session->createSession(session_desc, session.writeRef()))) co_return std::nullopt;
@@ -776,76 +847,113 @@ std::pair<ShaderImport, std::vector<ShaderImport>> Shader::preprocess_slang(std:
     std::optional<ShaderImport> import_path;
     std::vector<ShaderImport> imports;
 
-    std::size_t pos = 0;
-    while (pos < source.size()) {
-        std::size_t nl        = source.find('\n', pos);
-        std::string_view line = (nl == std::string_view::npos) ? source.substr(pos) : source.substr(pos, nl - pos);
-        pos                   = (nl == std::string_view::npos) ? source.size() : nl + 1;
-
-        // Trim leading whitespace
-        std::size_t ws = line.find_first_not_of(" \t\r");
-        if (ws == std::string_view::npos) continue;
-        std::string_view t = line.substr(ws);
-
-        // Skip single-line comments
-        if (t.starts_with("//")) continue;
-
-        // ── module <name> ; ──
-        if (t.starts_with("module ") || t.starts_with("module\t")) {
-            auto rest      = t.substr(7);
-            std::size_t rs = rest.find_first_not_of(" \t");
-            if (rs == std::string_view::npos) continue;
-            rest                  = rest.substr(rs);
-            std::size_t semi      = rest.find(';');
-            std::string_view name = (semi == std::string_view::npos) ? rest : rest.substr(0, semi);
-            while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) name.remove_suffix(1);
-            if (!name.empty()) {
-                import_path = ShaderImport::custom(normalize_custom_shader_path(name));
-            }
-            continue;
-        }
-
-        // ── import <name> ; ──
-        if (t.starts_with("import ") || t.starts_with("import\t")) {
-            auto rest      = t.substr(7);
-            std::size_t rs = rest.find_first_not_of(" \t");
-            if (rs == std::string_view::npos) continue;
-            rest                  = rest.substr(rs);
-            std::size_t semi      = rest.find(';');
-            std::string_view name = (semi == std::string_view::npos) ? rest : rest.substr(0, semi);
-            while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) name.remove_suffix(1);
-            if (!name.empty()) {
-                if (name.front() == '"') {
-                    imports.emplace_back(ShaderImport::asset_path(parse_slang_asset_path_literal(name, path)));
-                } else {
-                    imports.emplace_back(ShaderImport::custom(normalize_custom_shader_path(name)));
-                }
-            }
-            continue;
-        }
-
-        // ── __include <name> ; ──
-        if (t.starts_with("__include ") || t.starts_with("__include\t")) {
-            auto rest      = t.substr(10);
-            std::size_t rs = rest.find_first_not_of(" \t");
-            if (rs == std::string_view::npos) continue;
-            rest                  = rest.substr(rs);
-            std::size_t semi      = rest.find(';');
-            std::string_view name = (semi == std::string_view::npos) ? rest : rest.substr(0, semi);
-            while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) name.remove_suffix(1);
-            if (!name.empty()) {
-                if (name.front() == '"') {
-                    imports.emplace_back(ShaderImport::asset_path(parse_slang_asset_path_literal(name, path)));
-                } else {
-                    imports.emplace_back(ShaderImport::custom(normalize_custom_shader_path(name)));
-                }
-            }
-            continue;
+    for (const auto& directive : internal::slang_directives(source)) {
+        if (directive.keyword == "module") {
+            import_path = ShaderImport::custom(normalize_custom_shader_path(directive.name));
+        } else if (directive.name.front() == '"') {
+            imports.emplace_back(ShaderImport::asset_path(parse_slang_asset_path_literal(directive.name, path)));
+        } else {
+            imports.emplace_back(ShaderImport::custom(normalize_custom_shader_path(directive.name)));
         }
     }
 
     ShaderImport ip = import_path.value_or(ShaderImport::asset_path(path));
     return {std::move(ip), std::move(imports)};
+}
+
+// ─── ShaderSpecializations persistence ────────────────────────────────────
+zpp::bits::errc ShaderSpecializations::serialize(assets::MetaArchiveOut& archive,
+                                                 const ShaderSpecializations& self,
+                                                 const assets::AssetServer& asset_server) {
+    if (auto err = write_parameters(archive, self.defines_); zpp::bits::failure(err)) return err;
+    if (auto err = write_parameters(archive, self.links_); zpp::bits::failure(err)) return err;
+
+    struct ModuleEntry {
+        std::optional<assets::AssetPath> owner;
+        const Parameters* params = nullptr;
+    };
+    std::vector<ModuleEntry> sorted_modules;
+    sorted_modules.reserve(self.modules_.size());
+    for (const auto& [owner, params] : self.modules_) {
+        auto path = resolve_owner_path(owner, asset_server);
+        if (!path) return path.error();
+        sorted_modules.push_back({std::move(*path), &params});
+    }
+    std::sort(sorted_modules.begin(), sorted_modules.end(),
+              [](const ModuleEntry& a, const ModuleEntry& b) { return a.owner < b.owner; });
+    for (std::size_t i = 1; i < sorted_modules.size(); ++i) {
+        if (sorted_modules[i - 1].owner == sorted_modules[i].owner) return std::errc::invalid_argument;
+    }
+    if (auto err = archive(static_cast<std::uint32_t>(sorted_modules.size())); zpp::bits::failure(err)) return err;
+    for (const auto& group : sorted_modules) {
+        if (auto err = write_owner_path(archive, group.owner); zpp::bits::failure(err)) return err;
+        if (auto err = write_parameters(archive, *group.params); zpp::bits::failure(err)) return err;
+    }
+
+    struct EntryGroup {
+        std::optional<assets::AssetPath> owner;
+        const std::optional<std::string>* name = nullptr;
+        const Parameters* params               = nullptr;
+    };
+    std::vector<EntryGroup> sorted_entries;
+    sorted_entries.reserve(self.entries_.size());
+    for (const auto& [ctx, params] : self.entries_) {
+        auto path = resolve_owner_path(ctx.owner, asset_server);
+        if (!path) return path.error();
+        sorted_entries.push_back({std::move(*path), &ctx.name, &params});
+    }
+    std::sort(sorted_entries.begin(), sorted_entries.end(), [](const EntryGroup& a, const EntryGroup& b) {
+        return std::tie(a.owner, *a.name) < std::tie(b.owner, *b.name);
+    });
+    for (std::size_t i = 1; i < sorted_entries.size(); ++i) {
+        if (sorted_entries[i - 1].owner == sorted_entries[i].owner &&
+            *sorted_entries[i - 1].name == *sorted_entries[i].name) {
+            return std::errc::invalid_argument;
+        }
+    }
+    if (auto err = archive(static_cast<std::uint32_t>(sorted_entries.size())); zpp::bits::failure(err)) return err;
+    for (const auto& group : sorted_entries) {
+        if (auto err = write_owner_path(archive, group.owner); zpp::bits::failure(err)) return err;
+        if (auto err = archive(*group.name); zpp::bits::failure(err)) return err;
+        if (auto err = write_parameters(archive, *group.params); zpp::bits::failure(err)) return err;
+    }
+    return {};
+}
+
+zpp::bits::errc ShaderSpecializations::serialize(assets::MetaArchiveIn& archive,
+                                                 ShaderSpecializations& self,
+                                                 const assets::AssetServer& asset_server) {
+    ShaderSpecializations next;
+    if (auto err = read_parameters(archive, next.defines_); zpp::bits::failure(err)) return err;
+    if (auto err = read_parameters(archive, next.links_); zpp::bits::failure(err)) return err;
+
+    std::uint32_t module_count = 0;
+    if (auto err = archive(module_count); zpp::bits::failure(err)) return err;
+    for (std::uint32_t i = 0; i < module_count; ++i) {
+        Owner owner;
+        Parameters params;
+        if (auto err = read_owner_shader_id(archive, asset_server, owner); zpp::bits::failure(err)) return err;
+        if (auto err = read_parameters(archive, params); zpp::bits::failure(err)) return err;
+        if (!next.modules_.try_emplace(std::move(owner), std::move(params)).second) {
+            return std::errc::invalid_argument;
+        }
+    }
+
+    std::uint32_t entry_count = 0;
+    if (auto err = archive(entry_count); zpp::bits::failure(err)) return err;
+    for (std::uint32_t i = 0; i < entry_count; ++i) {
+        EntryContext ctx;
+        Parameters params;
+        if (auto err = read_owner_shader_id(archive, asset_server, ctx.owner); zpp::bits::failure(err)) return err;
+        if (auto err = archive(ctx.name); zpp::bits::failure(err)) return err;
+        if (auto err = read_parameters(archive, params); zpp::bits::failure(err)) return err;
+        if (!next.entries_.try_emplace(std::move(ctx), std::move(params)).second) {
+            return std::errc::invalid_argument;
+        }
+    }
+
+    self = std::move(next);
+    return {};
 }
 
 // ─── Shader constructors ───────────────────────────────────────────────────
@@ -859,11 +967,11 @@ Shader Shader::from_wgsl(std::string source, epix::assets::AssetPath path) {
     return s;
 }
 
-Shader Shader::from_wgsl_with_defs(std::string source,
+Shader Shader::from_wgsl_with_spec(std::string source,
                                    epix::assets::AssetPath path,
-                                   std::vector<ShaderDefVal> shader_defs) {
-    auto s        = Shader::from_wgsl(std::move(source), std::move(path));
-    s.shader_defs = std::move(shader_defs);
+                                   ShaderSpecializations specialization) {
+    auto s           = Shader::from_wgsl(std::move(source), std::move(path));
+    s.specialization = std::move(specialization);
     return s;
 }
 
@@ -886,11 +994,11 @@ Shader Shader::from_slang(std::string source, epix::assets::AssetPath path) {
     return s;
 }
 
-Shader Shader::from_slang_with_defs(std::string source,
+Shader Shader::from_slang_with_spec(std::string source,
                                     epix::assets::AssetPath path,
-                                    std::vector<ShaderDefVal> shader_defs) {
-    auto s        = Shader::from_slang(std::move(source), std::move(path));
-    s.shader_defs = std::move(shader_defs);
+                                    ShaderSpecializations specialization) {
+    auto s           = Shader::from_slang(std::move(source), std::move(path));
+    s.specialization = std::move(specialization);
     return s;
 }
 
@@ -910,9 +1018,9 @@ std::span<std::string_view> ShaderLoader::extensions() {
     return exts;
 }
 
-asio::awaitable<std::expected<Shader, ShaderLoaderError>> ShaderLoader::load(assets::Reader& reader,
-                                                                             const Settings& settings,
-                                                                             assets::LoadContext& context) {
+STDEXEC::task<std::expected<Shader, ShaderLoaderError>> ShaderLoader::load(assets::Reader& reader,
+                                                                           const Settings& settings,
+                                                                           assets::LoadContext& context) {
     const auto& asset_path = context.path();
     const auto& raw_path   = asset_path.path;
 
@@ -926,13 +1034,42 @@ asio::awaitable<std::expected<Shader, ShaderLoaderError>> ShaderLoader::load(ass
     }
 
     auto attach_dependencies = [&](Shader& shader) {
+        std::unordered_set<std::string> seen_dep_paths;
+        seen_dep_paths.insert(normalize_asset_path_string(context.path()));
+
+        auto add_file_dep = [&](const assets::AssetPath& dep_path) {
+            if (dep_path.path.empty()) return;
+            if (!seen_dep_paths.insert(normalize_asset_path_string(dep_path)).second) return;
+            auto handle = context.asset_server().template load<Shader>(dep_path);
+            context.track_dependency(assets::UntypedAssetId(handle.id()));
+            shader.file_dependencies.push_back(std::move(handle));
+        };
+
         for (const auto& imp : shader.imports) {
             if (imp.is_asset_path()) {
-                auto dep_path = resolve_dependency_path(context.path(), imp);
-                auto handle   = context.asset_server().template load<Shader>(dep_path);
-                context.track_dependency(assets::UntypedAssetId(handle.id()));
-                shader.file_dependencies.push_back(std::move(handle));
+                add_file_dep(resolve_dependency_path(context.path(), imp));
             }
+        }
+
+        std::vector<assets::AssetPath> owner_paths;
+        auto collect_owner = [&](const std::optional<assets::UntypedAssetId>& owner) {
+            if (!owner.has_value()) return;
+            auto resolved = context.asset_server().get_path(*owner);
+            if (resolved.has_value() && !resolved->path.empty()) {
+                owner_paths.push_back(std::move(*resolved));
+            }
+        };
+        for (const auto& [owner, _] : shader.specialization.modules()) {
+            collect_owner(owner);
+        }
+        for (const auto& [ctx, _] : shader.specialization.entries()) {
+            collect_owner(ctx.owner);
+        }
+        std::sort(owner_paths.begin(), owner_paths.end(), [](const auto& a, const auto& b) {
+            return normalize_asset_path_string(a) < normalize_asset_path_string(b);
+        });
+        for (const auto& owner_path : owner_paths) {
+            add_file_dep(owner_path);
         }
     };
 
@@ -943,11 +1080,11 @@ asio::awaitable<std::expected<Shader, ShaderLoaderError>> ShaderLoader::load(ass
         }
 
         Shader shader;
-        shader.path        = asset_path;
-        shader.source      = std::move(decoded->source);
-        shader.import_path = std::move(decoded->import_path);
-        shader.imports     = std::move(decoded->imports);
-        shader.shader_defs = settings.shader_defs;
+        shader.path           = asset_path;
+        shader.source         = std::move(decoded->source);
+        shader.import_path    = std::move(decoded->import_path);
+        shader.imports        = std::move(decoded->imports);
+        shader.specialization = settings.specialization;
         attach_dependencies(shader);
         co_return shader;
     }
@@ -960,12 +1097,15 @@ asio::awaitable<std::expected<Shader, ShaderLoaderError>> ShaderLoader::load(ass
         if (bytes.size() % sizeof(std::uint8_t) != 0) {
             co_return std::unexpected(ShaderLoaderError::parse(raw_path, 0));
         }
-        co_return Shader::from_spirv(std::move(bytes), asset_path);
+        auto shader           = Shader::from_spirv(std::move(bytes), asset_path);
+        shader.specialization = settings.specialization;
+        attach_dependencies(shader);
+        co_return shader;
     }
 
     if (ext == "wgsl") {
-        if (!settings.shader_defs.empty()) {
-            spdlog::debug("[shader] Applying {} shader_defs to '{}'.", settings.shader_defs.size(),
+        if (!settings.specialization.defines().empty()) {
+            spdlog::debug("[shader] Applying {} defines to '{}'.", settings.specialization.defines().size(),
                           normalize_asset_path_string(asset_path));
         }
         std::size_t bad_utf8 = 0;
@@ -973,7 +1113,7 @@ asio::awaitable<std::expected<Shader, ShaderLoaderError>> ShaderLoader::load(ass
             co_return std::unexpected(ShaderLoaderError::parse(raw_path, bad_utf8));
         }
         std::string text(bytes.begin(), bytes.end());
-        auto shader = Shader::from_wgsl_with_defs(std::move(text), asset_path, settings.shader_defs);
+        auto shader = Shader::from_wgsl_with_spec(std::move(text), asset_path, settings.specialization);
         attach_dependencies(shader);
         co_return shader;
     }
@@ -984,20 +1124,23 @@ asio::awaitable<std::expected<Shader, ShaderLoaderError>> ShaderLoader::load(ass
             co_return std::unexpected(ShaderLoaderError::parse(raw_path, bad_utf8));
         }
         std::string text(bytes.begin(), bytes.end());
-        auto shader = Shader::from_slang_with_defs(std::move(text), asset_path, settings.shader_defs);
+        auto shader = Shader::from_slang_with_spec(std::move(text), asset_path, settings.specialization);
         attach_dependencies(shader);
         co_return shader;
     }
 
     if (ext == "slang-module") {
         // Raw Slang IR blob — no text to parse, no imports to infer.
-        co_return Shader::from_slang_ir(std::move(bytes), asset_path);
+        auto shader           = Shader::from_slang_ir(std::move(bytes), asset_path);
+        shader.specialization = settings.specialization;
+        attach_dependencies(shader);
+        co_return shader;
     }
 
     co_return std::unexpected(ShaderLoaderError::parse(raw_path, 0));
 }
 
-asio::awaitable<std::expected<ShaderProcessor::OutputLoader::Settings, std::exception_ptr>> ShaderProcessor::process(
+STDEXEC::task<std::expected<ShaderProcessor::OutputLoader::Settings, std::exception_ptr>> ShaderProcessor::process(
     assets::ProcessContext& context, const Settings& settings, assets::Writer& writer) const {
     try {
         const auto& raw_path = context.path().path;
@@ -1021,7 +1164,7 @@ asio::awaitable<std::expected<ShaderProcessor::OutputLoader::Settings, std::exce
             }
         };
 
-        auto write_serialized = [&](const Shader& shader) -> asio::awaitable<bool> {
+        auto write_serialized = [&](const Shader& shader) -> STDEXEC::task<bool> {
             auto encoded = serialize_processed_shader(shader);
             auto result  = co_await writer.write(std::span<const uint8_t>(encoded.data(), encoded.size()));
             co_return result.has_value();
@@ -1033,8 +1176,8 @@ asio::awaitable<std::expected<ShaderProcessor::OutputLoader::Settings, std::exce
                 co_return std::unexpected(std::make_exception_ptr(std::runtime_error("Invalid UTF-8 in WGSL")));
             }
 
-            auto shader = Shader::from_wgsl_with_defs(std::string(bytes.begin(), bytes.end()), context.path(),
-                                                      settings.loader_settings.shader_defs);
+            auto shader = Shader::from_wgsl_with_spec(std::string(bytes.begin(), bytes.end()), context.path(),
+                                                      settings.loader_settings.specialization);
             register_process_deps(shader);
             if (!co_await write_serialized(shader)) {
                 co_return std::unexpected(
@@ -1052,39 +1195,42 @@ asio::awaitable<std::expected<ShaderProcessor::OutputLoader::Settings, std::exce
             auto source_str = std::string(bytes.begin(), bytes.end());
 
             // When IR compilation is requested, attempt to compile the module to
-            // a serialized Slang IR blob.  Dependencies are read from the asset
-            // source reader so the processor is self-contained.  On any failure
-            // the code falls through to the normal text-preprocessing path.
+            // a serialized Slang IR blob with any baked Define macros applied.
+            // On any failure (or invalid Define kind) the code falls through to the
+            // normal text-preprocessing path.
             if (settings.preprocess_slang_to_ir) {
-                auto registry = std::static_pointer_cast<ProcessorCustomShaderRegistry>(custom_registry_);
-                auto ir_opt =
-                    co_await try_compile_slang_to_ir(source_str, context.path(), context.processor(), registry);
-                if (ir_opt.has_value()) {
-                    // Build a Shader with SlangIr source for serialization.
-                    Shader ir_shader;
-                    ir_shader.path        = context.path();
-                    ir_shader.source      = Source::slang_ir(std::move(*ir_opt));
-                    ir_shader.import_path = ShaderImport::asset_path(context.path());
-                    // Also carry over any file imports so dependency tracking works.
-                    {
-                        auto [ip, imps]       = Shader::preprocess_slang(source_str, context.path());
-                        ir_shader.imports     = std::move(imps);
-                        ir_shader.import_path = std::move(ip);
+                if (auto baked_defines = canonical_sorted_defines(settings.loader_settings.specialization.defines())) {
+                    auto registry = std::static_pointer_cast<ProcessorCustomShaderRegistry>(custom_registry_);
+                    auto ir_opt   = co_await try_compile_slang_to_ir(source_str, context.path(), context.processor(),
+                                                                     registry, *baked_defines);
+                    if (ir_opt.has_value()) {
+                        Shader ir_shader;
+                        ir_shader.path           = context.path();
+                        ir_shader.source         = Source::slang_ir(std::move(*ir_opt), std::move(*baked_defines));
+                        ir_shader.specialization = settings.loader_settings.specialization;
+                        {
+                            auto [ip, imps]       = Shader::preprocess_slang(source_str, context.path());
+                            ir_shader.imports     = std::move(imps);
+                            ir_shader.import_path = std::move(ip);
+                        }
+                        register_process_deps(ir_shader);
+                        if (!co_await write_serialized(ir_shader)) {
+                            co_return std::unexpected(
+                                std::make_exception_ptr(std::runtime_error("Failed to write processed Slang IR")));
+                        }
+                        co_return settings.loader_settings;
                     }
-                    register_process_deps(ir_shader);
-                    if (!co_await write_serialized(ir_shader)) {
-                        co_return std::unexpected(
-                            std::make_exception_ptr(std::runtime_error("Failed to write processed Slang IR")));
-                    }
-                    co_return settings.loader_settings;
+                    // Compilation failed — fall through to text-processing path.
+                    spdlog::debug("[shader] Slang IR compilation failed for '{}', falling back to text.",
+                                  normalize_asset_path_string(context.path()));
+                } else {
+                    spdlog::debug("[shader] Non-Define specialization in defines for '{}', falling back to text.",
+                                  normalize_asset_path_string(context.path()));
                 }
-                // Compilation failed — fall through to text-processing path.
-                spdlog::debug("[shader] Slang IR compilation failed for '{}', falling back to text.",
-                              normalize_asset_path_string(context.path()));
             }
 
-            auto shader = Shader::from_slang_with_defs(std::move(source_str), context.path(),
-                                                       settings.loader_settings.shader_defs);
+            auto shader = Shader::from_slang_with_spec(std::move(source_str), context.path(),
+                                                       settings.loader_settings.specialization);
             register_process_deps(shader);
             if (!co_await write_serialized(shader)) {
                 co_return std::unexpected(
@@ -1117,19 +1263,19 @@ asio::awaitable<std::expected<ShaderProcessor::OutputLoader::Settings, std::exce
 }
 
 // ─── ShaderPlugin ──────────────────────────────────────────────────────────
-void ShaderPlugin::attach(core::App& app) {
+void ShaderPlugin::attach(epix::app::App& app) {
     spdlog::debug("[shader] Attaching ShaderPlugin, registering shader asset loader.");
     assets::app_register_asset<Shader>(app);
     assets::app_register_loader<ShaderLoader>(app);
 
-    // Sync dependency-ready shader assets to ShaderCache (skipped if no ShaderCache resource).
-    app.add_systems(
-        core::Last,
-        core::into([](core::ResMut<ShaderCache> cache, core::ResMut<assets::Assets<Shader>> shaders,
-                      core::EventReader<assets::AssetEvent<Shader>> events) { cache->sync(events.read(), *shaders); })
-            .after(assets::AssetSystems::WriteEvents)
-            .run_if([](std::optional<core::Res<ShaderCache>> opt) { return opt.has_value(); })
-            .set_name("sync shader cache"));
+    // Sync shader asset insertion/modification/removal to ShaderCache (when present).
+    app.add_systems(app::Last, ecs::into([](ecs::ResMut<ShaderCache> cache, ecs::ResMut<assets::Assets<Shader>> shaders,
+                                            ecs::EventReader<assets::AssetEvent<Shader>> events) {
+                                   cache->sync(events.read(), *shaders);
+                               })
+                                   .after(assets::AssetSystems::WriteEvents)
+                                   .run_if([](std::optional<ecs::Res<ShaderCache>> opt) { return opt.has_value(); })
+                                   .set_name("sync shader cache"));
 
     if (app.world_mut().get_resource<assets::AssetProcessor>().has_value()) {
         auto processor_registry = std::make_shared<ProcessorCustomShaderRegistry>();
@@ -1141,39 +1287,38 @@ void ShaderPlugin::attach(core::App& app) {
         // Keep a processor-visible registry of manually added shader modules so
         // preprocess_slang_to_ir can resolve custom imports that are not
         // discoverable via file-based dependency traversal.
-        app.add_systems(core::Last,
-                        core::into([processor_registry](core::ResMut<assets::Assets<Shader>> shaders,
-                                                        core::Res<assets::AssetServer> server,
-                                                        core::EventReader<assets::AssetEvent<Shader>> events) {
-                            std::vector<assets::AssetPath> reload_paths;
-                            for (const auto& event : events.read()) {
-                                if (event.is_loaded_with_dependencies() || event.is_modified()) {
-                                    auto shader = shaders->get(event.id);
-                                    if (shader.has_value()) {
-                                        auto affected = processor_registry->upsert(event.id, shader->get());
-                                        for (auto dep_id : affected) {
-                                            auto dep_shader = shaders->get(dep_id);
-                                            if (dep_shader.has_value()) {
-                                                reload_paths.push_back(dep_shader->get().path);
-                                            }
-                                        }
-                                    }
-                                } else if (event.is_unused()) {
-                                    auto affected = processor_registry->remove_id(event.id);
-                                    for (auto dep_id : affected) {
-                                        auto dep_shader = shaders->get(dep_id);
-                                        if (dep_shader.has_value()) {
-                                            reload_paths.push_back(dep_shader->get().path);
-                                        }
-                                    }
-                                }
-                            }
+        app.add_systems(app::Last, ecs::into([processor_registry](ecs::ResMut<assets::Assets<Shader>> shaders,
+                                                                  ecs::Res<assets::AssetServer> server,
+                                                                  ecs::EventReader<assets::AssetEvent<Shader>> events) {
+                                       std::vector<assets::AssetPath> reload_paths;
+                                       for (const auto& event : events.read()) {
+                                           if (event.is_loaded_with_dependencies() || event.is_modified()) {
+                                               auto shader = shaders->get(event.id);
+                                               if (shader.has_value()) {
+                                                   auto affected = processor_registry->upsert(event.id, shader->get());
+                                                   for (auto dep_id : affected) {
+                                                       auto dep_shader = shaders->get(dep_id);
+                                                       if (dep_shader.has_value()) {
+                                                           reload_paths.push_back(dep_shader->get().path);
+                                                       }
+                                                   }
+                                               }
+                                           } else if (event.is_unused()) {
+                                               auto affected = processor_registry->remove_id(event.id);
+                                               for (auto dep_id : affected) {
+                                                   auto dep_shader = shaders->get(dep_id);
+                                                   if (dep_shader.has_value()) {
+                                                       reload_paths.push_back(dep_shader->get().path);
+                                                   }
+                                               }
+                                           }
+                                       }
 
-                            for (const auto& path : reload_paths) {
-                                (void)server->reload(path);
-                            }
-                        })
-                            .after(assets::AssetSystems::WriteEvents)
-                            .set_name("sync processor custom shader registry"));
+                                       for (const auto& path : reload_paths) {
+                                           (void)server->reload(path);
+                                       }
+                                   })
+                                       .after(assets::AssetSystems::WriteEvents)
+                                       .set_name("sync processor custom shader registry"));
     }
 }

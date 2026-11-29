@@ -1,15 +1,14 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
-#include <asio/awaitable.hpp>
+#include <epix/common.hpp>
 #include <epix/meta.hpp>
 #include <exception>
 #include <expected>
 #include <functional>
 #include <optional>
 #include <ranges>
+#include <stdexec/execution.hpp>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -244,8 +243,8 @@ struct IdentityAssetTransformer {
     struct Settings {};
     using Error = std::exception_ptr;
 
-    asio::awaitable<std::expected<TransformedAsset<A>, Error>> transform(TransformedAsset<A> asset,
-                                                                         const Settings&) const {
+    STDEXEC::task<std::expected<TransformedAsset<A>, Error>> transform(TransformedAsset<A> asset,
+                                                                       const Settings&) const {
         co_return asset;
     }
 };

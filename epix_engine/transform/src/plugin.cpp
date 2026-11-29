@@ -1,5 +1,6 @@
 #include <spdlog/spdlog.h>
 
+#include <epix/ecs.hpp>
 #include <epix/transform.hpp>
 #include <functional>
 #include <ranges>
@@ -7,7 +8,8 @@
 #include <unordered_map>
 
 using namespace epix::transform;
-using namespace epix::core;
+using namespace epix::ecs;
+using namespace epix::app;
 
 void calculate_global_transform(
     Commands cmd,
@@ -93,8 +95,7 @@ void calculate_global_transform(
 
 void TransformPlugin::attach(App& app) {
     spdlog::debug("[transform] Attaching TransformPlugin.");
-    app.configure_sets(sets(TransformSets::CalculateGlobalTransform));
-    app.add_systems(Last, into(calculate_global_transform)
-                              .in_set(TransformSets::CalculateGlobalTransform)
-                              .set_name("calculate global transform"));
+    app.configure_sets(PostUpdate, sets(TransformSystems::Propagate));
+    app.add_systems(PostUpdate,
+                    into(calculate_global_transform).in_set(TransformSystems::Propagate).set_name("propagate"));
 }

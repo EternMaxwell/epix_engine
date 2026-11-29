@@ -1,29 +1,30 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
 #include <zpp_bits.h>
 
-#include <asio/awaitable.hpp>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <epix/app.hpp>
 #include <epix/assets.hpp>
-#include <epix/core.hpp>
+#include <epix/common.hpp>
 #include <exception>
 #include <expected>
 #include <filesystem>
 #include <format>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
+#include <stdexec/execution.hpp>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <tuple>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -53,62 +54,88 @@ inline std::string canonical_asset_path_string(const assets::AssetPath& path) {
     return normalized;
 }
 
-/** @brief One shader definition value.
- *
- * This is used for shader options such as `USE_FOG`, `MAX_LIGHTS`, or
- * `MSAA_SAMPLES`. The stored value is later turned into text like `true`, `4`,
- * or `16` when the shader is composed or compiled.
- */
-EPIX_EXPORT struct ShaderDefVal {
-   private:
+/** @brief Owns the literal or expression text of a named shader setting. */
+EPIX_EXPORT class ShaderSpecialization {
+public:
+    enum class Kind { Define, Type, Value };
+
+    // Like define(true); enables ordinary map operator[] assignment.
+    ShaderSpecialization() = default;
+
+    static ShaderSpecialization define() { return {}; }
+    // Macro tokens retain their literal spelling, including the unsigned u suffix.
+    template <std::integral T>
+        requires (sizeof(T) <= sizeof(std::uint32_t))
+    static ShaderSpecialization define(T input);
+
+    static ShaderSpecialization type(std::string_view name) { return {Kind::Type, std::string(name)}; }
+    static ShaderSpecialization value(std::string_view expression) { return {Kind::Value, std::string(expression)}; }
+
+    // Slang checks the target parameter's type. Character pointers use the text overload.
+    template <std::integral T>
+    static ShaderSpecialization value(T input);
+
+    Kind kind() const noexcept { return kind_; }
+    std::string_view text() const noexcept { return text_; }
+    bool operator==(const ShaderSpecialization&) const = default;
+
+private:
     friend zpp::bits::access;
-    using serialize = zpp::bits::members<2>;
 
-   public:
-    ShaderDefVal() = default;
+    ShaderSpecialization(Kind kind, std::string text) : kind_(kind), text_(std::move(text)) {}
 
-    /** @brief Definition name, such as `USE_FOG` or `MAX_LIGHTS`. */
-    std::string name;
-    /** @brief Definition value. */
-    std::variant<bool, std::int32_t, std::uint32_t> value;
+    template <std::integral T>
+    static std::string integral_literal(T input);
 
-    /** @brief Create a boolean definition that defaults to `true`. */
-    explicit ShaderDefVal(std::string n) noexcept : name(std::move(n)), value(true) {}
-
-    /** @brief Create a boolean definition, for example `from_bool("USE_FOG")`. */
-    static ShaderDefVal from_bool(std::string n, bool v = true) noexcept {
-        ShaderDefVal d(std::move(n));
-        d.value = v;
-        return d;
-    }
-    /** @brief Create a signed integer definition, for example `from_int("LOD", -1)`. */
-    static ShaderDefVal from_int(std::string n, std::int32_t v) noexcept {
-        ShaderDefVal d(std::move(n));
-        d.value = v;
-        return d;
-    }
-    /** @brief Create an unsigned integer definition, for example `from_uint("MSAA_SAMPLES", 4)`. */
-    static ShaderDefVal from_uint(std::string n, std::uint32_t v) noexcept {
-        ShaderDefVal d(std::move(n));
-        d.value = v;
-        return d;
+    template <typename Archive>
+        requires (std::remove_cvref_t<Archive>::kind() == zpp::bits::kind::out)
+    friend zpp::bits::errc serialize(Archive& archive, const ShaderSpecialization& self) {
+        return archive(static_cast<std::uint8_t>(self.kind_), self.text_);
     }
 
-    /** @brief Convert the stored value to the string form used by shader code. */
-    std::string value_as_string() const {
-        return std::visit(
-            []<typename T>(const T& v) -> std::string {
-                if constexpr (std::is_same_v<T, bool>) {
-                    return v ? "true" : "false";
-                } else {
-                    return std::to_string(v);
-                }
-            },
-            value);
+    template <typename Archive>
+        requires (std::remove_cvref_t<Archive>::kind() == zpp::bits::kind::in)
+    friend zpp::bits::errc serialize(Archive& archive, ShaderSpecialization& self) {
+        std::uint8_t raw_kind = 0;
+        std::string text;
+        if (auto err = archive(raw_kind, text); zpp::bits::failure(err)) return err;
+        if (raw_kind > static_cast<std::uint8_t>(Kind::Value)) return std::errc::invalid_argument;
+        self.kind_ = static_cast<Kind>(raw_kind);
+        self.text_ = std::move(text);
+        return {};
     }
 
-    bool operator==(const ShaderDefVal&) const = default;
+    Kind kind_ = Kind::Define;
+    std::string text_ = "true";
 };
+
+template <std::integral T>
+    requires (sizeof(T) <= sizeof(std::uint32_t))
+ShaderSpecialization ShaderSpecialization::define(T input) {
+    return {Kind::Define, integral_literal(input)};
+}
+
+template <std::integral T>
+ShaderSpecialization ShaderSpecialization::value(T input) {
+    return {Kind::Value, integral_literal(input)};
+}
+
+template <std::integral T>
+std::string ShaderSpecialization::integral_literal(T input) {
+    if constexpr (std::same_as<T, bool>) {
+        return input ? "true" : "false";
+    } else if constexpr (std::is_signed_v<T>) {
+        static_assert(sizeof(T) <= sizeof(std::int64_t));
+        const auto number = static_cast<std::int64_t>(input);
+        if constexpr (sizeof(T) > sizeof(std::int32_t)) return std::format("{}ll", number);
+        else return std::format("{}", number);
+    } else {
+        static_assert(sizeof(T) <= sizeof(std::uint64_t));
+        const auto number = static_cast<std::uint64_t>(input);
+        if constexpr (sizeof(T) > sizeof(std::uint32_t)) return std::format("{}ull", number);
+        else return std::format("{}u", number);
+    }
+}
 
 /** @brief Controls whether backend shader validation is requested. */
 EPIX_EXPORT enum class ValidateShader : std::uint8_t {
@@ -142,6 +169,7 @@ EPIX_EXPORT struct Source {
      */
     struct SlangIr {
         std::vector<std::uint8_t> bytes;
+        std::vector<std::pair<std::string, std::string>> baked_defines;
     };
 
     /** @brief The active payload. */
@@ -154,7 +182,10 @@ EPIX_EXPORT struct Source {
     /** @brief Create Slang source. */
     static Source slang(std::string code) noexcept { return {Slang{std::move(code)}}; }
     /** @brief Create a pre-compiled Slang IR module source. */
-    static Source slang_ir(std::vector<std::uint8_t> bytes) noexcept { return {SlangIr{std::move(bytes)}}; }
+    static Source slang_ir(std::vector<std::uint8_t> bytes,
+                           std::vector<std::pair<std::string, std::string>> baked_defines = {}) noexcept {
+        return {SlangIr{std::move(bytes), std::move(baked_defines)}};
+    }
 
     /** @brief Returns `true` when this source holds WGSL text. */
     bool is_wgsl() const noexcept { return std::holds_alternative<Wgsl>(data); }
@@ -207,7 +238,7 @@ EPIX_EXPORT struct Source {
  * asset-path imports are resolved as concrete files with the correct source and
  * path semantics preserved.
  */
-EPIX_EXPORT struct ShaderImport {
+EPIX_EXPORT struct EPIX_API ShaderImport {
     /** @brief Stored import value.
      *
      * `assets::AssetPath` means "load this file".
@@ -257,7 +288,146 @@ EPIX_EXPORT struct ShaderImport {
 };
 
 // ─── Forward-declare Shader so Handle<Shader> can be used in fields ────────
-EPIX_EXPORT struct Shader;
+EPIX_EXPORT struct EPIX_API Shader;
+
+/** @brief Named specialization settings grouped by scope and declaration context.
+ *
+ * Omitted owners are relative to the configuration. Explicit owners are weak:
+ * keep the asset alive separately if it must remain loaded.
+ */
+EPIX_EXPORT class ShaderSpecializations {
+public:
+    using Parameters = std::unordered_map<std::string, ShaderSpecialization>;
+    // A weak handle is an asset id. Storing only the id cannot extend lifetime.
+    using Owner = std::optional<assets::UntypedAssetId>;
+    struct EntryContext {
+        Owner owner;
+        std::optional<std::string> name;
+        bool operator==(const EntryContext&) const = default;
+    };
+    struct EntryContextHash {
+        std::size_t operator()(const EntryContext& context) const noexcept {
+            const auto owner = std::hash<Owner>{}(context.owner);
+            const auto name = std::hash<std::optional<std::string>>{}(context.name);
+            return owner ^ (name + 0x9e3779b9u + (owner << 6) + (owner >> 2));
+        }
+    };
+    using Modules = std::unordered_map<Owner, Parameters>;
+    using Entries = std::unordered_map<EntryContext, Parameters, EntryContextHash>;
+
+    const Parameters& defines() const noexcept { return defines_; }
+    const Parameters& links() const noexcept { return links_; }
+    const Modules& modules() const noexcept { return modules_; }
+    const Entries& entries() const noexcept { return entries_; }
+
+    const Parameters* find_module() const noexcept {
+        auto it = modules_.find(std::nullopt);
+        return it != modules_.end() ? &it->second : nullptr;
+    }
+    const Parameters* find_module(const assets::Handle<Shader>& owner) const noexcept;
+
+    const Parameters* find_entry() const noexcept {
+        auto it = entries_.find(EntryContext{});
+        return it != entries_.end() ? &it->second : nullptr;
+    }
+    const Parameters* find_entry(std::string_view name) const {
+        auto it = entries_.find(EntryContext{std::nullopt, std::string(name)});
+        return it != entries_.end() ? &it->second : nullptr;
+    }
+    const Parameters* find_entry(const assets::Handle<Shader>& owner, std::string_view name) const;
+
+    Parameters& module() & { return modules_[std::nullopt]; }
+    Parameters& module(const assets::Handle<Shader>& owner) &;
+
+    /** @brief Use the entry selected by the request. Not valid in asset defaults. */
+    Parameters& entry() & { return entries_[EntryContext{}]; }
+    /** @brief Use this exact entry name; an empty name is not the shorthand. */
+    Parameters& entry(std::string_view name) & { return entries_[{std::nullopt, std::string(name)}]; }
+    Parameters& entry(const assets::Handle<Shader>& owner, std::string_view name) &;
+
+    // Like assignment through the maps above, these replace an existing value at the same location.
+    auto&& add_define(this auto&& self, std::string_view name, ShaderSpecialization value) {
+        self.defines_.insert_or_assign(std::string(name), std::move(value));
+        return std::forward<decltype(self)>(self);
+    }
+    auto&& add_link(this auto&& self, std::string_view name, ShaderSpecialization value) {
+        self.links_.insert_or_assign(std::string(name), std::move(value));
+        return std::forward<decltype(self)>(self);
+    }
+    auto&& add_module(this auto&& self, std::string_view parameter, ShaderSpecialization value) {
+        self.module().insert_or_assign(std::string(parameter), std::move(value));
+        return std::forward<decltype(self)>(self);
+    }
+    auto&& add_module(this auto&& self, const assets::Handle<Shader>& owner,
+                      std::string_view parameter, ShaderSpecialization value) {
+        self.module(owner).insert_or_assign(std::string(parameter), std::move(value));
+        return std::forward<decltype(self)>(self);
+    }
+    auto&& add_entry(this auto&& self, std::string_view parameter, ShaderSpecialization value) {
+        self.entry().insert_or_assign(std::string(parameter), std::move(value));
+        return std::forward<decltype(self)>(self);
+    }
+    auto&& add_entry(this auto&& self, std::string_view name, std::string_view parameter,
+                     ShaderSpecialization value) {
+        self.entry(name).insert_or_assign(std::string(parameter), std::move(value));
+        return std::forward<decltype(self)>(self);
+    }
+    auto&& add_entry(this auto&& self, const assets::Handle<Shader>& owner, std::string_view name,
+                     std::string_view parameter, ShaderSpecialization value) {
+        self.entry(owner, name).insert_or_assign(std::string(parameter), std::move(value));
+        return std::forward<decltype(self)>(self);
+    }
+
+    auto&& merge(this auto&& self, const ShaderSpecializations& other) {
+        merge_impl(self, other);
+        return std::forward<decltype(self)>(self);
+    }
+    auto&& merge(this auto&& self, ShaderSpecializations&& other) {
+        merge_impl(self, std::move(other));
+        return std::forward<decltype(self)>(self);
+    }
+
+    bool operator==(const ShaderSpecializations&) const = default;
+
+private:
+    friend struct epix::assets::meta_access;
+
+    template <typename Other>
+    static void merge_impl(ShaderSpecializations& dst, Other&& src) {
+        if (&dst == &src) return;
+        auto merge_params = [](Parameters& target, auto&& source) {
+            for (auto&& [name, val] : source) {
+                if constexpr (std::is_lvalue_reference_v<Other>) {
+                    target.insert_or_assign(name, val);
+                } else {
+                    target.insert_or_assign(name, std::move(val));
+                }
+            }
+        };
+        merge_params(dst.defines_, src.defines_);
+        merge_params(dst.links_, src.links_);
+        for (auto&& [owner, params] : src.modules_) {
+            if (params.empty()) continue;
+            merge_params(dst.modules_[owner], params);
+        }
+        for (auto&& [ctx, params] : src.entries_) {
+            if (params.empty()) continue;
+            merge_params(dst.entries_[ctx], params);
+        }
+    }
+
+    EPIX_API static zpp::bits::errc serialize(assets::MetaArchiveOut& archive,
+                                              const ShaderSpecializations& self,
+                                              const assets::AssetServer& asset_server);
+    EPIX_API static zpp::bits::errc serialize(assets::MetaArchiveIn& archive,
+                                              ShaderSpecializations& self,
+                                              const assets::AssetServer& asset_server);
+
+    Parameters defines_;
+    Parameters links_;
+    Modules modules_;
+    Entries entries_;
+};
 
 /** @brief Parsed shader asset.
  *
@@ -272,7 +442,7 @@ EPIX_EXPORT struct Shader;
  *  - Shaders added manually can also have assigned `path`, and will be resolved by the composer and compiler
  *    but will not be visible in loader and asset server, so cannot be imported by asset path, only custom name
  */
-EPIX_EXPORT struct Shader {
+EPIX_EXPORT struct EPIX_API Shader {
     /** @brief The shader asset path. */
     assets::AssetPath path;
     /** @brief Original source or bytecode. */
@@ -285,8 +455,8 @@ EPIX_EXPORT struct Shader {
     ShaderImport import_path;
     /** @brief Imports declared by this shader. */
     std::vector<ShaderImport> imports;
-    /** @brief Default definitions attached to this shader. */
-    std::vector<ShaderDefVal> shader_defs;
+    /** @brief Default specialization settings attached to this shader. */
+    ShaderSpecializations specialization;
     /** @brief File dependencies loaded through the asset system. */
     std::vector<assets::Handle<Shader>> file_dependencies;
     /** @brief Validation mode used when creating the backend shader module. */
@@ -327,18 +497,18 @@ EPIX_EXPORT struct Shader {
 
     /** @brief Create a shader from WGSL source and parse its imports. */
     static Shader from_wgsl(std::string source, assets::AssetPath path);
-    /** @brief Create a WGSL shader and attach default definitions. */
-    static Shader from_wgsl_with_defs(std::string source,
+    /** @brief Create a WGSL shader and attach default specialization settings. */
+    static Shader from_wgsl_with_spec(std::string source,
                                       assets::AssetPath path,
-                                      std::vector<ShaderDefVal> shader_defs);
+                                      ShaderSpecializations specialization);
     /** @brief Create a shader from SPIR-V bytes. */
     static Shader from_spirv(std::vector<std::uint8_t> source, assets::AssetPath path);
     /** @brief Create a shader from Slang source and parse its imports. */
     static Shader from_slang(std::string source, assets::AssetPath path);
-    /** @brief Create a Slang shader and attach default definitions. */
-    static Shader from_slang_with_defs(std::string source,
+    /** @brief Create a Slang shader and attach default specialization settings. */
+    static Shader from_slang_with_spec(std::string source,
                                        assets::AssetPath path,
-                                       std::vector<ShaderDefVal> shader_defs);
+                                       ShaderSpecializations specialization);
     /** @brief Create a shader from a pre-compiled Slang IR blob (.slang-module).
      *
      * The `import_path` defaults to `ShaderImport::asset_path(path)`.  No
@@ -348,10 +518,31 @@ EPIX_EXPORT struct Shader {
     static Shader from_slang_ir(std::vector<std::uint8_t> bytes, assets::AssetPath path);
 };
 
+inline const ShaderSpecializations::Parameters* ShaderSpecializations::find_module(
+    const assets::Handle<Shader>& owner) const noexcept {
+    auto it = modules_.find(assets::UntypedAssetId(owner.id()));
+    return it != modules_.end() ? &it->second : nullptr;
+}
+
+inline const ShaderSpecializations::Parameters* ShaderSpecializations::find_entry(
+    const assets::Handle<Shader>& owner, std::string_view name) const {
+    auto it = entries_.find(EntryContext{assets::UntypedAssetId(owner.id()), std::string(name)});
+    return it != entries_.end() ? &it->second : nullptr;
+}
+
+inline ShaderSpecializations::Parameters& ShaderSpecializations::module(const assets::Handle<Shader>& owner) & {
+    return modules_[assets::UntypedAssetId(owner.id())];
+}
+
+inline ShaderSpecializations::Parameters& ShaderSpecializations::entry(const assets::Handle<Shader>& owner,
+                                                                       std::string_view name) & {
+    return entries_[{assets::UntypedAssetId(owner.id()), std::string(name)}];
+}
+
 /** @brief Loader settings for shader assets. */
 EPIX_EXPORT struct ShaderSettings {
-    /** @brief Definitions attached to the loaded shader. */
-    std::vector<ShaderDefVal> shader_defs;
+    /** @brief Specialization settings attached to the loaded shader. */
+    ShaderSpecializations specialization;
 };
 
 /** @brief Error returned while loading a shader asset. */
@@ -394,7 +585,7 @@ EPIX_EXPORT inline std::exception_ptr to_exception_ptr(const ShaderLoaderError& 
 }
 
 /** @brief Asset loader for shader files. */
-EPIX_EXPORT struct ShaderLoader {
+EPIX_EXPORT struct EPIX_API ShaderLoader {
     using Asset    = Shader;
     using Settings = ShaderSettings;
     using Error    = ShaderLoaderError;
@@ -406,9 +597,9 @@ EPIX_EXPORT struct ShaderLoader {
      * File-backed imports are resolved through `context` and added to
      * `file_dependencies`. Custom-name imports stay as logical imports.
      */
-    static asio::awaitable<std::expected<Shader, Error>> load(assets::Reader& reader,
-                                                              const Settings& settings,
-                                                              assets::LoadContext& context);
+    static STDEXEC::task<std::expected<Shader, Error>> load(assets::Reader& reader,
+                                                            const Settings& settings,
+                                                            assets::LoadContext& context);
 };
 
 /** @brief Processing settings used before shader loading. */
@@ -431,7 +622,7 @@ EPIX_EXPORT struct ShaderProcessorSettings {
 };
 
 /** @brief Asset processor for shader sources. */
-EPIX_EXPORT struct ShaderProcessor {
+EPIX_EXPORT struct EPIX_API ShaderProcessor {
     using Settings     = ShaderProcessorSettings;
     using OutputLoader = ShaderLoader;
 
@@ -439,9 +630,9 @@ EPIX_EXPORT struct ShaderProcessor {
     explicit ShaderProcessor(std::shared_ptr<void> custom_registry) : custom_registry_(std::move(custom_registry)) {}
 
     /** @brief Process one shader asset before it is loaded. */
-    asio::awaitable<std::expected<OutputLoader::Settings, std::exception_ptr>> process(assets::ProcessContext& context,
-                                                                                       const Settings& settings,
-                                                                                       assets::Writer& writer) const;
+    STDEXEC::task<std::expected<OutputLoader::Settings, std::exception_ptr>> process(assets::ProcessContext& context,
+                                                                                     const Settings& settings,
+                                                                                     assets::Writer& writer) const;
 
    private:
     std::shared_ptr<void> custom_registry_;
@@ -490,30 +681,12 @@ EPIX_EXPORT struct ShaderRef {
 };
 
 /** @brief App plugin that registers shader loading and processing. */
-EPIX_EXPORT struct ShaderPlugin {
+EPIX_EXPORT struct EPIX_API ShaderPlugin {
     /** @brief Register shader systems and asset support into the app. */
-    void attach(core::App& app);
+    void attach(epix::app::App& app);
 };
 
 }  // namespace epix::shader
-
-template <>
-struct std::hash<epix::shader::ShaderDefVal> {
-    std::size_t operator()(const epix::shader::ShaderDefVal& def) const noexcept {
-        std::size_t h  = std::hash<std::string>{}(def.name);
-        std::size_t vh = std::visit([]<typename T>(const T& v) { return std::hash<T>{}(v); }, def.value);
-        return h ^ (vh + 0x9e3779b9 + (h << 6) + (h >> 2));
-    }
-};
-
-template <>
-struct std::hash<std::vector<epix::shader::ShaderDefVal>> {
-    std::size_t operator()(const std::vector<epix::shader::ShaderDefVal>& defs) const noexcept {
-        std::size_t h = 0;
-        for (const auto& d : defs) h ^= std::hash<epix::shader::ShaderDefVal>{}(d) + 0x9e3779b9 + (h << 6) + (h >> 2);
-        return h;
-    }
-};
 
 template <>
 struct std::hash<epix::shader::ShaderImport> {

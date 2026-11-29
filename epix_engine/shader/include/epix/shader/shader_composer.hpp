@@ -1,10 +1,8 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
+#include <epix/common.hpp>
 #include <expected>
-#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -46,7 +44,7 @@ EPIX_EXPORT struct ComposeError {
  *
  * This is only for WGSL. Slang uses its own import system.
  */
-EPIX_EXPORT struct ShaderComposer {
+EPIX_EXPORT struct EPIX_API ShaderComposer {
     /** @brief Register one WGSL module.
      *
      * `module_name` must match what appears in source, for example
@@ -55,7 +53,7 @@ EPIX_EXPORT struct ShaderComposer {
      */
     std::expected<void, ComposeError> add_module(const std::string& module_name,
                                                  std::string_view source,
-                                                 std::span<const ShaderDefVal> defs);
+                                                 const ShaderSpecializations::Parameters& defs = {});
 
     /** @brief Remove one registered module.
      *
@@ -69,38 +67,41 @@ EPIX_EXPORT struct ShaderComposer {
     /** @brief Compose one WGSL source string.
      *
      * This expands all `#import ...` directives and evaluates simple
-     * conditionals like `#ifdef`, `#ifndef`, `#if`, `#else`, and `#endif`.
+     * conditionals like `#ifdef`, `#ifndef`, `#if`, `#else ifdef`,
+     * `#else ifndef`, `#else if`, `#else`, and `#endif`. Comparisons use the
+     * definition's bool/i32/u32 type; invalid values and unbalanced scopes
+     * return ParseError, including conditions inside inactive branches.
      * The returned string is the final WGSL text ready to pass to shader
      * module creation.
      */
     std::expected<std::string, ComposeError> compose(std::string_view source,
                                                      std::string_view file_path,
-                                                     std::span<const ShaderDefVal> additional_defs);
+                                                     const ShaderSpecializations::Parameters& additional_defs = {});
 
    private:
     struct ModuleEntry {
-        std::string source;                   // original source (with directives)
-        std::vector<ShaderDefVal> base_defs;  // the module's own always-active defs
+        std::string source;                             // original source (with directives)
+        ShaderSpecializations::Parameters base_defs;    // the module's own always-active defs
     };
 
     std::unordered_map<std::string, ModuleEntry> modules_;
 
     // Build a name→value lookup for quick evaluation of #ifdef conditions.
-    static std::unordered_map<std::string, const ShaderDefVal*> build_def_map(std::span<const ShaderDefVal> a,
-                                                                              std::span<const ShaderDefVal> b = {});
+    static std::unordered_map<std::string, const ShaderSpecialization*> build_def_map(
+        const ShaderSpecializations::Parameters& a, const ShaderSpecializations::Parameters& b = {});
 
     // Evaluate a single #if / #ifdef / #ifndef condition against defs.
-    // Returns true if the block should be included.
-    static bool eval_condition(std::string_view directive,
-                               std::string_view expr,
-                               const std::unordered_map<std::string, const ShaderDefVal*>& defs);
+    // Native preprocessing evaluates comparisons even inside inactive scopes.
+    static std::expected<bool, std::string> eval_condition(
+        std::string_view directive, std::string_view expr,
+        const std::unordered_map<std::string, const ShaderSpecialization*>& defs);
 
     // Internal recursive compose.
     // visiting: set of module names currently being inlined (cycle detection).
     std::expected<std::string, ComposeError> compose_internal(
         std::string_view source,
         std::string_view context_name,
-        const std::unordered_map<std::string, const ShaderDefVal*>& defs,
+        const std::unordered_map<std::string, const ShaderSpecialization*>& defs,
         std::vector<std::string>& visiting);
 };
 

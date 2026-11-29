@@ -1,4 +1,4 @@
-﻿# Epix Engine
+# Epix Engine
 
 Epix Engine is an experimental C++23, ECS-first game engine built around modules,
 data-oriented scheduling, WebGPU rendering, and a plugin-driven application model.
@@ -36,25 +36,26 @@ order, and plugins compose the app out of focused modules.
 
 ## Current Feature Map
 
-- **Core ECS**: `App`, `World`, entities, components, resources, bundles,
-	events, labels, state machines, change detection, component hooks, and queries.
+- **ECS** (`epix.ecs`): `World`, entities, components, entity-backed resources,
+	bundles, events, schedules, systems, queries, change detection, component hooks,
+	hierarchy, and removed-component tracking.
+- **Application** (`epix.app`): `App`, plugins, runners, built-in schedules,
+	state machines, sub-apps, and extraction.
 - **Schedules and systems**: built-in startup/update/exit schedules, run
 	conditions, dependency-aware execution, and plugin lifecycle hooks.
 - **Tasks**: thread pools, awaitable tasks, scoped parallel work, global pools,
 	async channels, and broadcast channels.
 - **Time**: real time, virtual time, fixed timestep schedules, timers,
 	stopwatches, and time-based run conditions.
-- **Window and input**: ECS windows, GLFW/SFML backends, window events,
+- **Window and input**: ECS windows, SDL3 backend, window events,
 	keyboard/mouse events, and per-frame button state resources.
 - **Assets**: typed handles, asset stores, async loading, asset sources,
 	hot-reload-capable watchers, processors, transformers, and sidecar metadata.
 - **Shaders**: WGSL, Slang, SPIR-V, Slang IR, import composition, shader defs,
 	and runtime shader-module caching.
-- **Rendering**: WebGPU initialization, render sub-app, extraction, render graph,
-	cameras, views, render phases, pipeline cache, render assets, and screenshots.
-- **Scene primitives**: transforms, images, meshes, sprites, and text rendering.
-- **Tools and extensions**: Dear ImGui integration plus experimental grid,
-	GPU grid, falling-sand, and pixel-body modules.
+- **Rendering framework**: WebGPU initialization, a render sub-app, extraction,
+	per-view phases, a coroutine frame graph, and reflected Slang bindings.
+- **Scene primitives**: transforms, images, meshes, sprites, and cameras.
 
 See [documentation/architecture.md](documentation/architecture.md) for how the
 pieces fit together.
@@ -79,35 +80,38 @@ configure with `-DEPIX_IMPORT_STD=OFF`.
 ## Minimal App
 
 ```cpp
-import epix.core;
+import epix.ecs;
+import epix.app;
 
-using namespace epix::core;
+using namespace epix::ecs;
+using namespace epix::app;
 
 struct Position { float x, y; };
 struct Velocity { float dx, dy; };
 
 void spawn_entities(Commands commands) {
-		commands.spawn(Position{0.0f, 0.0f}, Velocity{1.0f, 2.0f});
-		commands.spawn(Position{10.0f, 5.0f}, Velocity{-1.0f, 0.0f});
+	commands.spawn(Position{0.0f, 0.0f}, Velocity{1.0f, 2.0f});
+	commands.spawn(Position{10.0f, 5.0f}, Velocity{-1.0f, 0.0f});
 }
 
 void move_entities(Query<Item<Position&, const Velocity&>> query) {
-		for (auto&& [pos, vel] : query.iter()) {
-				pos.x += vel.dx;
-				pos.y += vel.dy;
-		}
+	for (auto&& [pos, vel] : query.iter()) {
+		pos.x += vel.dx;
+		pos.y += vel.dy;
+	}
 }
 
 int main() {
-		App::create()
-				.add_systems(Startup, into(spawn_entities))
-				.add_systems(Update, into(move_entities))
-				.run();
+	App::create()
+		.add_systems(Startup, into(spawn_entities))
+		.add_systems(Update, into(move_entities))
+		.run();
 }
 ```
 
-For a graphical app, look at the sprite, mesh, render, text, and window examples
-under [epix_engine](epix_engine), then follow the module references below.
+For a graphical app, start with the
+[SDL3 window examples](examples/window/sdl3/) or the
+[multi-window camera example](examples/render_f/header/camera_windows.cpp).
 
 ## Documentation
 
@@ -115,20 +119,22 @@ under [epix_engine](epix_engine), then follow the module references below.
 - [Building](documentation/building.md) - toolchain, dependencies, options, and tests.
 - [Architecture Overview](documentation/architecture.md) - ECS, schedules,
 	render sub-app, extraction, assets, shaders, and module map.
-- [Core](documentation/core/quick.md) - app, world, systems, queries, events,
-	schedules, state, hierarchy, and change detection.
-- [Tasks](documentation/tasks/quick.md) - task pools, awaitable tasks, scoped
+- [ECS](documentation/ecs/quick.md) - world, systems, schedules, queries, events,
+	resources, hierarchy, change and removal detection.
+- [App](documentation/app/quick.md) - application lifecycle, plugins, built-in
+	schedules, state, sub-apps, and extraction.
+- [Task](documentation/task/quick.md) - task pools, awaitable tasks, scoped
 	parallelism, global pools, and channels.
 - [Time](documentation/time/quick.md) - real, virtual, and fixed-timestep time.
-- [Window](documentation/window/quick.md) - ECS windows and GLFW/SFML backends.
+- [Window](documentation/window/quick.md) - ECS windows and SDL3.
 - [Input](documentation/input/quick.md) - keyboard, mouse, events, and button state.
 - [Assets](documentation/assets/quick.md) - handles, stores, loaders, sources,
 	processors, metadata, and hot reload foundations.
 - [Shaders](documentation/shader/quick.md) - WGSL, Slang, SPIR-V, imports, defs,
 	and shader caching.
-- [Render](documentation/render/render/quick.md) - WebGPU, render graph, cameras,
-	views, phases, pipelines, and render assets.
-- [ImGui](documentation/render/imgui/quick.md) - Dear ImGui integration.
+- [Transform](documentation/transform/quick.md) - local/global transforms and hierarchy propagation.
+- [Image](documentation/image/quick.md) - image formats, editing, loading, and asset integration.
+- [Mesh](documentation/mesh/quick.md) and [Sprite](documentation/sprite/quick.md) - scene data.
 - [Module Naming Convention](documentation/module_naming_convention.md) - naming
 	rules for C++ modules and symbols.
 - [Project TODO](documentation/todo.md) - known gaps and planned work.

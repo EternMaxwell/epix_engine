@@ -1,112 +1,126 @@
 
 #include <spdlog/spdlog.h>
 
-#include <epix/render.hpp>
+#include <epix/render/fallback_image.hpp>
 #include <epix/render/image.hpp>
+#include <epix/render/texture_cache.hpp>
+
+#include "texture_upload.hpp"
 
 namespace epix::render {
 
-wgpu::TextureFormat format_cast(image::Format format) noexcept {
-    switch (format) {
-        case image::Format::Grey8:
-            return wgpu::TextureFormat::eR8Unorm;
-        case image::Format::GreyAlpha8:
-            return wgpu::TextureFormat::eRG8Unorm;
-        case image::Format::RGB8:
-            return wgpu::TextureFormat::eUndefined;  // no direct mapping, need to convert to RGBA8
-        case image::Format::RGBA8:
-            return wgpu::TextureFormat::eRGBA8Unorm;
-        case image::Format::Grey16:
-            return wgpu::TextureFormat::eR16Uint;
-        case image::Format::RGB16:
-            return wgpu::TextureFormat::eUndefined;  // no direct mapping, need to convert to RGBA16
-        case image::Format::RGBA16:
-            return wgpu::TextureFormat::eRGBA16Uint;
-        case image::Format::Grey32F:
-            return wgpu::TextureFormat::eR32Float;
-        case image::Format::RGB32F:
-            return wgpu::TextureFormat::eUndefined;  // no direct mapping, need to convert to RGBA32F
-        case image::Format::RGBA32F:
-            return wgpu::TextureFormat::eRGBA32Float;
-        default:
-            return wgpu::TextureFormat::eUndefined;
-    }
+void TexturePlugin::attach(app::App& app) const {
+    using render_resource::TextureCache;
+    auto& target       = app.sub_app_mut(Render);
+    auto& world        = target.world_mut();
+    const auto& device = world.resource<wgpu::Device>();
+    world.insert_resource(TextureCache{device.clone()});
+    target.add_systems(Render, ecs::into([](ecs::ResMut<TextureCache> cache) { cache->end_frame(); })
+                                  .after(RenderSystems::Cleanup)
+                                  .set_name("release cached textures"));
+
+    const auto image_plugin = app.get_plugin<image::ImagePlugin>();
+    if (!image_plugin) return;
+
+    auto descriptor = image_plugin->get().default_sampler.as_wgpu();
+    descriptor.setLabel("DefaultImageSampler");
+    auto sampler = device.createSampler(descriptor);
+    if (!sampler) throw std::runtime_error("TexturePlugin failed to create the default image sampler");
+
+    world.insert_resource(DefaultImageSampler{std::move(sampler)});
+    world.init_resource<texture::FallbackImage>();
+    world.init_resource<texture::FallbackImageZero>();
+    world.init_resource<texture::FallbackImageCubemap>();
+    world.init_resource<texture::FallbackImageFormatMsaaCache>();
+    app.add_plugins(RenderAssetPlugin<texture::GpuImage>{});
 }
 
-wgpu::TextureDimension dimension_cast(image::ImageType type) noexcept {
-    switch (type) {
-        case image::ImageType::e1D:
-            return wgpu::TextureDimension::e1D;
-        case image::ImageType::e2D:
-        case image::ImageType::e2DArray:
-            return wgpu::TextureDimension::e2D;
-        case image::ImageType::e3D:
-            return wgpu::TextureDimension::e3D;
-        default:
-            return wgpu::TextureDimension::e2D;
-    }
-}
-
-wgpu::TextureViewDimension view_dimension_cast(image::ImageType type) noexcept {
-    switch (type) {
-        case image::ImageType::e1D:
-            return wgpu::TextureViewDimension::e1D;
-        case image::ImageType::e2D:
-            return wgpu::TextureViewDimension::e2D;
-        case image::ImageType::e2DArray:
-            return wgpu::TextureViewDimension::e2DArray;
-        case image::ImageType::e3D:
-            return wgpu::TextureViewDimension::e3D;
-        default:
-            return wgpu::TextureViewDimension::e2D;
-    }
-}
-
-GPUImage RenderAsset<image::Image>::process(image::Image&& asset, Param param) {
+std::expected<texture::GpuImage, PrepareAssetError<image::Image>> RenderAsset<texture::GpuImage>::prepare_asset(
+    image::Image&& asset, assets::AssetId<image::Image>, Param param, const texture::GpuImage* previous) {
     auto& [device, queue, default_sampler] = param;
     spdlog::trace("[render.image] Processing image to GPU: {}x{}x{} format={}.", asset.width(), asset.height(),
-                  asset.depth_or_layers(), static_cast<int>(asset.format()));
-    wgpu::TextureDescriptor desc;
-    desc.setUsage(wgpu::TextureUsage::eCopyDst | wgpu::TextureUsage::eTextureBinding)
-        .setDimension(dimension_cast(asset.type()))
-        .setFormat(format_cast(asset.format()))
-        .setSize({asset.width(), asset.height(), asset.depth_or_layers()})
-        .setMipLevelCount(1)
-        .setSampleCount(1);
+                  asset.depth_or_layers(), static_cast<int>(asset.texture_format()));
+    // The image owns its texture descriptor (Bevy `Image::texture_descriptor`), so
+    // preparation consumes the declared descriptor instead of reconstructing the
+    // dimension and format from image intrinsics.
+    wgpu::TextureDescriptor desc = asset.texture_descriptor;
 
     if (desc.format == wgpu::TextureFormat::eUndefined) {
-        throw std::runtime_error("Unsupported image format for GPU upload");
+        return std::unexpected(GpuAssetCreationError::CreateTexture);
     }
 
-    GPUImage gpu_image;
+    // Bevy delegates initialized images to wgpu's utility, which adds CopyDst
+    // to its local descriptor without changing the source Image's usage.
+    if (asset.has_data()) desc.usage = desc.usage | wgpu::TextureUsage::eCopyDst;
+
+    texture::GpuImage gpu_image;
     gpu_image.texture = device->createTexture(desc);
-    auto view_desc    = wgpu::TextureViewDescriptor()
-                            .setDimension(view_dimension_cast(asset.type()))
-                            .setMipLevelCount(1)
-                            .setBaseMipLevel(0)
-                            .setFormat(desc.format)
-                            .setBaseArrayLayer(0)
-                            .setArrayLayerCount(asset.layers());
-    gpu_image.view    = gpu_image.texture.createView(view_desc);
-    gpu_image.sampler = default_sampler->sampler;
+    if (!gpu_image.texture) {
+        return std::unexpected(GpuAssetCreationError::CreateTexture);
+    }
+    // Bevy takes the view format from the image's own view descriptor
+    // (gpu_image.rs:130) and the mip count from the texture descriptor (:133).
+    gpu_image.texture_format = desc.format;
+    if (asset.texture_view_descriptor && asset.texture_view_descriptor->format != wgpu::TextureFormat::eUndefined) {
+        gpu_image.texture_view_format = asset.texture_view_descriptor->format;
+    }
+    gpu_image.size            = wgpu::Extent3D{asset.width(), asset.height(), asset.depth_or_layers()};
+    gpu_image.mip_level_count = desc.mipLevelCount;
 
-    auto view = asset.raw_view();
+    gpu_image.had_data = asset.has_data();
 
-    queue->writeTexture(wgpu::TexelCopyTextureInfo()
-                            .setTexture(gpu_image.texture)
-                            .setOrigin({0, 0, 0})
-                            .setAspect(wgpu::TextureAspect::eAll),
-                        view.data(), view.size_bytes(),
-                        wgpu::TexelCopyBufferLayout()
-                            .setBytesPerRow(asset.width() * asset.format_info().pixelSize())
-                            .setRowsPerImage(asset.height()),
-                        wgpu::Extent3D{asset.width(), asset.height(), asset.depth_or_layers()});
+    // Bevy copy_on_resize (gpu_image.rs:80-108): when the upload has no data
+    // and resizing should preserve content, copy min(old, new) extents from the
+    // previous GPU image; with no previous image Bevy warns instead.
+    if (!asset.has_data() && asset.copy_on_resize()) {
+        if (previous && previous->texture) {
+            const wgpu::Extent3D copy_size{std::min(asset.width(), previous->size.width),
+                                           std::min(asset.height(), previous->size.height),
+                                           std::min(asset.depth_or_layers(), previous->size.depthOrArrayLayers)};
+            wgpu::CommandEncoder encoder = device->createCommandEncoder();
+            wgpu::TexelCopyTextureInfo source;
+            source.setTexture(previous->texture).setMipLevel(0).setOrigin(wgpu::Origin3D{0, 0, 0});
+            wgpu::TexelCopyTextureInfo destination;
+            destination.setTexture(gpu_image.texture).setMipLevel(0).setOrigin(wgpu::Origin3D{0, 0, 0});
+            encoder.copyTextureToTexture(source, destination, copy_size);
+            queue->submit(encoder.finish());
+        } else {
+            spdlog::warn("No previous asset to copy from for image: {}x{}x{}", asset.width(), asset.height(),
+                         asset.depth_or_layers());
+        }
+    }
+
+    // Use the utility's block-aware physical extents and tightly packed rows.
+    // Each source slice is checked before passing its pointer across the C API.
+    if (asset.has_data()) {
+        detail::for_each_texture_upload(desc, asset.data_order == image::TextureDataOrder::MipMajor, asset.raw_view(),
+                                        [&](const detail::TextureUpload& upload) {
+                                            queue->writeTexture(wgpu::TexelCopyTextureInfo{}
+                                                                    .setTexture(gpu_image.texture)
+                                                                    .setMipLevel(upload.mip)
+                                                                    .setOrigin({0, 0, upload.layer})
+                                                                    .setAspect(wgpu::TextureAspect::eAll),
+                                                                upload.data.data(), upload.data.size(), upload.layout,
+                                                                upload.extent);
+                                        });
+    }
+
+    // Bevy creates the view and sampler after uploading or copying old contents.
+    gpu_image.texture_view =
+        gpu_image.texture.createView(asset.texture_view_descriptor.value_or(wgpu::TextureViewDescriptor{}));
+    if (!gpu_image.texture_view) {
+        return std::unexpected(GpuAssetCreationError::CreateTextureView);
+    }
+    if (const auto* sampler_descriptor = asset.sampler().descriptor()) {
+        gpu_image.sampler = device->createSampler(sampler_descriptor->as_wgpu());
+        if (!gpu_image.sampler) {
+            return std::unexpected(GpuAssetCreationError::CreateSampler);
+        }
+    } else {
+        gpu_image.sampler = default_sampler->sampler;
+    }
 
     return gpu_image;
-}
-
-RenderAssetUsage RenderAsset<image::Image>::usage(const image::Image& asset) noexcept {
-    return static_cast<RenderAssetUsage>(asset.usage());
 }
 
 }  // namespace epix::render

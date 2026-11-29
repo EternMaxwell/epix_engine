@@ -1,13 +1,36 @@
 #include <spdlog/spdlog.h>
 #include <zpp_bits.h>
 
-#include <asio/awaitable.hpp>
 #include <epix/assets.hpp>
+#include <stdexec/execution.hpp>
 
 namespace epix::assets {
 
+namespace detail {
+namespace {
+thread_local MetaHandleRetentionScope* current_meta_retention_scope = nullptr;
+}
+
+MetaHandleRetentionScope::MetaHandleRetentionScope(const AssetServer& server,
+                                                   std::vector<std::shared_ptr<void>>& handles) noexcept
+    : m_server_data(server.data ? server.data.get() : nullptr),
+      m_handles(&handles),
+      m_prev(current_meta_retention_scope) {
+    current_meta_retention_scope = this;
+}
+
+MetaHandleRetentionScope::~MetaHandleRetentionScope() { current_meta_retention_scope = m_prev; }
+
+void MetaHandleRetentionScope::record(const void* server_data, std::shared_ptr<void> strong_handle) {
+    if (current_meta_retention_scope && server_data != nullptr &&
+        current_meta_retention_scope->m_server_data == server_data) {
+        current_meta_retention_scope->m_handles->push_back(std::move(strong_handle));
+    }
+}
+}  // namespace detail
+
 // ---------------------------------------------------------------------------
-// AssetHasher (internal — not exported)
+// AssetHasher (internal - not exported)
 // ---------------------------------------------------------------------------
 
 struct AssetHasher {
@@ -79,7 +102,7 @@ std::expected<std::optional<ProcessedInfo>, std::errc> deserialize_processed_inf
 // Asset hashing utilities
 // ---------------------------------------------------------------------------
 
-asio::awaitable<AssetHash> get_asset_hash(std::span<const std::byte> meta_bytes, Reader& reader) {
+STDEXEC::task<AssetHash> get_asset_hash(std::span<const std::byte> meta_bytes, Reader& reader) {
     AssetHasher hasher;
     hasher.update(meta_bytes);
     std::vector<uint8_t> bytes;

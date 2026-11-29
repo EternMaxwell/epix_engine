@@ -1,9 +1,8 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
 #include <cstddef>
+#include <epix/common.hpp>
 #include <functional>
 #include <string_view>
 #endif
@@ -137,7 +136,7 @@ EPIX_EXPORT namespace epix::input {
     };
 
     /** @brief Get the human-readable name of a KeyCode. */
-    std::string_view key_name(KeyCode key);
+    EPIX_API std::string_view key_name(KeyCode key);
 
     /** @brief Mouse button codes. */
     enum class MouseButton : int {

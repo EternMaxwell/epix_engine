@@ -1,14 +1,13 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <cstddef>
+#include <epix/common.hpp>
 #include <epix/meta.hpp>
-#include <epix/tasks.hpp>
+#include <epix/task.hpp>
 #include <epix/utils.hpp>
 #include <functional>
 #include <memory>
@@ -32,14 +31,14 @@ struct PendingAssetLoader {
     epix::async_broadcast::Sender<std::shared_ptr<ErasedAssetLoader>> sender;
     epix::async_broadcast::Receiver<std::shared_ptr<ErasedAssetLoader>> receiver;
 };
-struct MaybeAssetLoader : std::variant<std::shared_ptr<ErasedAssetLoader>, PendingAssetLoader> {
+struct EPIX_API MaybeAssetLoader : std::variant<std::shared_ptr<ErasedAssetLoader>, PendingAssetLoader> {
     using variant::variant;
     using base = std::variant<std::shared_ptr<ErasedAssetLoader>, PendingAssetLoader>;
     std::shared_ptr<ErasedAssetLoader> get() const;
     base& as_base() noexcept { return static_cast<base&>(*this); }
     const base& as_base() const noexcept { return static_cast<const base&>(*this); }
 };
-struct AssetLoaders {
+struct EPIX_API AssetLoaders {
     std::vector<MaybeAssetLoader> loaders;
     std::unordered_map<meta::type_index, std::vector<std::size_t>> type_to_loaders;
     std::unordered_map<std::string_view, std::vector<std::size_t>> extension_to_loaders;
@@ -94,8 +93,11 @@ struct AssetLoaders {
                                auto loader =
                                    std::get<std::shared_ptr<ErasedAssetLoader>>(loaders[loader_index].as_base());
                                auto sender = std::move(pending.sender);
-                               tasks::IoTaskPool::get()
-                                   .spawn([sender = std::move(sender), loader]() mutable { sender.broadcast(loader); })
+                               task::IoTaskPool::get()
+                                   .spawn([](epix::async_broadcast::Sender<std::shared_ptr<ErasedAssetLoader>> sender,
+                                             std::shared_ptr<ErasedAssetLoader> loader) -> STDEXEC::task<void> {
+                                       (void)co_await sender.broadcast(std::move(loader));
+                                   }(std::move(sender), std::move(loader)))
                                    .detach();
                            }},
                        maybe_loader.as_base());

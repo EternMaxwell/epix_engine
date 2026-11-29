@@ -1,13 +1,12 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <epix/async_channel.hpp>
-#include <epix/core.hpp>
+#include <epix/common.hpp>
+#include <epix/ecs.hpp>
 #include <functional>
 #endif
 #include <epix/assets/concepts.hpp>
@@ -53,7 +52,7 @@ EPIX_EXPORT struct AssetIndex {
     friend struct Assets;
 };
 
-struct AssetIndexAllocator {
+struct EPIX_API AssetIndexAllocator {
    private:
     mutable std::atomic<std::uint32_t> m_next = 0;
     epix::async_channel::Sender<AssetIndex> m_free_indices_sender;

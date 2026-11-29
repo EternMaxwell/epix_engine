@@ -1,13 +1,11 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
 #include <spdlog/spdlog.h>
 
-#include <asio/awaitable.hpp>
 #include <concepts>
 #include <cstddef>
+#include <epix/common.hpp>
 #include <epix/meta.hpp>
 #include <epix/utils.hpp>
 #include <exception>
@@ -16,6 +14,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <stdexec/execution.hpp>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -33,7 +32,7 @@
 namespace epix::assets {
 
 // Forward declarations
-EPIX_EXPORT struct AssetProcessor;
+EPIX_EXPORT struct EPIX_API AssetProcessor;
 EPIX_EXPORT struct ProcessContext;
 
 // ---- Process Concept ----
@@ -51,7 +50,7 @@ concept Process = requires(P& p, ProcessContext& ctx, const typename P::Settings
     requires AssetLoader<typename P::OutputLoader>;
     {
         p.process(ctx, settings, writer)
-    } -> std::same_as<asio::awaitable<std::expected<typename P::OutputLoader::Settings, std::exception_ptr>>>;
+    } -> std::same_as<STDEXEC::task<std::expected<typename P::OutputLoader::Settings, std::exception_ptr>>>;
 };
 
 // ---- ProcessError ----
@@ -152,11 +151,12 @@ EPIX_EXPORT enum class ProcessStatus {
 EPIX_EXPORT struct ErasedProcessor {
     virtual ~ErasedProcessor() = default;
     /** @brief Process the asset described by context, writing results to writer. */
-    virtual asio::awaitable<std::expected<std::unique_ptr<AssetMetaDyn>, ProcessError>> process(
-        ProcessContext& context, const Settings& settings, Writer& writer) const = 0;
+    virtual STDEXEC::task<std::expected<std::unique_ptr<AssetMetaDyn>, ProcessError>> process(ProcessContext& context,
+                                                                                              const Settings& settings,
+                                                                                              Writer& writer) const = 0;
     /** @brief Deserialize metadata bytes into type-erased AssetMetaDyn. */
     virtual std::expected<std::unique_ptr<AssetMetaDyn>, std::string> deserialize_meta(
-        std::span<const std::byte> meta_bytes) const = 0;
+        std::span<const std::byte> meta_bytes, const AssetServer& asset_server) const = 0;
     /** @brief Get the type path (full name) of this processor. */
     virtual std::string_view type_path() const = 0;
     /** @brief Get the short type path of this processor. */
@@ -177,9 +177,9 @@ struct ErasedProcessorImpl : P, ErasedProcessor {
     const P& as_concrete() const { return static_cast<const P&>(*this); }
     P& as_concrete_mut() { return static_cast<P&>(*this); }
 
-    asio::awaitable<std::expected<std::unique_ptr<AssetMetaDyn>, ProcessError>> process(ProcessContext& context,
-                                                                                        const Settings& settings,
-                                                                                        Writer& writer) const override {
+    STDEXEC::task<std::expected<std::unique_ptr<AssetMetaDyn>, ProcessError>> process(ProcessContext& context,
+                                                                                      const Settings& settings,
+                                                                                      Writer& writer) const override {
         auto* typed_settings = dynamic_cast<const SettingsImpl<typename P::Settings>*>(&settings);
         if (!typed_settings) {
             co_return std::unexpected(ProcessError{process_errors::WrongMetaType{}});
@@ -197,8 +197,9 @@ struct ErasedProcessorImpl : P, ErasedProcessor {
     }
 
     std::expected<std::unique_ptr<AssetMetaDyn>, std::string> deserialize_meta(
-        std::span<const std::byte> meta_bytes) const override {
-        auto result = deserialize_asset_meta<typename P::OutputLoader::Settings, typename P::Settings>(meta_bytes);
+        std::span<const std::byte> meta_bytes, const AssetServer& asset_server) const override {
+        auto result =
+            deserialize_asset_meta<typename P::OutputLoader::Settings, typename P::Settings>(meta_bytes, asset_server);
         if (!result) {
             return std::unexpected(std::make_error_code(result.error()).message());
         }
@@ -251,8 +252,9 @@ struct LoadTransformAndSave {
         requires std::same_as<T, IdentityAssetTransformer<typename L::Asset>>
         : transformer(), saver(std::move(saver)) {}
 
-    asio::awaitable<std::expected<typename OutputLoader::Settings, std::exception_ptr>> process(
-        ProcessContext& context, const Settings& settings, Writer& writer);
+    STDEXEC::task<std::expected<typename OutputLoader::Settings, std::exception_ptr>> process(ProcessContext& context,
+                                                                                              const Settings& settings,
+                                                                                              Writer& writer);
 };
 
 // ---- GetProcessorError ----
@@ -309,7 +311,7 @@ EPIX_EXPORT struct ProcessContext {
 template <AssetLoader L, AssetTransformer T, AssetSaver S>
     requires std::same_as<typename L::Asset, typename T::AssetInput> &&
              std::same_as<typename T::AssetOutput, typename S::Asset>
-asio::awaitable<std::expected<typename LoadTransformAndSave<L, T, S>::OutputLoader::Settings, std::exception_ptr>>
+STDEXEC::task<std::expected<typename LoadTransformAndSave<L, T, S>::OutputLoader::Settings, std::exception_ptr>>
 LoadTransformAndSave<L, T, S>::process(ProcessContext& context, const Settings& settings, Writer& writer) {
     try {
         // Load the source asset

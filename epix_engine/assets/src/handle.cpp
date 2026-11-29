@@ -5,7 +5,8 @@
 
 namespace meta = epix::meta;
 using namespace epix::assets;
-using namespace epix::core;
+using namespace epix::app;
+using namespace epix::ecs;
 using namespace epix::async_channel;
 
 StrongHandle::StrongHandle(const UntypedAssetId& id,

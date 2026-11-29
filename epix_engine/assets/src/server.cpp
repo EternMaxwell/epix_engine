@@ -1,11 +1,8 @@
 #include <spdlog/spdlog.h>
 
-#include <asio/awaitable.hpp>
-#include <asio/co_spawn.hpp>
-#include <asio/detached.hpp>
-#include <asio/io_context.hpp>
 #include <epix/assets.hpp>
-#include <epix/tasks.hpp>
+#include <epix/task.hpp>
+#include <stdexec/execution.hpp>
 
 using namespace epix::assets;
 
@@ -62,6 +59,11 @@ bool ::epix::assets::asset_server_process_handle_destruction(const AssetServer& 
     return server.process_handle_destruction(id);
 }
 
+void AssetServer::register_handle_provider(std::shared_ptr<HandleProvider> provider) const {
+    const auto type = provider->type;
+    data->infos.write()->handle_providers.insert_or_assign(type, std::move(provider));
+}
+
 void AssetServer::set_processor_check(std::function<bool(std::string_view)> check) const {
     data->has_processor_for_ext = std::move(check);
 }
@@ -94,11 +96,11 @@ void ::epix::assets::log_asset_error(const AssetError& error,
                error);
 }
 
-static asio::awaitable<void> load_folder_recursive(const AssetSourceId& source,
-                                                   const std::filesystem::path& dir_path,
-                                                   const AssetReader& reader,
-                                                   const AssetServer& server,
-                                                   std::vector<UntypedHandle>& handles) {
+static STDEXEC::task<void> load_folder_recursive(const AssetSourceId& source,
+                                                 const std::filesystem::path& dir_path,
+                                                 const AssetReader& reader,
+                                                 const AssetServer& server,
+                                                 std::vector<UntypedHandle>& handles) {
     auto is_dir = co_await reader.is_directory(dir_path);
     if (!is_dir || !*is_dir) co_return;
 
@@ -127,8 +129,8 @@ void AssetServer::load_folder_internal(const UntypedAssetId& id, const AssetPath
     auto asset_id   = id;
     auto asset_path = path;
 
-    tasks::IoTaskPool::get()
-        .spawn([](AssetServer server, UntypedAssetId asset_id, AssetPath asset_path) -> asio::awaitable<void> {
+    task::IoTaskPool::get()
+        .spawn([](AssetServer server, UntypedAssetId asset_id, AssetPath asset_path) -> STDEXEC::task<void> {
             auto source = server.data->sources->get(asset_path.source);
             if (!source) {
                 spdlog::error("Failed to load folder {}. AssetSource does not exist", asset_path.string());
@@ -156,22 +158,27 @@ void AssetServer::load_folder_internal(const UntypedAssetId& id, const AssetPath
         .detach();
 }
 
-void AssetServer::handle_internal_events(core::ParamSet<core::World&, core::Res<AssetServer>> params) {
-    auto&& [world, server] = params.get();
-    auto receiver          = server->data->asset_event_receiver;
+void AssetServer::handle_internal_events(ecs::World& world) {
+    // The handle is copied rather than borrowed from the world: the body drives
+    // the world (dispatching events and running nested systems) while it uses
+    // it, so holding a reference into the resource map would alias. A copy
+    // shares the same `AssetServerData`; Bevy expresses the same intent by
+    // taking the resource out of the world with `World::resource_scope`.
+    auto server   = world.resource<AssetServer>();
+    auto receiver = server.data->asset_event_receiver;
 
     std::vector<UntypedAssetLoadFailedEvent> untyped_failures;
     std::unordered_set<AssetPath> paths_to_reload;
     bool watching_for_changes = false;
 
     {
-        auto guard = server->data->infos.write();
+        auto guard = server.data->infos.write();
 
         while (auto event = receiver.try_recv()) {
             std::visit(utils::visitor{
                            [&](internal_asset_event::Loaded& loaded) {
                                guard->process_asset_load(loaded.id, std::move(loaded.asset), world,
-                                                         server->data->asset_event_sender);
+                                                         server.data->asset_event_sender);
                            },
                            [&](internal_asset_event::LoadedWithDeps& loaded_with_deps) {
                                // Dispatch typed LoadedWithDependencies event
@@ -181,7 +188,7 @@ void AssetServer::handle_internal_events(core::ParamSet<core::World&, core::Res<
                                    auto index = std::get<AssetIndex>(loaded_with_deps.id.id);
                                    it->second(world, index);
                                }
-                               // Resolve all promises waiting on this asset — full load complete
+                               // Resolve all promises waiting on this asset - full load complete
                                if (auto info = guard->get_info_mut(loaded_with_deps.id)) {
                                    for (auto& task : info->get().waiting_tasks) {
                                        if (task) task->set_value({});
@@ -211,7 +218,7 @@ void AssetServer::handle_internal_events(core::ParamSet<core::World&, core::Res<
         }
 
         if (!untyped_failures.empty()) {
-            auto events_opt = world.get_resource_mut<core::Events<UntypedAssetLoadFailedEvent>>();
+            auto events_opt = world.get_resource_mut<ecs::Events<UntypedAssetLoadFailedEvent>>();
             if (events_opt) {
                 for (auto& failure : untyped_failures) {
                     events_opt->get().push(std::move(failure));
@@ -228,7 +235,7 @@ void AssetServer::handle_internal_events(core::ParamSet<core::World&, core::Res<
                     auto parent_asset_path = AssetPath(source, current);
                     for (auto handle : guard->get_handles_by_path(parent_asset_path)) {
                         spdlog::info("Reloading folder {} because content has changed", parent_asset_path.string());
-                        server->load_folder_internal(handle.id(), parent_asset_path);
+                        server.load_folder_internal(handle.id(), parent_asset_path);
                     }
                     auto next = current.parent_path();
                     if (next == current) break;
@@ -271,8 +278,8 @@ void AssetServer::handle_internal_events(core::ParamSet<core::World&, core::Res<
                            event);
             };
 
-            for (auto& source : server->data->sources->iter()) {
-                switch (server->data->mode) {
+            for (auto& source : server.data->sources->iter()) {
+                switch (server.data->mode) {
                     case AssetServerMode::Unprocessed: {
                         if (auto receiver_opt = source.event_receiver()) {
                             while (auto ev = receiver_opt->get().try_recv()) {
@@ -296,7 +303,7 @@ void AssetServer::handle_internal_events(core::ParamSet<core::World&, core::Res<
 
     // Reload paths outside the lock to avoid deadlock
     for (auto& path : paths_to_reload) {
-        (void)server->reload(path);
+        (void)server.reload(path);
     }
 }
 
@@ -305,7 +312,7 @@ void AssetServer::handle_internal_events(core::ParamSet<core::World&, core::Res<
 // Matches bevy_asset's AssetServer::load_with_settings_loader_and_reader.
 // Calls the loader, wrapping any thrown exception into an AssetLoadError.
 // ---------------------------------------------------------------------------
-asio::awaitable<std::expected<ErasedLoadedAsset, AssetLoadError>> AssetServer::load_with_settings_loader_and_reader(
+STDEXEC::task<std::expected<ErasedLoadedAsset, AssetLoadError>> AssetServer::load_with_settings_loader_and_reader(
     const AssetPath& asset_path, const Settings& settings, const ErasedAssetLoader& loader, Reader& reader) const {
     try {
         auto context     = AssetServer::make_load_context(*this, asset_path);
@@ -329,7 +336,7 @@ asio::awaitable<std::expected<ErasedLoadedAsset, AssetLoadError>> AssetServer::l
 // (via binary zpp::bits deserialization of AssetMetaMinimal); otherwise the
 // extension-based loader is used and default_meta() is returned.
 // ---------------------------------------------------------------------------
-asio::awaitable<std::expected<AssetServer::MetaLoaderReader, AssetLoadError>> AssetServer::get_meta_loader_and_reader(
+STDEXEC::task<std::expected<AssetServer::MetaLoaderReader, AssetLoadError>> AssetServer::get_meta_loader_and_reader(
     const AssetPath& asset_path, std::optional<meta::type_index> asset_type_id) const {
     // 1. Resolve the source
     auto source_opt = get_source(asset_path.source);
@@ -411,7 +418,7 @@ asio::awaitable<std::expected<AssetServer::MetaLoaderReader, AssetLoadError>> As
     // 5. Build meta from the loader.
     auto meta = [&]() -> std::expected<std::unique_ptr<AssetMetaDyn>, AssetLoadError> {
         if (stored_meta_bytes) {
-            auto dm = loader->deserialize_meta(*stored_meta_bytes);
+            auto dm = loader->deserialize_meta(*stored_meta_bytes, *this);
             if (dm) return std::move(*dm);
             return std::unexpected(AssetLoadError{load_error::DeserializeMeta{asset_path, std::string(dm.error())}});
         }
@@ -448,10 +455,10 @@ asio::awaitable<std::expected<AssetServer::MetaLoaderReader, AssetLoadError>> As
 // Matches bevy_asset's AssetServer::load_internal.
 // Called from inside a task spawned by spawn_load_task.
 // ---------------------------------------------------------------------------
-asio::awaitable<void> AssetServer::load_internal(std::optional<UntypedHandle> input_handle,
-                                                 AssetPath path,
-                                                 bool force,
-                                                 std::optional<MetaTransform> meta_transform) const {
+STDEXEC::task<void> AssetServer::load_internal(std::optional<UntypedHandle> input_handle,
+                                               AssetPath path,
+                                               bool force,
+                                               std::optional<MetaTransform> meta_transform) const {
     // Determine asset_type_id hint from input handle (if typed)
     std::optional<meta::type_index> input_type_id;
     if (input_handle) input_type_id = input_handle->type();
@@ -527,7 +534,7 @@ asio::awaitable<void> AssetServer::load_internal(std::optional<UntypedHandle> in
 }
 
 // ---------------------------------------------------------------------------
-// spawn_load_task — now a thin wrapper that calls load_internal.
+// spawn_load_task - now a thin wrapper that calls load_internal.
 // Matches bevy_asset's AssetServer::spawn_load_task.
 // ---------------------------------------------------------------------------
 void AssetServer::spawn_load_task(const UntypedHandle& handle, const AssetPath& path, AssetInfos& infos) const {
@@ -543,8 +550,8 @@ void AssetServer::spawn_load_task_unlocked(const UntypedHandle& handle, const As
     auto owned_handle = handle;
     auto asset_path   = path;
 
-    tasks::IoTaskPool::get()
-        .spawn([](AssetServer server, UntypedHandle owned_handle, AssetPath asset_path) -> asio::awaitable<void> {
+    task::IoTaskPool::get()
+        .spawn([](AssetServer server, UntypedHandle owned_handle, AssetPath asset_path) -> STDEXEC::task<void> {
             co_await server.load_internal(std::move(owned_handle), std::move(asset_path), false, std::nullopt);
         }(server, std::move(owned_handle), asset_path))
         .detach();
@@ -563,7 +570,7 @@ void AssetServer::spawn_load_task(const UntypedHandle& handle, const AssetPath& 
 // Matches bevy_asset's AssetServer::load_direct / load_direct_with_reader.
 // Runs the full loader pipeline synchronously without caching the result.
 // ---------------------------------------------------------------------------
-asio::awaitable<std::expected<ErasedLoadedAsset, AssetLoadError>> AssetServer::load_direct_untyped(
+STDEXEC::task<std::expected<ErasedLoadedAsset, AssetLoadError>> AssetServer::load_direct_untyped(
     const AssetPath& path) const {
     auto mlr = co_await get_meta_loader_and_reader(path, std::nullopt);
     if (!mlr) {
@@ -577,7 +584,7 @@ asio::awaitable<std::expected<ErasedLoadedAsset, AssetLoadError>> AssetServer::l
     co_return co_await load_with_settings_loader_and_reader(path, *settings, *mlr->loader, *mlr->reader);
 }
 
-asio::awaitable<std::expected<ErasedLoadedAsset, AssetLoadError>> AssetServer::load_direct_with_reader_untyped(
+STDEXEC::task<std::expected<ErasedLoadedAsset, AssetLoadError>> AssetServer::load_direct_with_reader_untyped(
     const AssetPath& path, Reader& reader) const {
     // Use type-id-only lookup to get the right loader
     auto mlr = co_await get_meta_loader_and_reader(path, std::nullopt);
@@ -649,8 +656,8 @@ void AssetServer::reload_internal(const AssetPath& path, bool log) const {
         }
     }
 
-    tasks::IoTaskPool::get()
-        .spawn([](AssetServer server, AssetPath asset_path, bool log) -> asio::awaitable<void> {
+    task::IoTaskPool::get()
+        .spawn([](AssetServer server, AssetPath asset_path, bool log) -> STDEXEC::task<void> {
             bool reloaded = false;
 
             // Collect handles while holding the lock, then release before calling load_internal

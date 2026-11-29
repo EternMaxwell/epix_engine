@@ -102,7 +102,7 @@ std::expected<void, WaitForAssetError> AssetServer::wait_for_asset_id(const Unty
             return std::unexpected(WaitForAssetError{wait_for_asset_error::Failed{*ep}});
         if (auto ep = info.rec_dep_state.error())
             return std::unexpected(WaitForAssetError{wait_for_asset_error::DependencyFailed{ep}});
-        // Asset is still loading — register the promise; event handler will resolve it
+        // Asset is still loading - register the promise; event handler will resolve it
         info.waiting_tasks.push_back(std::move(promise));
     }
     return future.get();
@@ -111,9 +111,15 @@ std::expected<void, WaitForAssetError> AssetServer::wait_for_asset_id(const Unty
 UntypedHandle AssetServer::get_or_create_path_handle_erased(const AssetPath& path,
                                                             meta::type_index type_id,
                                                             std::optional<MetaTransform> meta_transform) const {
-    return data->infos.write()
-        ->get_or_create_handle_untyped(path, type_id, HandleLoadingMode::NotLoading, std::move(meta_transform))
-        .first;
+    if (!data) {
+        throw std::runtime_error("Failed to get or create handle on uninitialized AssetServer: " + path.string());
+    }
+    auto handle =
+        data->infos.write()
+            ->get_or_create_handle_untyped(path, type_id, HandleLoadingMode::NotLoading, std::move(meta_transform))
+            .first;
+    detail::MetaHandleRetentionScope::record(data.get(), std::make_shared<UntypedHandle>(handle));
+    return handle;
 }
 
 std::optional<std::tuple<LoadState, DependencyLoadState, RecursiveDependencyLoadState>> AssetServer::get_load_states(
@@ -210,6 +216,7 @@ std::optional<UntypedHandle> AssetServer::get_path_and_type_id_handle(const Asse
 }
 
 std::optional<AssetPath> AssetServer::get_path(const UntypedAssetId& id) const {
+    if (!data) return std::nullopt;
     auto guard = data->infos.read();
     auto info  = guard->get_info(id);
     if (!info) return std::nullopt;

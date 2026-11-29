@@ -1,14 +1,13 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
-#include <epix/core.hpp>
+#include <epix/app.hpp>
+#include <epix/common.hpp>
+#include <epix/ecs.hpp>
 #include <epix/window.hpp>
 #include <functional>
 #include <optional>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <webgpu/webgpu.hpp>
 #endif
@@ -22,7 +21,7 @@ EPIX_EXPORT using SurfaceCreation = std::function<wgpu::Surface(const wgpu::Inst
  * render world each frame. */
 EPIX_EXPORT struct ExtractedWindow {
     /** @brief Entity ID of the source window. */
-    core::Entity entity;
+    ecs::Entity entity;
     /** @brief Functor to create a surface from a wgpu::Instance. */
     SurfaceCreation create_surface;
     /** @brief Window width in physical pixels. */
@@ -31,6 +30,9 @@ EPIX_EXPORT struct ExtractedWindow {
     int physical_height;
     /** @brief Requested present mode. */
     epix::window::PresentMode present_mode;
+    /** @brief Optional frame-queue limit extracted from the window. An absent
+     * value uses Bevy's default of two. */
+    std::optional<std::uint32_t> desired_maximum_frame_latency;
     /** @brief Requested composite alpha mode. */
     epix::window::CompositeAlphaMode alpha_mode;
 
@@ -38,13 +40,34 @@ EPIX_EXPORT struct ExtractedWindow {
     wgpu::TextureView swapchain_texture_view;
     /** @brief Surface texture of the current swapchain frame. */
     wgpu::SurfaceTexture swapchain_texture;
-    /** @brief Texture format of the swapchain surface. */
-    wgpu::TextureFormat swapchain_texture_format;
+    /** @brief Native format configured on the surface, which can differ from its view format. */
+    wgpu::TextureFormat swapchain_texture_format{};
+    /** @brief Format of the swapchain texture VIEW: the sRGB-suffixed twin of
+     * the surface format so the final output attachment always writes through
+     * hardware sRGB encoding (Bevy `swap_chain_texture_view_format`). */
+    wgpu::TextureFormat swapchain_texture_view_format;
 
     /** @brief Whether the window size changed since last frame. */
     bool size_changed = false;
     /** @brief Whether the present mode changed since last frame. */
     bool present_mode_changed = false;
+    /** @brief Present at least once, even before any camera rendered (Bevy
+     * ExtractedWindow::needs_initial_present). */
+    bool needs_initial_present = true;
+
+    /** @brief Whether a swapchain texture is currently held (Bevy
+     * ExtractedWindow::has_swapchain_texture). */
+    bool has_swapchain_texture() const noexcept {
+        return static_cast<bool>(swapchain_texture_view) &&
+               (swapchain_texture.status == wgpu::SurfaceGetCurrentTextureStatus::eSuccessOptimal ||
+                swapchain_texture.status == wgpu::SurfaceGetCurrentTextureStatus::eSuccessSuboptimal);
+    }
+    /** @brief Release the held swapchain texture after presenting (Bevy
+     * ExtractedWindow::present takes the Option). */
+    void release_swapchain_texture() {
+        swapchain_texture      = wgpu::SurfaceTexture{};
+        swapchain_texture_view = nullptr;
+    }
 };
 /** @brief Resource collecting all extracted windows for the current
  * frame. */
@@ -55,64 +78,12 @@ EPIX_EXPORT struct ExtractedWindows {
     ExtractedWindows(ExtractedWindows&&)                 = default;
     ExtractedWindows& operator=(ExtractedWindows&&)      = default;
 
-    std::optional<core::Entity> primary;
-    std::unordered_map<core::Entity, ExtractedWindow> windows;
+    std::optional<ecs::Entity> primary;
+    std::unordered_map<ecs::Entity, ExtractedWindow> windows;
 };
-struct SurfaceData {
-    SurfaceData(wgpu::Surface surface, wgpu::SurfaceConfiguration config)
-        : surface(std::move(surface)), config(std::move(config)) {}
-    SurfaceData(const SurfaceData&)            = delete;
-    SurfaceData& operator=(const SurfaceData&) = delete;
-    SurfaceData(SurfaceData&&)                 = default;
-    SurfaceData& operator=(SurfaceData&&)      = default;
-
-    wgpu::Surface surface;
-    wgpu::SurfaceConfiguration config;
-};
-struct WindowSurfaces {
-    WindowSurfaces()                                 = default;
-    WindowSurfaces(const WindowSurfaces&)            = delete;
-    WindowSurfaces& operator=(const WindowSurfaces&) = delete;
-    WindowSurfaces(WindowSurfaces&&)                 = default;
-    WindowSurfaces& operator=(WindowSurfaces&&)      = default;
-
-    std::unordered_map<core::Entity, SurfaceData> surfaces;
-    std::unordered_set<core::Entity> configured_windows;
-
-    void remove(const core::Entity& entity);
-};
-
-/**
- * @brief System for extracting windows.
- */
-EPIX_EXPORT void extract_windows(core::ResMut<ExtractedWindows> extracted_windows,
-                                 core::Extract<core::Query<core::Item<core::Entity,
-                                                                      const epix::window::Window&,
-                                                                      const SurfaceCreation&,
-                                                                      core::Has<epix::window::PrimaryWindow>>>> windows,
-                                 core::ResMut<WindowSurfaces> window_surfaces,
-                                 core::Extract<core::EventReader<epix::window::WindowClosed>> closed);
-/**
- * @brief System for making swapchain texture and texture view available.
- */
-EPIX_EXPORT void prepare_windows(core::ResMut<ExtractedWindows> windows,
-                                 core::ResMut<WindowSurfaces> window_surfaces,
-                                 core::Res<wgpu::Device> device,
-                                 core::Res<wgpu::Instance> instance);
-void create_surfaces(core::Res<ExtractedWindows> windows,
-                     core::ResMut<WindowSurfaces> window_surfaces,
-                     core::Res<wgpu::Instance> instance,
-                     core::Res<wgpu::Adapter> adapter,
-                     core::Res<wgpu::Device> device);
-
-void present_windows(core::ResMut<WindowSurfaces> window_surfaces, core::ResMut<ExtractedWindows> windows);
-
 /** @brief Plugin that registers window surface creation, extraction,
  * preparation, and presentation systems. */
-EPIX_EXPORT struct WindowRenderPlugin {
-    /** @brief Whether this plugin handles presenting the swapchain
-     * (default true). */
-    bool handle_present = true;
-    void attach(core::App&);
+EPIX_EXPORT struct EPIX_API WindowRenderPlugin {
+    void attach(app::App&);
 };
 }  // namespace epix::render::window

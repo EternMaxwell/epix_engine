@@ -1,7 +1,5 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
 #include <spdlog/spdlog.h>
 
@@ -9,6 +7,8 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <epix/common.hpp>
+#include <epix/ecs.hpp>
 #include <epix/utils.hpp>
 #include <exception>
 #include <expected>
@@ -24,14 +24,15 @@
 #include <variant>
 #include <vector>
 #endif
+#include <epix/assets/asset_changed.hpp>
 #include <epix/assets/concepts.hpp>
 #include <epix/assets/handle.hpp>
 
 namespace epix::assets {
 /** @brief Forward declaration of AssetServer. */
-EPIX_EXPORT struct AssetServer;
+EPIX_EXPORT struct EPIX_API AssetServer;
 
-bool asset_server_process_handle_destruction(const AssetServer& server, const UntypedAssetId& id);
+EPIX_API bool asset_server_process_handle_destruction(const AssetServer& server, const UntypedAssetId& id);
 
 template <typename T>
 struct Entry {
@@ -73,12 +74,21 @@ struct AssetStorage {
     std::vector<std::optional<Entry<T>>> m_storage;
     std::uint32_t m_size;
 
+    template <Asset A>
+    friend struct Assets;
+
+    // Keep a generation-bearing entry even if this reservation is never filled.
+    void note_reservation(const AssetIndex& index) {
+        auto& slot = m_storage[index.index()];
+        if (!slot) slot.emplace(Entry<T>{.generation = index.generation()});
+    }
+
    public:
     AssetStorage() noexcept : m_size(0) {}
     AssetStorage(const AssetStorage&)            = delete;
-    AssetStorage(AssetStorage&&)                 = delete;
+    AssetStorage(AssetStorage&&)                 = default;
     AssetStorage& operator=(const AssetStorage&) = delete;
-    AssetStorage& operator=(AssetStorage&&)      = delete;
+    AssetStorage& operator=(AssetStorage&&)      = default;
 
     std::uint32_t size() const noexcept { return m_size; }
     bool empty() const noexcept { return m_size == 0; }
@@ -137,7 +147,7 @@ struct AssetStorage {
         }
         bool res = m_storage[index.index()]->asset.has_value();
         m_storage[index.index()]->asset.emplace(std::forward<Args>(args)...);
-        m_size++;
+        if (!res) m_size++;
         return res;
     }
 
@@ -329,7 +339,7 @@ struct AssetEvent {
     }
 };
 
-void log_asset_error(const AssetError& err, const std::string_view& header, const std::string_view& operation);
+EPIX_API void log_asset_error(const AssetError& err, const std::string_view& header, const std::string_view& operation);
 
 /** @brief A collection of asset handles loaded from a directory/folder.
  *  Matches bevy_asset's LoadedFolder. */
@@ -373,11 +383,25 @@ EPIX_EXPORT template <Asset T>
 struct Assets {
    private:
     AssetStorage<T> m_assets;
-    std::vector<std::uint32_t> m_references;
+    // Extra strong handle groups created by get_strong_handle, not shared_ptr copies.
+    // The original group (from Assets, AssetServer or the provider) is implicit.
+    std::vector<std::uint32_t> m_duplicate_handles;
     std::shared_ptr<HandleProvider> m_handle_provider;
     std::unordered_map<uuids::uuid, T> m_mapped_assets;
     std::unordered_map<uuids::uuid, std::uint32_t> m_mapped_assets_ref;
     std::vector<AssetEvent<T>> m_cached_events;
+
+    void drain_index_reservations() {
+        auto reservations = m_handle_provider->index_allocator.reserved_receiver();
+        while (auto index = reservations.try_recv()) {
+            const auto required_size = index->index() + 1;
+            if (required_size > m_duplicate_handles.size()) {
+                m_assets.resize_slots(required_size);
+                m_duplicate_handles.resize(required_size, 0);
+            }
+            m_assets.note_reservation(*index);
+        }
+    }
 
     /**
      * @brief Insert an asset at the given index.
@@ -389,14 +413,7 @@ struct Assets {
     template <typename... Args>
         requires std::constructible_from<T, Args...>
     std::expected<bool, AssetError> insert_index(const AssetIndex& index, Args&&... args) {
-        std::uint32_t storage_size = static_cast<std::uint32_t>(m_references.size());
-        while (auto&& opt = m_handle_provider->index_allocator.reserved_receiver().try_recv()) {
-            storage_size = std::max(storage_size, opt->index() + 1);
-        }
-        if (storage_size > m_references.size()) {
-            m_assets.resize_slots(storage_size);
-            m_references.resize(storage_size, 0);
-        }
+        drain_index_reservations();
         return m_assets.insert(index, std::forward<Args>(args)...)
             .or_else([this](AssetError&& err) -> std::expected<bool, AssetError> {
                 log_asset_error(err, meta::type_id<Assets<T>>::short_name(), "insert_index");
@@ -426,17 +443,21 @@ struct Assets {
     }
 
     bool release_index(const AssetIndex& index) {
-        if (index.index() < m_references.size()) {
-            m_references[index.index()]--;
-            if (m_references[index.index()] == 0) {
-                m_cached_events.emplace_back(AssetEvent<T>::unused(AssetId<T>(index)));
-                (void)m_assets.remove_dereferenced(index).transform(
-                    [&]() { m_cached_events.emplace_back(AssetEvent<T>::removed(AssetId<T>(index))); });
-                m_handle_provider->index_allocator.release(index);
-                return true;
-            }
+        if (!m_assets.get_entry(index)) {
+            // The reserve notification may have arrived after the initial drain.
+            drain_index_reservations();
+            if (!m_assets.get_entry(index)) return false;
         }
-        return false;
+        auto& duplicates = m_duplicate_handles[index.index()];
+        if (duplicates > 0) {
+            --duplicates;
+            return false;
+        }
+        m_cached_events.emplace_back(AssetEvent<T>::unused(AssetId<T>(index)));
+        (void)m_assets.remove_dereferenced(index).transform(
+            [&]() { m_cached_events.emplace_back(AssetEvent<T>::removed(AssetId<T>(index))); });
+        m_handle_provider->index_allocator.release(index);
+        return true;
     }
     bool release_uuid(const uuids::uuid& id) {
         if (m_mapped_assets_ref.contains(id)) {
@@ -462,9 +483,9 @@ struct Assets {
     /** @brief Construct a new Assets collection with its own HandleProvider. */
     Assets() : m_handle_provider(std::make_shared<HandleProvider>(meta::type_id<T>{})) {}
     Assets(const Assets&)            = delete;
-    Assets(Assets&&)                 = delete;
+    Assets(Assets&&)                 = default;
     Assets& operator=(const Assets&) = delete;
-    Assets& operator=(Assets&&)      = delete;
+    Assets& operator=(Assets&&)      = default;
 
     /**
      * @brief Get the handle provider for this assets collection.
@@ -483,9 +504,8 @@ struct Assets {
     template <typename... Args>
         requires std::constructible_from<T, Args...>
     Handle<T> emplace(Args&&... args) {
-        Handle<T> handle                                        = m_handle_provider->reserve().typed<T>();
-        auto res                                                = insert(handle, std::forward<Args>(args)...);
-        m_references[std::get<AssetIndex>(handle.id()).index()] = 1;
+        Handle<T> handle = m_handle_provider->reserve().typed<T>();
+        auto res        = insert(handle, std::forward<Args>(args)...);
         return handle;
     }
 
@@ -531,19 +551,19 @@ struct Assets {
     }
 
     /**
-     * @brief Create a strong handle to the asset at the given index.
+     * @brief Create a strong handle to an existing indexed asset.
      *
      * This will increment the reference count of the asset and return a strong
-     * handle to it. If the asset is not valid, std::nullopt is returned.
+     * handle to it. UUID assets do not support strong ownership. Missing
+     * assets and UUID ids return an AssetError.
      *
      * @param id The asset identifier.
      * @return The strong handle to the asset, or an error if not found.
      */
     std::expected<Handle<T>, AssetError> get_strong_handle(const AssetId<T>& id) {
-        return try_get(id).and_then([this, &id](const T& asset) -> std::expected<Handle<T>, AssetError> {
-            std::visit(utils::visitor{[this](const AssetIndex& index) { m_references[index.index()]++; },
-                                      [this](const uuids::uuid& id) { m_mapped_assets_ref.at(id)++; }},
-                       id);
+        if (id.is_uuid()) return std::unexpected(AssetNotPresent(std::get<uuids::uuid>(id)));
+        return try_get(id).and_then([this, &id](const T&) -> std::expected<Handle<T>, AssetError> {
+            ++m_duplicate_handles[std::get<AssetIndex>(id).index()];
             return m_handle_provider->get_handle(id, false, std::nullopt);
         });
     }
@@ -670,17 +690,7 @@ struct Assets {
      */
     Handle<T> reserve_handle() {
         Handle<T> handle = m_handle_provider->reserve().template typed<T>();
-        // Ensure storage is large enough
-        auto index                 = std::get<AssetIndex>(handle.id());
-        std::uint32_t storage_size = static_cast<std::uint32_t>(m_references.size());
-        while (auto&& opt = m_handle_provider->index_allocator.reserved_receiver().try_recv()) {
-            storage_size = std::max(storage_size, opt->index() + 1);
-        }
-        if (storage_size > m_references.size()) {
-            m_assets.resize_slots(storage_size);
-            m_references.resize(storage_size, 0);
-        }
-        m_references[index.index()] = 1;
+        drain_index_reservations();
         return handle;
     }
 
@@ -801,9 +811,7 @@ struct Assets {
     /** @brief Process pending handle destruction events manually. */
     void handle_events_manual(const AssetServer* asset_server = nullptr) {
         spdlog::trace("[{}] Handling events", meta::type_id<T>::short_name());
-        while (auto&& opt = m_handle_provider->index_allocator.reserved_receiver().try_recv()) {
-            m_assets.resize_slots(opt->index() + 1);
-        }
+        drain_index_reservations();
         while (auto&& opt = m_handle_provider->event_receiver.try_recv()) {
             auto id = (*opt).id.template typed<T>();
             if ((*opt).asset_server_managed && asset_server) {
@@ -819,12 +827,25 @@ struct Assets {
     /**
      * @brief Handle strong handle destruction events.
      */
-    static void handle_events(core::ResMut<Assets<T>> assets, core::Res<AssetServer> asset_server) {
+    static void handle_events(ecs::ResMut<Assets<T>> assets, ecs::Res<AssetServer> asset_server) {
         assets->handle_events_manual(asset_server.ptr());
     }
 
     /** @brief System that flushes cached asset events to the event writer. */
-    static void asset_events(core::ResMut<Assets<T>> assets, core::EventWriter<AssetEvent<T>> writer) {
+    static void asset_events(ecs::ResMut<Assets<T>> assets,
+                             ecs::EventWriter<AssetEvent<T>> writer,
+                             std::optional<ecs::ResMut<detail::AssetChanges<T>>> asset_changes,
+                             ecs::SystemChangeTick ticks) {
+        if (asset_changes && !assets->m_cached_events.empty()) {
+            auto& changes = asset_changes->get_mut();
+            for (const auto& event : assets->m_cached_events) {
+                if (event.is_removed() || event.is_unused()) {
+                    changes.remove(event.id);
+                } else {
+                    changes.insert(event.id, ticks.this_run());
+                }
+            }
+        }
         for (auto&& event : assets->m_cached_events) {
             writer.write(event);
         }
@@ -832,8 +853,7 @@ struct Assets {
     }
 };
 
-/** @brief Out-of-line definition of Handle<T>::make_strong (requires complete Assets<T>).
- *  Matches bevy_asset's Handle::make_strong. */
+/** @brief Epix's weak-index upgrade extension (requires complete Assets<T>). */
 template <typename T>
 void Handle<T>::make_strong(Assets<T>& assets) {
     if (is_strong()) return;

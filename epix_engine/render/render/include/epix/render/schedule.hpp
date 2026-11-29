@@ -1,48 +1,29 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
-#include <epix/core.hpp>
+#include <epix/common.hpp>
+#include <epix/ecs.hpp>
 #endif
 
 namespace epix::render {
-struct RenderT {
-    static core::Schedule render_schedule();
+struct EPIX_API RenderT {
+    static ecs::Schedule render_schedule();
 };
 /** @brief Schedule sentinel for the render sub-app. Use `Render` to refer
  * to the render sub-app and its schedule. */
 EPIX_EXPORT inline constexpr RenderT Render;
 
-/**
- * @brief Render schedule system sets.
- *
- * PostExtract -> ManageViews -> Queue -> PhaseSort -> Prepare -> Render -> Cleanup
- * PostExtract -> PrepareAssets -> Prepare
- * Prepare: (PrepareResources -> PrepareFlush -> PrepareSets)
- */
-EPIX_EXPORT enum class RenderSet {
-    /** @brief Runs immediately after extraction from the main world. */
-    PostExtract,
-    /** @brief Prepare render assets (meshes, textures, etc.). */
-    PrepareAssets,
-    /** @brief Update and manage camera views. */
-    ManageViews,
-    /** @brief Queue draw calls and phase items. */
-    Queue,
-    /** @brief Sort phase items for correct draw order. */
-    PhaseSort,
-    /** @brief Top-level prepare stage (contains sub-sets below). */
-    Prepare,
-    /** @brief Prepare GPU resources (buffers, textures). */
-    PrepareResources,
-    /** @brief Flush pending resource uploads. */
-    PrepareFlush,
-    /** @brief Prepare bind groups and pipeline layouts. */
-    PrepareSets,
-    /** @brief Execute the render graph. */
-    Render,
-    /** @brief Post-render cleanup of temporary resources. */
-    Cleanup,
+/** @brief Ordered stages of the Render schedule. Use ordinary system ordering
+ * for dependencies within a stage. */
+EPIX_EXPORT enum class RenderSystems {
+    Begin,          ///< Reset frame state; deferred Extract commands have already applied.
+    PrepareAssets,  ///< Prepare device assets before subsystems create render work.
+    Create,         ///< Create or update inputs to view gathering.
+    Gather,         ///< Gather view membership and prepare per-view data.
+    Queue,          ///< Build, sort and publish render work; queue pipelines and edit the graph.
+    Prepare,        ///< Prepare GPU data and bindings; queued pipelines have been processed.
+    Encode,         ///< Execute top-level graph nodes and submit; child nodes are requested explicitly.
+    Cleanup,        ///< Finish frame work while temporary entities are still available.
 };
+
 }  // namespace epix::render
