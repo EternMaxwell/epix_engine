@@ -1,8 +1,7 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
+#include <epix/common.hpp>
 #include <epix/ecs.hpp>
 #include <string>
 #include <utility>
@@ -23,6 +22,16 @@ EPIX_EXPORT namespace epix::window {
      */
     struct WindowCreated {
         epix::ecs::Entity window;
+    };
+    /**
+     * @brief This event is sent when a window's DPI/content scale changes.
+     *
+     * This commonly occurs when the window moves to a monitor with a
+     * different scale factor.
+     */
+    struct WindowScaleFactorChanged {
+        epix::ecs::Entity window;
+        float scale_factor;
     };
     /**
      * @brief This event is sent when the window is closed.

@@ -100,25 +100,21 @@ The render flow is roughly:
 1. Main-world systems update gameplay state.
 2. Extraction transfers or copies selected resources, components, and assets
 	 into render-owned state.
-3. Render-world systems prepare GPU resources, queue phase items, sort phases,
-	 and execute the render graph.
-4. The render graph submits WebGPU command buffers.
+3. Render-world systems prepare GPU resources and publish work to per-view phases.
+4. The frame graph evaluates nodes and records commands. The render schedule then
+	 submits the recorded command buffers.
 
 Key render concepts:
 
 - `RenderPlugin`: creates WebGPU device state and the render sub-app.
 - `ExtractSchedule`: copies data from the main world to the render world.
-- `RenderGraph`: a directed acyclic graph of rendering nodes.
-- `CameraBundle`: camera, projection, transform, render target, and visibility.
+- `FrameGraph`: a graph whose nodes can await producer slots or use explicit ordering edges.
+- `CameraDriver`: invokes the camera's configured subgraph with its render-world view.
 - `PipelineServer`: async render/compute pipeline cache.
 - `RenderAsset<T>` and `RenderAssets<T>`: bridge loaded assets to GPU resources.
-- `RenderPhase<P>`: sorted draw lists for ECS-driven rendering.
+- `RenderPhase<P>`: ordered drawer and entity pairs published by a subsystem.
 
-See [render/render/quick.md](render/render/quick.md),
-[render/render/render-plugin.md](render/render/render-plugin.md),
-[render/render/render-graph.md](render/render/render-graph.md),
-[render/render/camera-view.md](render/render/camera-view.md), and
-[render/render/pipeline.md](render/render/pipeline.md).
+See the [camera windows example](../examples/render_f/header/camera_windows.cpp).
 
 ## Assets and Shaders
 
@@ -148,9 +144,8 @@ See [task/quick.md](task/quick.md), [time/quick.md](time/quick.md), and
 
 ## Window and Input
 
-Windows are ECS entities with a `Window` component. A backend plugin such as
-GLFW or SFML owns the native event loop and keeps window components synchronized
-with OS state.
+Windows are ECS entities with a `Window` component. The SDL3 backend owns the
+native event loop and keeps window components synchronized with OS state.
 
 Input is event-driven and stateful:
 
@@ -169,8 +164,6 @@ Common scene-facing modules sit above the core ECS and renderer:
 - `epix.image`: image data and texture-oriented asset support.
 - `epix.mesh`: mesh layouts, attributes, indices, and renderable mesh data.
 - `epix.sprite`: 2D sprite components and bundles.
-- `epix.text`: font assets, text components, shaping, and text rendering.
-- `epix.render.imgui`: Dear ImGui integration for editor/debug UI.
 
 These modules are intentionally smaller than the core renderer. They provide
 ordinary components, resources, plugins, and render integration rather than a
@@ -188,13 +181,11 @@ monolithic scene system.
 | Input | [input/quick.md](input/quick.md) | Keyboard/mouse events and button state. |
 | Assets | [assets/quick.md](assets/quick.md) | Asset handles, stores, loaders, processors. |
 | Shaders | [shader/quick.md](shader/quick.md) | Shader assets, imports, compilation, cache. |
-| Render | [render/render/quick.md](render/render/quick.md) | WebGPU, render graph, pipelines, cameras. |
+| Render | [Camera windows example](../examples/render_f/header/camera_windows.cpp) | WebGPU, frame graph, pipelines, cameras. |
 | Transform | [transform/quick.md](transform/quick.md) | Local/global transforms and hierarchy propagation. |
 | Image | [image/quick.md](image/quick.md) | CPU images, loading, formats, and asset integration. |
-| Mesh | [mesh/quick.md](mesh/quick.md) | Mesh assets, GPU upload, and 2D mesh rendering. |
-| Sprite | [sprite/quick.md](sprite/quick.md) | Textured-quad components and Core2D rendering. |
-| Text | [text/quick.md](text/quick.md) | Fonts, shaping, atlases, and Core2D text. |
-| ImGui | [render/imgui/quick.md](render/imgui/quick.md) | Dear ImGui lifecycle, input capture, rendering. |
+| Mesh | [mesh/quick.md](mesh/quick.md) | Mesh assets and vertex data. |
+| Sprite | [sprite/quick.md](sprite/quick.md) | Textured-quad components. |
 
 ## Development Notes
 

@@ -1,11 +1,10 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <epix/common.hpp>
 #include <limits>
 #endif
 

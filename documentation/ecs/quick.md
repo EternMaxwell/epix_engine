@@ -33,7 +33,7 @@ struct Position { float x, y; };
 struct Velocity { float x, y; };
 
 int main() {
-    World world{WorldId{1}};
+    World world{};
     Entity entity = world.spawn(Position{}, Velocity{1.0f, 2.0f}).id();
 
     auto query = world.query_filtered<Item<Entity, Position&>, With<Velocity>>();

@@ -27,6 +27,7 @@ struct SystemParam<Query<D, F>> : ParamBase {
 };
 
 template <query_data D, query_filter F>
+    requires internal::query_invocation<D, F>
 struct SystemParam<Single<D, F>> : SystemParam<Query<D, F>> {
     using Base                     = SystemParam<Query<D, F>>;
     using State                    = typename Base::State;

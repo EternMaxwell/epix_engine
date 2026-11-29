@@ -10,10 +10,37 @@
 #include <epix/ecs/core/labels.hpp>
 #include <epix/ecs/schedule.hpp>
 #include <epix/meta.hpp>
+#include <exception>
+#include <mutex>
 #include <stacktrace>
 
 namespace epix::app {
 using namespace epix::ecs;
+
+void handle_terminate();
+
+namespace {
+std::mutex terminate_handler_mutex;
+std::size_t active_app_count                      = 0;
+std::terminate_handler previous_terminate_handler = nullptr;
+}  // namespace
+
+struct App::TerminateHandlerGuard {
+    TerminateHandlerGuard() {
+        std::scoped_lock lock(terminate_handler_mutex);
+        if (active_app_count++ == 0) {
+            previous_terminate_handler = std::set_terminate(handle_terminate);
+        }
+    }
+
+    ~TerminateHandlerGuard() noexcept {
+        std::scoped_lock lock(terminate_handler_mutex);
+        if (--active_app_count == 0) {
+            std::set_terminate(previous_terminate_handler);
+            previous_terminate_handler = nullptr;
+        }
+    }
+};
 
 struct DefaultRunner : public AppRunner {
     bool step(App& app) override {
@@ -29,8 +56,12 @@ App App::create() {
     return App(DefaultCreateTag{});
 }
 
-App::App(DefaultCreateTag, const AppLabel& label, std::shared_ptr<std::atomic<uint32_t>> world_ids)
-    : App(label, std::move(world_ids)) {
+App::App(const AppLabel& label)
+    : _terminate_handler_guard(std::make_shared<TerminateHandlerGuard>()), _label(label) {}
+
+App::~App() = default;
+
+App::App(DefaultCreateTag, const AppLabel& label) : App(label) {
     add_plugins(MainSchedulePlugin{});
     set_runner(std::make_unique<DefaultRunner>());
     add_event<AppExit>();
@@ -40,7 +71,7 @@ App& App::sub_app_or_insert(const AppLabel& label) {
     auto&& [it, inserted] = _sub_apps.emplace(label, nullptr);
     if (inserted) {
         spdlog::debug("[app] Created sub-app '{}' for parent '{}'.", label.to_string(), _label.to_string());
-        it->second = std::make_unique<App>(label, _world_ids);
+        it->second = std::make_unique<App>(label);
     }
     return *it->second;
 }
@@ -48,7 +79,7 @@ App& App::sub_app_or_insert(const AppLabel& label) {
 App& App::add_sub_app(const AppLabel& label) {
     auto&& [it, inserted] = _sub_apps.emplace(label, nullptr);
     if (inserted) {
-        it->second = std::make_unique<App>(label, _world_ids);
+        it->second = std::make_unique<App>(label);
     }
     return *this;
 }
@@ -167,7 +198,14 @@ bool App::run_schedule(const ScheduleLabel& label) {
     auto schedule = schedules_opt->get().remove_schedule(label);
     if (!schedule) return false;
     spdlog::trace("[app] Executing schedule '{}'.", label.to_string());
-    schedule->execute(_world);
+    std::exception_ptr failure;
+    try {
+        schedule->execute(_world);
+    } catch (...) {
+        // Restore the same schedule, including its initialized systems, before
+        // propagating the failure to the caller.
+        failure = std::current_exception();
+    }
     if (schedules_opt->get().get_schedule(label)) {
         spdlog::warn(
             "Schedule '{}' was re-added while existing one running, old one will be "
@@ -175,6 +213,7 @@ bool App::run_schedule(const ScheduleLabel& label) {
             label.to_string());
     }
     schedules_opt->get().add_schedule(std::move(*schedule));
+    if (failure) std::rethrow_exception(failure);
     return true;
 }
 
@@ -188,14 +227,18 @@ void App::update() {
         (void)_world.resource_scope([&](Schedules& schedules) { schedules.check_change_tick(tick); });
     });
     auto order_opt = _world.take_resource<ScheduleOrder>();
-    if (order_opt) {
+    if (!order_opt) return;
+    try {
         for (const auto& label : order_opt->iter()) {
             if (!run_schedule(label)) {
                 spdlog::error("Failed to run schedule '{}', schedule not found.", label.to_string());
             }
         }
+    } catch (...) {
         _world.insert_resource(std::move(*order_opt));
+        throw;
     }
+    _world.insert_resource(std::move(*order_opt));
 }
 
 std::unique_ptr<App> App::take_sub_app(const AppLabel& label) {
@@ -211,10 +254,19 @@ std::unique_ptr<App> App::take_sub_app(const AppLabel& label) {
 void App::insert_sub_app(const AppLabel& label, std::unique_ptr<App> app) { _sub_apps[label] = std::move(app); }
 
 void App::extract(App& other) {
+    using ExtractedWorld = detail::ExtractContext::ExtractedWorld;
     if (extract_fn) {
         spdlog::trace("[app] Extracting from app '{}' to '{}'.", other._label.to_string(), _label.to_string());
         _world.insert_resource(ExtractedWorld{other._world});
-        extract_fn(*this, other._world);
+        try {
+            extract_fn(*this, other._world);
+        } catch (const std::exception& e) {
+            spdlog::error("[app] Failed to extract from app '{}' to '{}': {}", other._label.to_string(),
+                          _label.to_string(), e.what());
+        } catch (...) {
+            spdlog::error("[app] Failed to extract from app '{}' to '{}': unknown exception.",
+                          other._label.to_string(), _label.to_string());
+        }
         _world.remove_resource<ExtractedWorld>();
     }
 }
@@ -237,8 +289,7 @@ void handle_terminate() {
 }
 
 void App::run() {
-    auto prev_terminate = std::set_terminate(handle_terminate);
-    auto file_sink      = std::make_shared<spdlog::sinks::basic_file_sink_mt>("epix.log", true);
+    auto file_sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>("epix.log", true);
     spdlog::default_logger()->sinks().push_back(file_sink);
     spdlog::info("[app] App attaching. - {}", _label.to_string());
     resource_scope([&](internal::Plugins& plugins) {
@@ -264,7 +315,6 @@ void App::run() {
     runner->exit(*this);
     resource_scope([&](internal::Plugins& plugins) { plugins.detach_all(*this); });
     spdlog::info("[app] App terminated. - {}", _label.to_string());
-    std::set_terminate(prev_terminate);
     auto& sinks = spdlog::default_logger()->sinks();
     sinks.erase(std::remove(sinks.begin(), sinks.end(), file_sink), sinks.end());
 }

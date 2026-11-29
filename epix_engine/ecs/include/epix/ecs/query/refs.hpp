@@ -58,6 +58,12 @@ struct Mut {
         ticks.set_modified();
         return *value;
     }
+    /** @brief Mutably access the value without marking it modified.
+     *
+     * This matches Bevy `Mut::bypass_change_detection`. Use it only when a
+     * system updates private bookkeeping without a semantic component change.
+     */
+    T& bypass_change_detection() noexcept { return *value; }
     const T* operator->() const noexcept { return value; }
     T* operator->() noexcept {
         ticks.set_modified();
@@ -358,7 +364,10 @@ struct SystemParam<Res<T>> : ParamBase {
         });
     }
     static Item get_param(State& state, const SystemMeta& meta, World& world, Tick tick) {
-        return Res<T>(internal::get_entity_resource_ref<T>(world, state, meta.last_run, tick).value());
+        const auto value = internal::get_entity_resource_ref<T>(world, state, meta.last_run, tick);
+        if (!value) [[unlikely]]
+            internal::missing_resource<T>();
+        return Res<T>(*value);
     }
 };
 static_assert(system_param<Res<int>>);
@@ -387,7 +396,10 @@ struct SystemParam<ResMut<T>> : ParamBase {
         });
     }
     static Item get_param(State& state, const SystemMeta& meta, World& world, Tick tick) {
-        return ResMut<T>(internal::get_entity_resource_mut<T>(world, state, meta.last_run, tick).value());
+        const auto value = internal::get_entity_resource_mut<T>(world, state, meta.last_run, tick);
+        if (!value) [[unlikely]]
+            internal::missing_resource<T>();
+        return ResMut<T>(*value);
     }
 };
 static_assert(system_param<ResMut<int>>);

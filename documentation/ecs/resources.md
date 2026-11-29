@@ -11,7 +11,7 @@ resource instance becomes the type's canonical resource entity and is cached by
 `ResourceEntities`.
 
 ```cpp
-World world{WorldId{1}};
+World world{};
 world.insert_resource(Settings{.volume = 0.8f});
 
 Entity entity = world.resource_entity<Settings>().value();
@@ -32,6 +32,22 @@ world.resource_mut<Settings>().volume = 0.5f;
 auto taken = world.take_resource<Settings>();
 bool removed = world.remove_resource<NonCopyableSettings>();
 ```
+
+## Missing resources
+
+`resource<T>()`, `resource_mut<T>()` and the `Res<T>`/`ResMut<T>` system params all
+fail with the resource's name:
+
+```
+Requested resource Settings does not exist in the `World`. Did you forget to add
+it using `app.insert_resource` / `app.init_resource`? Resources are also
+implicitly added by plugins.
+```
+
+The name is the point: the failing lookup can run inside a deferred command or a
+task-pool job, where an anonymous `std::bad_optional_access` identifies neither
+the resource nor the caller. Use `get_resource<T>()`/`get_resource_mut<T>()`, or
+`std::optional<Res<T>>` in a system, when a resource is genuinely optional.
 
 ## Consequences
 

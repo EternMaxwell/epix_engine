@@ -1,9 +1,8 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
 #include <epix/app.hpp>
+#include <epix/common.hpp>
 #include <glm/ext.hpp>
 #include <glm/glm.hpp>
 #include <utility>
@@ -87,7 +86,8 @@ EPIX_EXPORT namespace epix::transform {
         glm::vec3 local_y(this const TransformT& t) noexcept {
             return glm::normalize(t.rotation * glm::vec3(0.0f, 1.0f, 0.0f));
         }
-        /** @brief Local Z axis direction (forward). */
+        /** @brief Local Z axis direction, which is the *backward* axis: the
+         *  engine is right-handed with -Z forward, as Bevy's `back()` is. */
         glm::vec3 local_z(this const TransformT& t) noexcept {
             return glm::normalize(t.rotation * glm::vec3(0.0f, 0.0f, 1.0f));
         }
@@ -185,12 +185,13 @@ EPIX_EXPORT namespace epix::transform {
         glm::mat4 matrix{1.0f};
     };
 
-    /** @brief System set labels for transform propagation. */
-    enum class TransformSets {
-        CalculateGlobalTransform = 0,
+    /** @brief System set labels for transform propagation (Bevy
+     * `TransformSystems`). */
+    enum class TransformSystems {
+        Propagate = 0,
     };
     /** @brief Plugin that registers transform propagation systems. */
-    struct TransformPlugin {
+    struct EPIX_API TransformPlugin {
         void attach(epix::app::App& app);
     };
 }  // namespace epix::transform

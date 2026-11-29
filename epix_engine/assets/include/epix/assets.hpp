@@ -1,14 +1,14 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
 #include <array>
 #include <concepts>
 #include <epix/app.hpp>
+#include <epix/common.hpp>
 #include <epix/ecs.hpp>
 #include <filesystem>
 #include <format>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -18,6 +18,7 @@
 #include <vector>
 #endif
 
+#include <epix/assets/asset_changed.hpp>
 #include <epix/assets/concepts.hpp>
 #include <epix/assets/handle.hpp>
 #include <epix/assets/id.hpp>
@@ -35,6 +36,7 @@
 #include <epix/assets/processor.hpp>
 #include <epix/assets/processor/log.hpp>
 #include <epix/assets/processor/process.hpp>
+#include <epix/assets/render_asset_usages.hpp>
 #include <epix/assets/saver.hpp>
 #include <epix/assets/server.hpp>
 #include <epix/assets/server/info.hpp>
@@ -51,7 +53,7 @@ EPIX_EXPORT enum class AssetSystems {
 };
 /** @brief Asset plugin configuration and source setup.
  *  Mirrors Bevy's AssetPlugin role: configure sources/mode and build core resources/systems. */
-EPIX_EXPORT struct AssetPlugin {
+EPIX_EXPORT struct EPIX_API AssetPlugin {
    private:
     std::vector<std::pair<AssetSourceId, AssetSourceBuilder>> m_source_builders;
 
@@ -91,30 +93,28 @@ epix::app::App& app_register_asset(epix::app::App& app) {
     if (app.world_mut().get_resource<Assets<T>>().has_value()) return app;
     app.world_mut().init_resource<Assets<T>>();
     app.resource_mut<AssetServer>().register_asset(app.resource<Assets<T>>());
+    if (auto processor = app.get_resource<AssetProcessor>()) {
+        // The processor owns a separate allocator from the runtime Assets<T> storage.
+        processor->get().get_server().register_handle_provider(
+            std::make_shared<HandleProvider>(meta::type_id<T>{}));
+    }
     app.add_events<AssetEvent<T>>();
     app.add_events<AssetLoadFailedEvent<T>>();
-    app.add_systems(epix::app::PostStartup,
-                    ecs::into(ecs::into(Assets<T>::handle_events).in_set(AssetSystems::HandleEvents),
-                              ecs::into(Assets<T>::asset_events).in_set(AssetSystems::WriteEvents))
-                        .chain()
-                        .set_names(std::array{std::format("handle {} asset events", meta::type_id<T>::name()),
-                                              std::format("send {} asset events", meta::type_id<T>::name())}));
-    app.add_systems(epix::app::PreStartup,
-                    ecs::into(Assets<T>::asset_events)
-                        .in_set(AssetSystems::WriteEvents)
-                        .set_names(std::array{std::format("send {} asset events", meta::type_id<T>::name())}));
-    app.add_systems(epix::app::First,
-                    ecs::into(Assets<T>::asset_events)
-                        .in_set(AssetSystems::WriteEvents)
-                        .set_names(std::array{std::format("send {} asset events", meta::type_id<T>::name())}));
-    app.add_systems(epix::app::Last,
-                    ecs::into(Assets<T>::asset_events)
-                        .in_set(AssetSystems::WriteEvents)
-                        .set_names(std::array{std::format("send {} asset events", meta::type_id<T>::name())}));
-    app.add_systems(epix::app::PostUpdate,
+    // Bevy's split: the handle-destruction pass runs in PreUpdate, where bevy_asset runs
+    // `handle_internal_asset_events` (a `&mut World` system that also releases dropped
+    // handles, bevy_asset/src/lib.rs:424-439), and a type's queued events are flushed in
+    // PostUpdate in `AssetEventSystems` (`Assets::<A>::asset_events`, with
+    // `asset_events_condition`, bevy_asset/src/lib.rs:659-664). The port used to run the
+    // handle pass in PostUpdate and flush the events in PreStartup/PostStartup/First/Last
+    // as well, which made a frame's events visible earlier than Bevy makes them.
+    app.add_systems(epix::app::PreUpdate,
                     ecs::into(Assets<T>::handle_events)
                         .in_set(AssetSystems::HandleEvents)
                         .set_name(std::format("handle {} asset events", meta::type_id<T>::name())));
+    app.add_systems(epix::app::PostUpdate,
+                    ecs::into(Assets<T>::asset_events)
+                        .in_set(AssetSystems::WriteEvents)
+                        .set_name(std::format("send {} asset events", meta::type_id<T>::name())));
     return app;
 }
 

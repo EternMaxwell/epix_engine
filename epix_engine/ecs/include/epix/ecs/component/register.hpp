@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #ifndef EPIX_CXX_MODULE
 #include <cassert>
@@ -22,12 +22,12 @@
 
 namespace epix::ecs {
 
-EPIX_EXPORT struct Components;
+EPIX_EXPORT struct EPIX_API Components;
 EPIX_EXPORT struct ComponentIds;
-EPIX_EXPORT struct ComponentsRegistrator;
+EPIX_EXPORT struct EPIX_API ComponentsRegistrator;
 
 namespace internal {
-bool is_resource_component(const Components& components, TypeId component_id);
+EPIX_API bool is_resource_component(const Components& components, TypeId component_id);
 
 template <typename T>
 struct ResourceComponentRegistration {
@@ -35,7 +35,7 @@ struct ResourceComponentRegistration {
 };
 }  // namespace internal
 
-EPIX_EXPORT struct ComponentsQueuedRegistrator {
+EPIX_EXPORT struct EPIX_API ComponentsQueuedRegistrator {
    public:
     ComponentsQueuedRegistrator(const Components& components, const ComponentIds& ids)
         : m_components(&components), m_ids(&ids) {}
@@ -56,7 +56,7 @@ EPIX_EXPORT struct ComponentsQueuedRegistrator {
     const ComponentIds* m_ids;
 };
 
-EPIX_EXPORT struct ComponentsRegistrator {
+EPIX_EXPORT struct EPIX_API ComponentsRegistrator {
     ComponentsRegistrator(Components& components, ComponentIds& ids) : m_components(&components), m_ids(&ids) {}
     ComponentsQueuedRegistrator as_queued() const { return ComponentsQueuedRegistrator(*m_components, *m_ids); }
 
@@ -67,6 +67,22 @@ EPIX_EXPORT struct ComponentsRegistrator {
         return register_component_checked(meta::type_id<T>{}, storage_type_of<T>(),
                                           Component<T>::register_required_components,
                                           &ComponentHooks::update_from_component<T>);
+    }
+
+    /** @brief Register an `on_remove` lifecycle hook for an already-known
+     * component. Mirrors Bevy's component-hook registration and rejects a
+     * competing hook rather than silently replacing it. */
+    template <typename T>
+    void register_on_remove_hook(ComponentHooks::HookFunc hook) {
+        const TypeId id = register_component<T>();
+        auto info       = m_components->get_info_mut(id);
+        if (!info) throw std::logic_error("registered component metadata is missing");
+        auto& hooks = info->get().hooks_mut();
+        if (hooks.on_remove && hooks.on_remove != hook) {
+            throw std::logic_error(
+                std::format("component '{}' already has an on_remove hook", meta::type_id<T>().name()));
+        }
+        hooks.on_remove = hook;
     }
 
     /** Register a resource component with IsResource as a required component. */

@@ -1,0 +1,28 @@
+name: Quarterly release PR
+
+on:
+  schedule:
+    # 09:17 Asia/Shanghai on January, April, July, and October 1.
+    - cron: '17 1 1 1,4,7,10 *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: quarterly-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Open release PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/quarterly-release.py

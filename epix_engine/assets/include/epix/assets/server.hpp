@@ -1,11 +1,11 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
 #include <spdlog/spdlog.h>
 
 #include <concepts>
+#include <epix/app.hpp>
+#include <epix/common.hpp>
 #include <epix/ecs.hpp>
 #include <epix/meta.hpp>
 #include <epix/task.hpp>
@@ -63,11 +63,16 @@ EPIX_EXPORT struct MissingAssetSourceError {
 
 /** @brief Central server that manages asset loading, tracking, and lifecycle.
  *  Thread-safe: all accesses go through internal RwLock guards. */
-EPIX_EXPORT struct AssetServer {
+EPIX_EXPORT struct EPIX_API AssetServer {
    private:
     std::shared_ptr<AssetServerData> data;
 
     friend struct AssetProcessor;
+    friend struct detail::MetaHandleRetentionScope;
+    template <std::movable T>
+    friend epix::app::App& app_register_asset(epix::app::App& app);
+
+    void register_handle_provider(std::shared_ptr<HandleProvider> provider) const;
 
    public:
     AssetServer()                              = default;
@@ -114,9 +119,9 @@ EPIX_EXPORT struct AssetServer {
      *  Matches bevy_asset's AssetServer::register_asset. */
     template <std::movable A>
     void register_asset(const Assets<A>& assets) const {
-        auto guard = data->infos.write();
-        guard->handle_providers.emplace(meta::type_id<A>{}, assets.get_handle_provider());
+        register_handle_provider(assets.get_handle_provider());
 
+        auto guard = data->infos.write();
         guard->dependency_loaded_event_sender.emplace(
             meta::type_id<A>{}, +[](ecs::World& world, AssetIndex index) {
                 auto events_opt = world.get_resource_mut<ecs::Events<AssetEvent<A>>>();
@@ -335,9 +340,8 @@ EPIX_EXPORT struct AssetServer {
      *  Matches bevy_asset's AssetServer::get_or_create_path_handle. */
     template <typename A>
     Handle<A> get_or_create_path_handle(const AssetPath& path, std::optional<MetaTransform> meta_transform) const {
-        return data->infos.write()
-            ->template get_or_create_handle<A>(path, HandleLoadingMode::NotLoading, std::move(meta_transform))
-            .first;
+        return get_or_create_path_handle_erased(path, meta::type_id<A>{}, std::move(meta_transform))
+            .template typed<A>();
     }
 
     /** @brief Retrieve or create a path handle by type_id without triggering a load.
@@ -478,7 +482,7 @@ EPIX_EXPORT struct AssetServer {
     bool process_handle_destruction(const UntypedAssetId& id) const;
 
     /** @brief Process internal asset events (called from system). */
-    static void handle_internal_events(ecs::ParamSet<ecs::World&, ecs::Res<AssetServer>> params);
+    static void handle_internal_events(ecs::World& world);
 
    private:
     /** @brief Increment started_load_tasks counter while caller holds the infos write lock.
@@ -532,14 +536,12 @@ EPIX_EXPORT struct AssetServer {
 template <Asset A>
 Handle<A> NestedLoader::load(const AssetPath& path) {
     Handle<A> handle;
-    if (m_meta_transform) {
+    if (!m_context.should_load_dependencies()) {
+        handle = m_context.asset_server().template get_or_create_path_handle<A>(path, m_meta_transform);
+    } else if (m_meta_transform) {
         handle = m_context.asset_server().template load_with_meta_transform<A>(path, m_meta_transform, false, false);
-    } else if (m_context.should_load_dependencies()) {
-        handle = m_context.asset_server().template load<A>(path);
     } else {
-        // should_load_dependencies = false: get existing handle without scheduling a new load
-        auto existing = m_context.asset_server().template get_handle<A>(path);
-        handle        = existing ? *existing : m_context.asset_server().template load<A>(path);
+        handle = m_context.asset_server().template load<A>(path);
     }
     m_context.track_dependency(UntypedAssetId(handle.id()));
     return handle;

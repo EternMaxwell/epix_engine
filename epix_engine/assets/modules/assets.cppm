@@ -4,6 +4,7 @@ module;
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <compare>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,7 @@ module;
 #include <functional>
 #include <future>
 #include <istream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>

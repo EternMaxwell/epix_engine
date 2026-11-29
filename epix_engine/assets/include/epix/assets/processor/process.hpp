@@ -1,12 +1,11 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
 #include <spdlog/spdlog.h>
 
 #include <concepts>
 #include <cstddef>
+#include <epix/common.hpp>
 #include <epix/meta.hpp>
 #include <epix/utils.hpp>
 #include <exception>
@@ -33,7 +32,7 @@
 namespace epix::assets {
 
 // Forward declarations
-EPIX_EXPORT struct AssetProcessor;
+EPIX_EXPORT struct EPIX_API AssetProcessor;
 EPIX_EXPORT struct ProcessContext;
 
 // ---- Process Concept ----
@@ -157,7 +156,7 @@ EPIX_EXPORT struct ErasedProcessor {
                                                                                               Writer& writer) const = 0;
     /** @brief Deserialize metadata bytes into type-erased AssetMetaDyn. */
     virtual std::expected<std::unique_ptr<AssetMetaDyn>, std::string> deserialize_meta(
-        std::span<const std::byte> meta_bytes) const = 0;
+        std::span<const std::byte> meta_bytes, const AssetServer& asset_server) const = 0;
     /** @brief Get the type path (full name) of this processor. */
     virtual std::string_view type_path() const = 0;
     /** @brief Get the short type path of this processor. */
@@ -198,8 +197,9 @@ struct ErasedProcessorImpl : P, ErasedProcessor {
     }
 
     std::expected<std::unique_ptr<AssetMetaDyn>, std::string> deserialize_meta(
-        std::span<const std::byte> meta_bytes) const override {
-        auto result = deserialize_asset_meta<typename P::OutputLoader::Settings, typename P::Settings>(meta_bytes);
+        std::span<const std::byte> meta_bytes, const AssetServer& asset_server) const override {
+        auto result =
+            deserialize_asset_meta<typename P::OutputLoader::Settings, typename P::Settings>(meta_bytes, asset_server);
         if (!result) {
             return std::unexpected(std::make_error_code(result.error()).message());
         }

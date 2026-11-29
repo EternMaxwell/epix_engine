@@ -1,3 +1,10 @@
+if(NOT EPIX_CXX_MODULE)
+  add_library(BSThreadPool INTERFACE)
+  target_include_directories(BSThreadPool INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/libs/thread-pool/include)
+  target_compile_definitions(BSThreadPool INTERFACE BS_THREAD_POOL_NATIVE_EXTENSIONS)
+  return()
+endif()
+
 add_library(BSThreadPool STATIC)
 target_include_directories(BSThreadPool PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/libs/thread-pool/include)
 file(GLOB_RECURSE BSTHREADPOOL_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/libs/thread-pool/modules/*.cppm")

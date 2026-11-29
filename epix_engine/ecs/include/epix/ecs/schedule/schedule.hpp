@@ -29,15 +29,21 @@
 
 namespace epix::ecs {
 namespace internal {
-struct Edges {
+struct DeferredStatus;
+
+struct EPIX_API Edges {
     std::unordered_set<SystemSetLabel> depends;
     std::unordered_set<SystemSetLabel> successors;
+    std::unordered_set<SystemSetLabel> depends_ignore_deferred;
+    std::unordered_set<SystemSetLabel> successors_ignore_deferred;
     std::unordered_set<SystemSetLabel> parents;
     std::unordered_set<SystemSetLabel> children;
 
     void merge(Edges other) {
         depends.insert_range(std::move(other.depends));
         successors.insert_range(std::move(other.successors));
+        depends_ignore_deferred.insert_range(std::move(other.depends_ignore_deferred));
+        successors_ignore_deferred.insert_range(std::move(other.successors_ignore_deferred));
         parents.insert_range(std::move(other.parents));
         children.insert_range(std::move(other.children));
     }
@@ -45,19 +51,35 @@ struct Edges {
 template <typename T>
 concept valid_system =
     valid_function_system<T> && std::same_as<typename function_system_traits<T>::Input, std::tuple<>> &&
-    std::same_as<typename function_system_traits<T>::Output, void>;
+    std::same_as<system_output_t<typename function_system_traits<T>::Output>, void>;
 }  // namespace internal
+/** @brief An explicit deferred-buffer sync point for use in a schedule.
+ *  Set different IDs when inserting multiple points into one schedule. */
+EPIX_EXPORT struct ApplyDeferred {
+    std::uintptr_t id = 0;
+    operator SystemSetLabel() const noexcept { return SystemSetLabel(Label::from_raw(meta::type_id<ApplyDeferred>(), id)); }
+    void operator()(World&) const {}  // Interpreted by schedule executors, not a standalone flush.
+};
 EPIX_EXPORT struct Node {
     Node(const SystemSetLabel& label) noexcept : label(label) {}
 
     SystemSetLabel label;
     SystemUnique<> system;
     FilteredAccessSet system_access;
+    // Executor completion mark: this producer still needs an apply boundary,
+    // even if its buffer is empty. A worker only writes its own node's mark.
+    bool has_unapplied_deferred = false;
     std::vector<SystemUnique<std::tuple<>, bool>> conditions;
     std::vector<FilteredAccessSet> condition_access;
 
     internal::Edges edges;
     internal::Edges validated_edges;
+
+   private:
+    // The worker's mark may be ahead of the caller's accounting until the
+    // caller receives completion. Taskflow can also apply on a worker.
+    bool deferred_accounted_ = false;
+    friend struct internal::DeferredStatus;
 };
 EPIX_EXPORT struct CachedNode {
     std::shared_ptr<Node> node;  // stores shared_ptr so you can safely add, remove nodes while executing
@@ -69,6 +91,8 @@ EPIX_EXPORT struct CachedNode {
 EPIX_EXPORT struct ScheduleCache {
     std::vector<CachedNode> nodes;
     std::unordered_map<SystemSetLabel, std::size_t> node_map;
+    std::vector<std::size_t> deferred_order;  // topological order of deferred producers
+    std::optional<bool> built_with_auto_insert_apply_deferred;  // empty until the execution graph is finalized
 };
 EPIX_EXPORT struct SchedulePrepareError {
     // labels involved in the error, 0 will be the same child if type is ParentsWithDeps
@@ -99,6 +123,20 @@ EPIX_EXPORT struct SetConfig {
     T&& before(this T&& self, const SystemSetLabel& label) {
         self.edges.successors.insert(label);
         std::ranges::for_each(self.sub_configs, [&](SetConfig& config) { config.before(label); });
+        return std::forward<T>(self);
+    }
+    /** @brief Add ordering without requiring deferred work to be applied at this edge.
+     *  A different ordering edge or an exclusive system may still cause a sync. */
+    template <typename T>
+    T&& after_ignore_deferred(this T&& self, const SystemSetLabel& label) {
+        self.edges.depends_ignore_deferred.insert(label);
+        std::ranges::for_each(self.sub_configs, [&](SetConfig& config) { config.after_ignore_deferred(label); });
+        return std::forward<T>(self);
+    }
+    template <typename T>
+    T&& before_ignore_deferred(this T&& self, const SystemSetLabel& label) {
+        self.edges.successors_ignore_deferred.insert(label);
+        std::ranges::for_each(self.sub_configs, [&](SetConfig& config) { config.before_ignore_deferred(label); });
         return std::forward<T>(self);
     }
     /** @brief Add this set as a child of the given parent set. */
@@ -153,6 +191,15 @@ EPIX_EXPORT struct SetConfig {
         return std::forward<T>(self);
     }
 
+    /** @brief Chain sub-configs without requiring a sync on each edge. */
+    template <typename T>
+    T&& chain_ignore_deferred(this T&& self) {
+        for (auto&& [c1, c2] : std::views::adjacent<2>(self.sub_configs)) {
+            c1.before_config_ignore_deferred(c2);
+        }
+        return std::forward<T>(self);
+    }
+
     /** @brief Deep-copy this SetConfig, cloning all systems and conditions. */
     SetConfig clone() const {
         SetConfig config;
@@ -174,6 +221,11 @@ EPIX_EXPORT struct SetConfig {
     void before(const SetConfig& other) {
         if (other.label) before(*other.label);
         std::ranges::for_each(other.sub_configs, [&](const SetConfig& config) { before(config); });
+    }
+
+    void before_config_ignore_deferred(const SetConfig& other) {
+        if (other.label) before_ignore_deferred(*other.label);
+        std::ranges::for_each(other.sub_configs, [&](const SetConfig& config) { before_config_ignore_deferred(config); });
     }
 
     std::optional<SystemSetLabel> label;
@@ -226,21 +278,15 @@ SetConfig make_sets(Ts&&... ts)
         return config;
     }
 }
-/** @brief How deferred systems are applied during schedule execution. */
-EPIX_EXPORT enum class DeferredApply {
-    ApplyDirect,    // apply deferred commands immediately after each system runs
-    QueueDeferred,  // queue deferred commands for batched apply later
-    ApplyEnd,       // collect and apply all deferred commands at end of schedule
-    Ignore,         // do not handle deferred systems at all
-};
-/** @brief Configuration passed to the executor controlling deferred handling and error callbacks. */
+/** @brief Configuration passed to the executor. */
 EPIX_EXPORT struct ExecutorConfig {
-    DeferredApply deferred = DeferredApply::ApplyEnd;
     std::function<void(const RunSystemError&)> on_error;  // callback for handling system run errors
 };
 /** @brief Configuration controlling how the schedule executes its systems. */
 EPIX_EXPORT struct ScheduleConfig {
     ExecutorConfig executor_config;
+    bool auto_insert_apply_deferred = true;  // insert sync points on ordering edges where needed
+    bool apply_final_deferred = true;        // publish remaining work after each successful iteration
     bool run_once = false;  // systems in this schedule will only run once and be removed
 
     /** @brief Schedule-level run conditions. All must return true for the schedule to execute.
@@ -254,10 +300,16 @@ EPIX_EXPORT struct ScheduleConfig {
      *  The condition is evaluated with exclusive world access before each iteration. */
     std::function<bool(World&)> loop_condition;
 };
+EPIX_EXPORT struct ScheduleExecutor;
 EPIX_EXPORT struct ScheduleSystems {
     std::unordered_map<SystemSetLabel, std::shared_ptr<Node>> nodes;
     std::shared_ptr<ScheduleCache> cache;
-    std::optional<std::vector<std::shared_ptr<Node>>> pending_applies;
+
+   private:
+    std::size_t pending_deferred_count_ = 0;
+    const ScheduleExecutor* tracked_executor_ = nullptr;
+    friend struct Schedule;
+    friend struct internal::DeferredStatus;
 };
 EPIX_EXPORT struct ScheduleExecutor {
     ScheduleLabel label;
@@ -267,7 +319,7 @@ EPIX_EXPORT struct ScheduleExecutor {
 };
 /** @brief A named collection of systems with dependency ordering and parallel execution support.
  *  Systems are organized into sets with before/after/in_set relationships. */
-EPIX_EXPORT struct Schedule {
+EPIX_EXPORT struct EPIX_API Schedule {
    private:
     ScheduleLabel _label;
     ScheduleConfig _default_schedule_config;
@@ -275,6 +327,7 @@ EPIX_EXPORT struct Schedule {
     std::unique_ptr<ScheduleExecutor> executor;
 
     static std::unique_ptr<ScheduleExecutor> default_executor();
+    void finalize_cache(bool auto_insert);
 
     /** @brief Add sets and systems from config. If accept_system is false, only edges/conditions are merged;
      *  if true, existing systems are replaced when the config carries a system. */
@@ -331,24 +384,9 @@ EPIX_EXPORT struct Schedule {
     void add_systems(SetConfig& config) { add_config(std::move(config), true); }
     void configure_sets(SetConfig& config) { add_config(std::move(config), false); }
     /** @brief Remove the system associated with the set label. The set remains. */
-    bool remove_system(const SystemSetLabel& label) {
-        auto it = _data.nodes.find(label);
-        if (it != _data.nodes.end()) {
-            // remove the system, remain set
-            it->second->system.reset();
-            return true;
-        }
-        return false;
-    }
+    bool remove_system(const SystemSetLabel& label);
     /** @brief Remove the set and its associated system entirely. */
-    bool remove_set(const SystemSetLabel& label) {
-        auto it = _data.nodes.find(label);
-        if (it != _data.nodes.end()) {
-            _data.nodes.erase(it);
-            return true;
-        }
-        return false;
-    }
+    bool remove_set(const SystemSetLabel& label);
 
     /** @brief Set the default schedule configuration. */
     void set_default_schedule_config(const ScheduleConfig& config) { _default_schedule_config = config; }
@@ -392,7 +430,14 @@ EPIX_EXPORT struct Schedule {
     void execute(World& world) { execute(world, _default_schedule_config); }
     /** @brief Execute the schedule with the given configuration. */
     void execute(World& world, const ScheduleConfig& config);
-    /** @brief Apply all pending deferred commands from systems. */
+    /** @brief In O(1), whether an installed producer still needs a successful deferred apply boundary.
+     *  Reports status between schedule operations, including after an operation throws. It is not
+     *  a live execution query. A producer can need an apply even if it enqueued nothing; the World's
+     *  own queue is not checked. */
+    bool needs_apply_deferred() const noexcept { return _data.pending_deferred_count_ != 0; }
+
+    /** @brief Apply system-owned deferred buffers in dependency order, ignoring run conditions.
+     *  Only installed systems have buffers; removing a system (including run_once cleanup) discards its buffer. */
     void apply_deferred(World& world);
     /** @brief Add systems that run before all scheduled systems in this schedule.
      *  Pre-systems run sequentially with exclusive world access. */

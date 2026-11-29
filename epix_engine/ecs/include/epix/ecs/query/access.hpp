@@ -2,6 +2,7 @@
 
 #ifndef EPIX_CXX_MODULE
 #include <algorithm>
+#include <cstddef>
 #include <epix/common.hpp>
 #include <epix/utils.hpp>
 #include <format>
@@ -24,7 +25,7 @@ EPIX_EXPORT struct AccessConflicts {
     /** @brief Merge another AccessConflicts into this one. */
     void add(const AccessConflicts& other) {
         all = all || other.all;
-        if (!all) ids.union_with(other.ids);
+        ids.union_with(other.ids);
     }
     /** @brief Check whether there are no conflicts. */
     bool empty() const noexcept { return !all && ids.is_clear(); }
@@ -35,7 +36,7 @@ EPIX_EXPORT struct AccessConflicts {
     }
 };
 /** @brief Tracks read and write access to components and resources for conflict detection. */
-EPIX_EXPORT struct Access {
+EPIX_EXPORT struct EPIX_API Access {
    public:
     Access() = default;
 
@@ -113,10 +114,28 @@ EPIX_EXPORT struct Access {
     /** @brief Check if any resource has write access. */
     bool has_any_resource_write() const noexcept { return writes_all_resources || !resource_writes.is_clear(); }
 
-    /** @brief Check if any read access (component or resource) is recorded. */
-    bool has_any_read() const noexcept { return has_any_component_read() || has_any_resource_read(); }
-    /** @brief Check if any write access (component or resource) is recorded. */
-    bool has_any_write() const noexcept { return has_any_component_write() || has_any_resource_write(); }
+    /** @brief Check if any read access (component, resource, or entity/archetype storage) is recorded. */
+    bool has_any_read() const noexcept {
+        return has_any_component_read() || has_any_resource_read() || reads_entities;
+    }
+    /** @brief Check if any write access (component, resource, or entity/archetype storage) is recorded. */
+    bool has_any_write() const noexcept {
+        return has_any_component_write() || has_any_resource_write() || writes_entities;
+    }
+
+    /** @brief Record read access to entity/archetype storage. */
+    void read_entities() noexcept { reads_entities = true; }
+    /** @brief Record write access to entity/archetype storage (implicitly also a read). */
+    void write_entities() noexcept {
+        writes_entities = true;
+        reads_entities  = true;
+    }
+    /** @brief Check if entity/archetype storage is read-accessed. */
+    bool has_entities_read() const noexcept { return reads_entities; }
+    /** @brief Check if entity/archetype storage is write-accessed. */
+    bool has_entities_write() const noexcept { return writes_entities; }
+    /** @brief Check if entity/archetype storage accesses are compatible with another Access. */
+    bool is_entities_compatible(const Access& other) const noexcept;
 
     /** @brief Check if a component is used for archetype filtering. */
     bool has_archetypal(TypeId type_id) const noexcept { return archetypal.contains(type_id.get()); }
@@ -140,15 +159,17 @@ EPIX_EXPORT struct Access {
         read_all_resources();
     }
 
-    /** @brief Mark all components and resources as read-accessed. */
+    /** @brief Mark all components, resources, and entities as read-accessed. */
     void read_all() noexcept {
         read_all_components();
         read_all_resources();
+        read_entities();
     }
-    /** @brief Mark all components and resources as write-accessed. */
+    /** @brief Mark all components, resources, and entities as write-accessed. */
     void write_all() noexcept {
         write_all_components();
         write_all_resources();
+        write_entities();
     }
 
     /** @brief Check if all components are read-accessed. */
@@ -172,6 +193,7 @@ EPIX_EXPORT struct Access {
         component_writes.clear();
         writes_all_resources = false;
         resource_writes.clear();
+        writes_entities = false;
     }
     /** @brief Clear all access records. */
     void clear() noexcept {
@@ -183,6 +205,8 @@ EPIX_EXPORT struct Access {
         resource_read_writes.clear();
         writes_all_resources = false;
         resource_writes.clear();
+        reads_entities  = false;
+        writes_entities = false;
         archetypal.clear();
     }
 
@@ -210,6 +234,8 @@ EPIX_EXPORT struct Access {
 
     bool reads_all_resources  = false;
     bool writes_all_resources = false;
+    bool reads_entities       = false;
+    bool writes_entities      = false;
 
     utils::bit_vector archetypal;
 };
@@ -227,7 +253,7 @@ EPIX_EXPORT struct AccessFilters {
 };
 /** @brief Access descriptor with archetype filters, combining Access with with/without masks.
  *  Used to determine which archetypes a query matches and detect access conflicts. */
-EPIX_EXPORT struct FilteredAccess {
+EPIX_EXPORT struct EPIX_API FilteredAccess {
     /** @brief Create a FilteredAccess that matches all archetypes. */
     static FilteredAccess matches_everything() {
         FilteredAccess fa;
@@ -306,24 +332,32 @@ EPIX_EXPORT struct FilteredAccess {
  *  Each system builds a FilteredAccessSet describing all its component/resource accesses. */
 EPIX_EXPORT struct FilteredAccessSet {
    public:
+    EPIX_API FilteredAccessSet();
+    EPIX_API FilteredAccessSet(const FilteredAccessSet&);
+    EPIX_API FilteredAccessSet(FilteredAccessSet&&) noexcept;
+    EPIX_API FilteredAccessSet& operator=(const FilteredAccessSet&);
+    EPIX_API FilteredAccessSet& operator=(FilteredAccessSet&&) noexcept;
+    EPIX_API ~FilteredAccessSet();
+
     /** @brief Get the combined Access of all entries. */
     const Access& combined_access() const noexcept { return _combined_access; }
+    /** @brief Look up the access set associated with an external index, if present. */
+    EPIX_API const FilteredAccessSet* external(std::size_t index) const noexcept;
+    /** @brief Get or create the access set associated with an external index. */
+    EPIX_API FilteredAccessSet& external_mut(std::size_t index);
     /** @brief Check if this set is compatible with another set. */
-    bool is_compatible(const FilteredAccessSet& other) const;
+    EPIX_API bool is_compatible(const FilteredAccessSet& other) const;
     /** @brief Get conflicts between this set and another set. */
-    AccessConflicts get_conflicts(const FilteredAccessSet& other) const;
+    EPIX_API AccessConflicts get_conflicts(const FilteredAccessSet& other) const;
     /** @brief Get conflicts between this set and a single FilteredAccess. */
-    AccessConflicts get_conflicts(const FilteredAccess& other) const;
+    EPIX_API AccessConflicts get_conflicts(const FilteredAccess& other) const;
     /** @brief Add a FilteredAccess entry to this set. */
     void add(FilteredAccess fa) {
         _combined_access.merge(fa.access());
         _filtered_access.emplace_back(std::move(fa));
     }
     /** @brief Merge all entries from another set into this one. */
-    void extend(FilteredAccessSet other) {
-        _combined_access.merge(other._combined_access);
-        _filtered_access.insert_range(_filtered_access.end(), std::move(other._filtered_access));
-    }
+    EPIX_API void extend(FilteredAccessSet other);
 
     /** @brief Add an unfiltered resource read entry. */
     void add_unfiltered_resource_read(TypeId type_id) {
@@ -376,13 +410,13 @@ EPIX_EXPORT struct FilteredAccessSet {
     }
 
     /** @brief Remove all entries and combined access. */
-    void clear() noexcept {
-        _combined_access.clear();
-        _filtered_access.clear();
-    }
+    EPIX_API void clear() noexcept;
 
    private:
+    struct ExternalAccess;
+
     Access _combined_access;
     std::vector<FilteredAccess> _filtered_access;
+    std::vector<ExternalAccess> _external;
 };
 }  // namespace epix::ecs

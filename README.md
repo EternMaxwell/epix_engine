@@ -47,17 +47,15 @@ order, and plugins compose the app out of focused modules.
 	async channels, and broadcast channels.
 - **Time**: real time, virtual time, fixed timestep schedules, timers,
 	stopwatches, and time-based run conditions.
-- **Window and input**: ECS windows, GLFW/SFML backends, window events,
+- **Window and input**: ECS windows, SDL3 backend, window events,
 	keyboard/mouse events, and per-frame button state resources.
 - **Assets**: typed handles, asset stores, async loading, asset sources,
 	hot-reload-capable watchers, processors, transformers, and sidecar metadata.
 - **Shaders**: WGSL, Slang, SPIR-V, Slang IR, import composition, shader defs,
 	and runtime shader-module caching.
-- **Rendering**: WebGPU initialization, render sub-app, extraction, render graph,
-	cameras, views, render phases, pipeline cache, render assets, and screenshots.
-- **Scene primitives**: transforms, images, meshes, sprites, and text rendering.
-- **Tools and extensions**: Dear ImGui integration plus experimental grid,
-	GPU grid, falling-sand, and pixel-body modules.
+- **Rendering framework**: WebGPU initialization, a render sub-app, extraction,
+	per-view phases, a coroutine frame graph, and reflected Slang bindings.
+- **Scene primitives**: transforms, images, meshes, sprites, and cameras.
 
 See [documentation/architecture.md](documentation/architecture.md) for how the
 pieces fit together.
@@ -111,8 +109,9 @@ int main() {
 }
 ```
 
-For a graphical app, look at the sprite, mesh, render, text, and window examples
-under [epix_engine](epix_engine), then follow the module references below.
+For a graphical app, start with the
+[SDL3 window examples](examples/window/sdl3/) or the
+[multi-window camera example](examples/render_f/header/camera_windows.cpp).
 
 ## Documentation
 
@@ -127,20 +126,15 @@ under [epix_engine](epix_engine), then follow the module references below.
 - [Task](documentation/task/quick.md) - task pools, awaitable tasks, scoped
 	parallelism, global pools, and channels.
 - [Time](documentation/time/quick.md) - real, virtual, and fixed-timestep time.
-- [Window](documentation/window/quick.md) - ECS windows and GLFW/SFML backends.
+- [Window](documentation/window/quick.md) - ECS windows and SDL3.
 - [Input](documentation/input/quick.md) - keyboard, mouse, events, and button state.
 - [Assets](documentation/assets/quick.md) - handles, stores, loaders, sources,
 	processors, metadata, and hot reload foundations.
 - [Shaders](documentation/shader/quick.md) - WGSL, Slang, SPIR-V, imports, defs,
 	and shader caching.
-- [Render](documentation/render/render/quick.md) - WebGPU, render graph, cameras,
-	views, phases, pipelines, and render assets.
 - [Transform](documentation/transform/quick.md) - local/global transforms and hierarchy propagation.
 - [Image](documentation/image/quick.md) - image formats, editing, loading, and asset integration.
-- [Mesh](documentation/mesh/quick.md) - CPU/GPU meshes and built-in 2D mesh rendering.
-- [Sprite](documentation/sprite/quick.md) - sprite components, batching, and Core2D rendering.
-- [Text](documentation/text/quick.md) - fonts, shaping, atlases, text meshes, and rendering.
-- [ImGui](documentation/render/imgui/quick.md) - Dear ImGui integration.
+- [Mesh](documentation/mesh/quick.md) and [Sprite](documentation/sprite/quick.md) - scene data.
 - [Module Naming Convention](documentation/module_naming_convention.md) - naming
 	rules for C++ modules and symbols.
 - [Project TODO](documentation/todo.md) - known gaps and planned work.

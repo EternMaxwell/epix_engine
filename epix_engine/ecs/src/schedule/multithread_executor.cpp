@@ -1,6 +1,11 @@
+#include <exception>
+#include <format>
 #include <spdlog/spdlog.h>
+#include <stdexcept>
+#include <variant>
 
 #include <epix/ecs/schedule.hpp>
+#include "apply_deferred.hpp"
 
 using namespace epix;
 using namespace epix::ecs;
@@ -30,6 +35,7 @@ void MultithreadClassicExecutor::execute(ScheduleSystems& _data, World& world, c
     bool has_system = std::ranges::any_of(cache->nodes, [](const CachedNode& cn) { return (bool)cn.node->system; });
     if (!has_system) {
         spdlog::trace("[schedule] No systems to execute, skipping.");
+        ::epix::ecs::internal::DeferredStatus::report_tracked(_data, *this);
         return;
     }
     spdlog::trace("[schedule] Dispatching {} nodes.", cache->nodes.size());
@@ -83,30 +89,37 @@ void MultithreadClassicExecutor::execute(ScheduleSystems& _data, World& world, c
     };
 
     auto handle_error = [&](size_t index, const RunSystemError& error) {
-        if (std::holds_alternative<ValidateParamError>(error)) {
-            auto&& param_error = std::get<ValidateParamError>(error);
-            spdlog::error("[schedule] parameter validation error at system '{}', type: '{}', msg: {}",
-                          cache->nodes[index].node->system->name(), param_error.param_type.short_name(),
-                          param_error.message);
-        } else if (std::holds_alternative<SystemException>(error)) {
-            auto&& expection = std::get<SystemException>(error);
-            try {
-                std::rethrow_exception(expection.exception);
-            } catch (const std::exception& e) {
-                spdlog::error("[schedule] system exception at system '{}', msg: {}",
-                              cache->nodes[index].node->system->name(), e.what());
-            } catch (...) {
-                spdlog::error("[schedule] system exception at system '{}', msg: unknown",
-                              cache->nodes[index].node->system->name());
-            }
+        if (config.on_error) {
+            config.on_error(error);
+            return;
         }
-        if (config.on_error) config.on_error(error);
+        const auto name = cache->nodes[index].node->system->name();
+        if (const auto* param_error = std::get_if<ValidateParamError>(&error)) {
+            throw std::runtime_error(std::format(
+                "Encountered an error in system `{}`: Parameter `{}` failed validation: {}", name,
+                param_error->param_type.short_name(), param_error->message));
+        }
+        if (const auto* exception = std::get_if<SystemException>(&error)) {
+            std::rethrow_exception(exception->exception);
+        }
+        if (const auto* result_error = std::get_if<SystemResultError>(&error)) {
+            throw std::runtime_error(std::format("Encountered an error in system `{}`: {}: {}", name,
+                                                result_error->error_type.short_name(), result_error->message));
+        }
+        throw std::runtime_error(std::format("Encountered an error in system `{}`", name));
     };
+
+    // A failed system stops the schedule, as a Bevy system error panics. A system
+    // dispatched to the pool runs on a worker thread, so the throw cannot propagate
+    // on its own; it is captured in the task and rethrown on this thread once every
+    // dispatched system has finished.
+    std::exception_ptr pending_error;
+    bool has_pending_error = false;
 
     // Pending dispatch queue (systems waiting for access compatibility)
     struct PendingEntry {
         size_t index;
-        bool exclusive;  // needs exclusive world access (deferred + ApplyDirect)
+        bool exclusive;  // needs exclusive world access
     };
     std::deque<PendingEntry> pending_dispatch;
 
@@ -125,8 +138,15 @@ void MultithreadClassicExecutor::execute(ScheduleSystems& _data, World& world, c
                 auto& system = *cache->nodes[idx].node->system;
                 pending_dispatch.pop_front();
                 spdlog::trace("[schedule] Running exclusive system '{}' on main thread.", system.name());
-                auto res = system.run({}, world);
-                if (!res) handle_error(idx, res.error());
+                try {
+                    auto res = ::epix::ecs::internal::run_scheduled_system(_data, *cache, idx, world);
+                    if (!res) handle_error(idx, res.error());
+                } catch (...) {
+                    if (!has_pending_error) {
+                        has_pending_error = true;
+                        pending_error = std::current_exception();
+                    }
+                }
                 spdlog::trace("[schedule] Finished exclusive system '{}' on main thread.", system.name());
                 exec_state.finished_queue.push(idx);
                 continue;
@@ -140,13 +160,22 @@ void MultithreadClassicExecutor::execute(ScheduleSystems& _data, World& world, c
             pool.detach_task([&, slot, idx]() {
                 auto& system = *cache->nodes[idx].node->system;
                 spdlog::trace("[schedule] Running system '{}' on worker thread.", system.name());
-                auto res = system.run_no_apply({}, world);
-                if (!res) handle_error(idx, res.error());
+                std::exception_ptr error;
+                try {
+                    auto res = ::epix::ecs::internal::run_scheduled_system(_data, *cache, idx, world, false);
+                    if (!res) handle_error(idx, res.error());
+                } catch (...) {
+                    error = std::current_exception();
+                }
                 spdlog::trace("[schedule] Finished system '{}' on worker thread.", system.name());
                 {
                     std::lock_guard lock(dispatch_mutex);
                     active_accesses[slot] = nullptr;
                     free_slots.push_back(slot);
+                    if (error && !has_pending_error) {
+                        has_pending_error = true;
+                        pending_error     = error;
+                    }
                 }
                 exec_state.finished_queue.push(idx);
             });
@@ -155,7 +184,8 @@ void MultithreadClassicExecutor::execute(ScheduleSystems& _data, World& world, c
 
     auto dispatch_system = [&](size_t index) {
         CachedNode& cached_node = cache->nodes[index];
-        bool exclusive = (config.deferred == DeferredApply::ApplyDirect && cached_node.node->system->is_deferred());
+        const auto& system = *cached_node.node->system;
+        const bool exclusive = system.is_exclusive();
         pending_dispatch.push_back({index, exclusive});
         exec_state.running_count++;
     };
@@ -248,6 +278,7 @@ void MultithreadClassicExecutor::execute(ScheduleSystems& _data, World& world, c
 
         for (auto&& finished_index : finishes) {
             CachedNode& cached_node = cache->nodes[finished_index];
+            ::epix::ecs::internal::DeferredStatus::complete(_data, *cache, *cached_node.node);
             if (exec_state.child_count[finished_index] != 0) {
                 exec_state.running_count--;
                 exec_state.child_count[finished_index]--;
@@ -281,37 +312,10 @@ void MultithreadClassicExecutor::execute(ScheduleSystems& _data, World& world, c
         }
     } while (true);
 
-    // End-of-iteration deferred handling
-    switch (config.deferred) {
-        case DeferredApply::ApplyEnd:
-            for (auto index : exec_state.finished_nodes.iter_ones()) {
-                auto& node = cache->nodes[index];
-                if (node.node->system && node.node->system->is_deferred()) {
-                    node.node->system->apply_deferred(world);
-                }
-            }
-            break;
-        case DeferredApply::QueueDeferred:
-            for (auto index : exec_state.finished_nodes.iter_ones()) {
-                auto& node = cache->nodes[index];
-                if (node.node->system && node.node->system->is_deferred()) {
-                    node.node->system->queue_deferred(world);
-                }
-            }
-            break;
-        case DeferredApply::ApplyDirect:
-            break;
-        case DeferredApply::Ignore: {
-            std::vector<std::shared_ptr<Node>> to_apply;
-            to_apply.reserve(exec_state.finished_nodes.size());
-            std::ranges::for_each(
-                std::views::filter(
-                    std::views::transform(exec_state.finished_nodes.iter_ones(),
-                                          [&](size_t index) { return cache->nodes[index].node; }),
-                    [&](auto&& node) { return ((bool)node->system) && node->system.get()->is_deferred(); }),
-                [&](auto&& node) { to_apply.push_back(node); });
-            _data.pending_applies = std::move(to_apply);
-        } break;
+    // Bevy's panic aborts the schedule that ran the system; surface the captured
+    // error here, before applying remaining deferred work. Earlier barriers are not rolled back.
+    if (has_pending_error) {
+        std::rethrow_exception(pending_error);
     }
 
     if (exec_state.remaining_count > 0) {
@@ -336,4 +340,5 @@ void MultithreadClassicExecutor::execute(ScheduleSystems& _data, World& world, c
         spdlog::error("\tRemaining: {}\tNot Exited: {}, with remaining depends:{}\n\tand remaining children:{}",
                       remaining_nodes, entered_nodes, remaining_depends, remaining_children);
     }
+    ::epix::ecs::internal::DeferredStatus::report_tracked(_data, *this);
 }

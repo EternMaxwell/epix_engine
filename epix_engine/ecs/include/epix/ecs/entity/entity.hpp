@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #ifndef EPIX_CXX_MODULE
 #include <cstddef>
@@ -36,7 +36,16 @@ EPIX_EXPORT struct Entity {
     static Entity from_parts(std::uint32_t index, std::uint32_t generation) noexcept {
         return Entity{generation, index};
     }
+
+    /** @brief Sentinel entity for render-world mappings that have no backing
+     * render entity yet (Bevy
+     * `Entity::PLACEHOLDER`). */
+    static const Entity PLACEHOLDER;
 };
+
+// A const constant stays in the header: both images get an identical copy, which
+// is harmless, and no image has to import the object.
+inline const Entity Entity::PLACEHOLDER{UINT32_MAX, UINT32_MAX};
 }  // namespace epix::ecs
 
 template <>

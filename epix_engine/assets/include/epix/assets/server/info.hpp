@@ -1,12 +1,11 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
 #include <spdlog/spdlog.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <epix/common.hpp>
 #include <epix/ecs.hpp>
 #include <epix/meta.hpp>
 #include <epix/utils.hpp>
@@ -89,7 +88,14 @@ enum class HandleLoadingMode {
     Force,      /**< The handle is for an asset that should be forced to load, even if already loading/loaded. */
 };
 
-struct AssetInfos {
+struct EPIX_API AssetInfos {
+    // Move-only: the pending-task map holds move-only alternatives. Declaring the
+    // moves suppresses the copy operations, so the default constructor has to be
+    // declared as well for RwLock's in-place construction.
+    AssetInfos()                        = default;
+    AssetInfos(AssetInfos&&)            = default;
+    AssetInfos& operator=(AssetInfos&&) = default;
+
     std::unordered_map<AssetPath, std::unordered_map<epix::meta::type_index, UntypedAssetId>> path_to_ids;
     std::unordered_map<UntypedAssetId, AssetInfo> infos;
     std::unordered_map<epix::meta::type_index, std::shared_ptr<HandleProvider>> handle_providers;
@@ -163,6 +169,8 @@ struct AssetInfos {
     bool should_reload(const AssetPath& path) const noexcept;
     /** @brief Returns `true` if the asset should be removed from collection. */
     bool process_handle_destruction(const UntypedAssetId& id);
+    // Only for a server whose providers have no Assets<T> storage/event system.
+    void consume_handle_drop_events();
     void process_asset_load(const UntypedAssetId& loaded_asset_id,
                             ErasedLoadedAsset loaded_asset,
                             epix::ecs::World& world,

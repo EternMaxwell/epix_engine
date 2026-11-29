@@ -23,6 +23,9 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#ifndef _MSC_VER
+#include <typeinfo>
+#endif
 #include <utility>
 #include <vector>
 #endif
@@ -69,6 +72,23 @@ using destruct_fn       = void (*)(void* ptr) noexcept;
 using copy_construct_fn = void (*)(void* dest, const void* src) noexcept;
 using move_construct_fn = void (*)(void* dest, void* src) noexcept;
 
+namespace detail {
+#ifndef _MSC_VER
+// RTTI on the wrapper preserves references and cv-qualifiers and permits incomplete T.
+template <typename T>
+struct TypeIdentity {};
+#endif
+
+template <typename T>
+std::string_view type_identity() noexcept {
+#ifdef _MSC_VER
+    return __FUNCDNAME__;
+#else
+    return typeid(TypeIdentity<T>).name();
+#endif
+}
+}  // namespace detail
+
 template <typename T>
 void destruct_impl(void* p) noexcept {
     if constexpr (std::destructible<T>) {
@@ -113,8 +133,11 @@ EPIX_EXPORT struct type_info {
     bool noexcept_move_constructible : 1;
     bool noexcept_copy_constructible : 1;
 
-    auto operator<=>(const type_info& other) const noexcept { return name <=> other.name; }
-    bool operator==(const type_info& other) const noexcept { return name == other.name; }
+    auto operator<=>(const type_info& other) const noexcept {
+        if (const auto order = name <=> other.name; order != 0) return order;
+        return identity_ <=> other.identity_;
+    }
+    bool operator==(const type_info& other) const noexcept { return name == other.name && identity_ == other.identity_; }
 
     template <typename T>
     static const type_info& of() {
@@ -131,14 +154,24 @@ EPIX_EXPORT struct type_info {
     }
 
    private:
+    std::string_view identity_;
     type_info() = default;
 
     template <typename T>
-    static type_info of1() {
+    static type_info describe() {
         type_info ti{};
-        ti.name                        = type_name<T>();
-        ti.short_name                  = meta::short_name<T>();
-        ti.hash                        = std::hash<std::string_view>()(type_name<T>());
+        // Display names can omit the enclosing template arguments for lambdas.
+        // Compare ABI spellings by content, so matching types can come from different libraries.
+        ti.name       = type_name<T>();
+        ti.short_name = meta::short_name<T>();
+        ti.identity_  = detail::type_identity<T>();
+        ti.hash       = std::hash<std::string_view>()(ti.identity_);
+        return ti;
+    }
+
+    template <typename T>
+    static type_info of1() {
+        type_info ti                   = describe<T>();
         ti.size                        = sizeof(T);
         ti.align                       = alignof(T);
         ti.destruct                    = destruct_impl<T>;
@@ -155,23 +188,7 @@ EPIX_EXPORT struct type_info {
     }
     template <typename T>
     static type_info of2() {
-        type_info ti{};
-        ti.name                        = type_name<T>();
-        ti.short_name                  = meta::short_name<T>();
-        ti.hash                        = std::hash<std::string_view>()(type_name<T>());
-        ti.size                        = 0;
-        ti.align                       = 0;
-        ti.destruct                    = nullptr;
-        ti.copy_construct              = nullptr;
-        ti.move_construct              = nullptr;
-        ti.copy_constructible          = false;
-        ti.move_constructible          = false;
-        ti.trivially_copyable          = false;
-        ti.trivially_destructible      = false;
-        ti.noexcept_move_constructible = false;
-        ti.noexcept_copy_constructible = false;
-
-        return ti;
+        return describe<T>();
     }
 };
 

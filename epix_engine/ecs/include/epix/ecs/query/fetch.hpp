@@ -39,11 +39,19 @@ template <internal::world_query... Ts>
 struct WorldQuery<std::tuple<Ts...>> {
     using Fetch = std::tuple<typename WorldQuery<Ts>::Fetch...>;
     using State = std::tuple<typename WorldQuery<Ts>::State...>;
-    static Fetch init_fetch(World& world, const State& state, Tick last_run, Tick this_run) {
-        return []<std::size_t... Is>(std::index_sequence<Is...>, World& world, const State& state, Tick last_run,
-                                     Tick this_run) {
-            return std::make_tuple(WorldQuery<Ts>::init_fetch(world, std::get<Is>(state), last_run, this_run)...);
-        }(std::index_sequence_for<Ts...>{}, world, state, last_run, this_run);
+    using Layout = internal::QueryArgLayout<Ts...>;
+    using Args = typename Layout::Packed;
+    static Fetch init_fetch(World& world, const State& state, Tick last, Tick now, const Args& args) {
+        const internal::QueryFetchInit init{world, last, now};
+        const auto& slots = Layout::unpack(args);
+        return [&]<std::size_t... Is>(std::index_sequence<Is...>) {
+            return Fetch{init.make<Ts>(std::get<Is>(state), Layout::template get<Is>(slots))...};
+        }(std::index_sequence_for<Ts...>{});
+    }
+    static Fetch init_fetch(World& world, const State& state, Tick last, Tick now)
+        requires std::same_as<Args, internal::NoQueryArgs>
+    {
+        return init_fetch(world, state, last, now, {});
     }
     static void set_archetype(Fetch& fetch, const State& state, const Archetype& archetype, Table& table) {
         []<std::size_t... Is>(std::index_sequence<Is...>, Fetch& fetch, const State& state, const Archetype& archetype,
@@ -173,22 +181,11 @@ static_assert(query_data<EntityLocation>);
 
 // implements for const Archetype&
 template <>
-struct WorldQuery<const Archetype&> {
-    struct Fetch {
-        const Entities* entities     = nullptr;
-        const Archetypes* archetypes = nullptr;
-    };
-    using State = std::tuple<>;
-    static Fetch init_fetch(World&, const State&, Tick, Tick) noexcept { return Fetch{}; }
-    static void set_archetype(Fetch&, const State&, const Archetype&, Table&) noexcept {}
-    // static void set_table(Fetch&, State&, const Table&) {}
-    static void set_access(State&, const FilteredAccess&) noexcept {}
-    static void update_access(const State&, FilteredAccess&) noexcept {}
-    static State init_state(World&) noexcept { return State{}; }
-    static std::optional<State> get_state(const Components&) noexcept { return State{}; }
-    static bool matches_component_set(const State&,
-                                      internal::contains_component_fn auto&& contains_component) noexcept {
-        return true;
+struct WorldQuery<const Archetype&> : WorldQuery<Entity> {
+    using Fetch = const Archetype*;
+    static Fetch init_fetch(World&, const State&, Tick, Tick) noexcept { return nullptr; }
+    static void set_archetype(Fetch& fetch, const State&, const Archetype& archetype, Table&) noexcept {
+        fetch = &archetype;
     }
 };
 static_assert(internal::world_query<const Archetype&>);
@@ -197,9 +194,7 @@ struct QueryData<const Archetype&> {
     using Item                            = const Archetype&;
     using ReadOnly                        = const Archetype&;
     static inline constexpr bool readonly = true;
-    static Item fetch(WorldQuery<const Archetype&>::Fetch& fetch, Entity entity, TableRow) {
-        return fetch.archetypes->get(fetch.entities->get(entity).value().archetype_id).value().get();
-    }
+    static Item fetch(WorldQuery<const Archetype&>::Fetch fetch, Entity, TableRow) noexcept { return *fetch; }
 };
 static_assert(query_data<const Archetype&>);
 
@@ -217,8 +212,14 @@ struct WorldQuery<Opt<T>> {
         bool matches = false;
     };
     using State = typename WorldQuery<T>::State;
-    static Fetch init_fetch(World& world, const State& state, Tick last_run, Tick this_run) {
-        return Fetch{.fetch = WorldQuery<T>::init_fetch(world, state, last_run, this_run), .matches = false};
+    using Args = internal::query_args_t<T>;
+    static Fetch init_fetch(World& world, const State& state, Tick last, Tick now, const Args& args) {
+        return {internal::QueryFetchInit{world, last, now}.make<T>(state, args)};
+    }
+    static Fetch init_fetch(World& world, const State& state, Tick last, Tick now)
+        requires (!internal::has_query_args<T>)
+    {
+        return init_fetch(world, state, last, now, {});
     }
     static void set_archetype(Fetch& fetch, const State& state, const Archetype& archetype, Table& table) {
         fetch.matches = WorldQuery<T>::matches_component_set(state, [&](TypeId id) { return archetype.contains(id); });

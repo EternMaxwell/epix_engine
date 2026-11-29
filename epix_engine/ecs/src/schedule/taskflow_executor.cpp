@@ -1,7 +1,13 @@
+#include <exception>
+#include <format>
+#include <mutex>
 #include <spdlog/spdlog.h>
+#include <stdexcept>
+#include <variant>
 
 #include <epix/ecs/core/labels.hpp>
 #include <epix/ecs/schedule.hpp>
+#include "apply_deferred.hpp"
 #include <taskflow/taskflow.hpp>
 
 namespace epix::ecs {
@@ -30,6 +36,7 @@ struct TaskflowExecutor::Impl {
     std::shared_ptr<tf::Executor> executor;
     std::optional<tf::Taskflow> taskflow;
 
+    ScheduleSystems* exec_data = nullptr;
     World* exec_world = nullptr;
     ExecutorConfig exec_config;
 
@@ -43,25 +50,39 @@ struct TaskflowExecutor::Impl {
     explicit Impl(size_t n) : executor(shared_executor(n)) {}
 
     void handle_error(size_t index, const RunSystemError& error) {
-        if (std::holds_alternative<ValidateParamError>(error)) {
-            auto&& param_error = std::get<ValidateParamError>(error);
-            spdlog::error("[schedule] parameter validation error at system '{}', type: '{}', msg: {}",
-                          source->nodes[index].node->system->name(), param_error.param_type.short_name(),
-                          param_error.message);
-        } else if (std::holds_alternative<SystemException>(error)) {
-            auto&& expection = std::get<SystemException>(error);
-            try {
-                std::rethrow_exception(expection.exception);
-            } catch (const std::exception& e) {
-                spdlog::error("[schedule] system exception at system '{}', msg: {}",
-                              source->nodes[index].node->system->name(), e.what());
-            } catch (...) {
-                spdlog::error("[schedule] system exception at system '{}', msg: unknown",
-                              source->nodes[index].node->system->name());
-            }
+        if (exec_config.on_error) {
+            exec_config.on_error(error);
+            return;
         }
-        if (exec_config.on_error) exec_config.on_error(error);
-    };
+        const auto name = source->nodes[index].node->system->name();
+        if (const auto* param_error = std::get_if<ValidateParamError>(&error)) {
+            throw std::runtime_error(std::format(
+                "Encountered an error in system `{}`: Parameter `{}` failed validation: {}", name,
+                param_error->param_type.short_name(), param_error->message));
+        }
+        if (const auto* exception = std::get_if<SystemException>(&error)) {
+            std::rethrow_exception(exception->exception);
+        }
+        if (const auto* result_error = std::get_if<SystemResultError>(&error)) {
+            throw std::runtime_error(std::format("Encountered an error in system `{}`: {}: {}", name,
+                                                result_error->error_type.short_name(), result_error->message));
+        }
+        throw std::runtime_error(std::format("Encountered an error in system `{}`", name));
+    }
+
+    // A failed system stops the schedule, as a Bevy system error panics. A system
+    // task runs on a taskflow worker thread, so the throw cannot propagate on its
+    // own; it is captured here and rethrown from `execute` once the task graph has
+    // drained.
+    std::mutex error_mutex;
+    std::exception_ptr pending_error;
+
+    void capture_error() noexcept {
+        std::lock_guard lock(error_mutex);
+        if (!pending_error) {
+            pending_error = std::current_exception();
+        }
+    }
 
     // ---- taskflow construction ----
 
@@ -108,9 +129,7 @@ struct TaskflowExecutor::Impl {
         std::vector<TaskNode> task_nodes(cache->nodes.size());
         for (std::size_t i = 0; i < cache->nodes.size(); i++) {
             auto& cn       = cache->nodes[i];
-            bool exclusive = cn.node->system &&
-                             (cn.node->system->is_exclusive() ||
-                              (exec_config.deferred == DeferredApply::ApplyDirect && cn.node->system->is_deferred()));
+            bool exclusive = cn.node->system && cn.node->system->is_exclusive();
             task_nodes[i].exclusive = exclusive;
 
             bool is_system  = (bool)cn.node->system;
@@ -124,7 +143,7 @@ struct TaskflowExecutor::Impl {
                 if (is_system) {
                     task_nodes[i].task =
                         taskflow
-                            .emplace([this, i, node = cn.node, exclusive, has_gate, has_parent,
+                            .emplace([this, i, node = cn.node, has_gate, has_parent,
                                       parents = cn.parents]() {
                                 // Parent check
                                 if (has_parent) {
@@ -146,12 +165,12 @@ struct TaskflowExecutor::Impl {
                                 }
                                 // Run system
                                 spdlog::trace("[taskflow] Running system '{}' (node={}).", node->system->name(), i);
-                                if (!exclusive) {
-                                    auto res = node->system->run_no_apply({}, *exec_world);
+                                try {
+                                    auto res = ::epix::ecs::internal::run_scheduled_system(
+                                        *exec_data, *source, i, *exec_world, false);
                                     if (!res) this->handle_error(i, res.error());
-                                } else {
-                                    auto res = node->system->run({}, *exec_world);
-                                    if (!res) this->handle_error(i, res.error());
+                                } catch (...) {
+                                    this->capture_error();
                                 }
                                 spdlog::trace("[taskflow] Finished system '{}' (node={}).", node->system->name(), i);
                             })
@@ -228,15 +247,15 @@ struct TaskflowExecutor::Impl {
                 if (is_system) {
                     task_nodes[i].task =
                         taskflow
-                            .emplace([this, i, node = cn.node, exclusive]() {
+                            .emplace([this, i, node = cn.node]() {
                                 if (!this->cond_met[i]) return;
                                 spdlog::trace("[taskflow] Running system '{}' (node={}).", node->system->name(), i);
-                                if (!exclusive) {
-                                    auto res = node->system->run_no_apply({}, *exec_world);
+                                try {
+                                    auto res = ::epix::ecs::internal::run_scheduled_system(
+                                        *exec_data, *source, i, *exec_world, false);
                                     if (!res) this->handle_error(i, res.error());
-                                } else {
-                                    auto res = node->system->run({}, *exec_world);
-                                    if (!res) this->handle_error(i, res.error());
+                                } catch (...) {
+                                    this->capture_error();
                                 }
                                 spdlog::trace("[taskflow] Finished system '{}' (node={}).", node->system->name(), i);
                             })
@@ -312,15 +331,15 @@ struct TaskflowExecutor::Impl {
                     task_accesses.emplace_back(tn.gate, tn.gate, &tn.gate_access, false);
                     task_to_node[tn.gate] = task_accesses.size() - 1;
                     if (cn.node->system) {
-                        task_accesses.emplace_back(tn.task, tn.done, &cn.node->system_access, tn.exclusive);
+                        task_accesses.emplace_back(tn.task, tn.task, &cn.node->system_access, tn.exclusive);
                         task_to_node[tn.task] = task_accesses.size() - 1;
                     }
                 } else if (has_gate) {
                     // gate IS the task (set with conditions, no system)
-                    task_accesses.emplace_back(tn.gate, tn.done, &tn.gate_access, false);
+                    task_accesses.emplace_back(tn.gate, tn.gate, &tn.gate_access, false);
                     task_to_node[tn.gate] = task_accesses.size() - 1;
                 } else if (cn.node->system) {
-                    task_accesses.emplace_back(tn.task, tn.done, &cn.node->system_access, tn.exclusive);
+                    task_accesses.emplace_back(tn.task, tn.task, &cn.node->system_access, tn.exclusive);
                     task_to_node[tn.task] = task_accesses.size() - 1;
                 }
             }
@@ -407,52 +426,35 @@ TaskflowExecutor::TaskflowExecutor(TaskflowExecutor&&) noexcept            = def
 TaskflowExecutor& TaskflowExecutor::operator=(TaskflowExecutor&&) noexcept = default;
 
 void TaskflowExecutor::execute(ScheduleSystems& _data, World& world, const ExecutorConfig& config) {
-    auto* cache_ptr = _data.cache.get();
+    auto cache = _data.cache;
+    auto* cache_ptr = cache.get();
 
-    bool rebuild = m_impl->source.get() != cache_ptr || !m_impl->taskflow.has_value() ||
-                   config.deferred != m_impl->exec_config.deferred;
+    bool rebuild = m_impl->source.get() != cache_ptr || !m_impl->taskflow.has_value();
 
+    m_impl->exec_data   = &_data;
     m_impl->exec_world  = &world;
     m_impl->exec_config = config;
 
     if (rebuild) {
-        m_impl->build_taskflow(_data.cache);
-        m_impl->source = _data.cache;
+        m_impl->build_taskflow(cache);
+        m_impl->source = cache;
     }
 
     if (!m_impl->cached_has_system) return;
 
     std::fill(m_impl->cond_met.begin(), m_impl->cond_met.end(), 1);
+    {
+        std::lock_guard lock(m_impl->error_mutex);
+        m_impl->pending_error = nullptr;
+    }
     m_impl->executor->run(m_impl->taskflow.value()).wait();
+    // The exclusive ApplyDeferred tasks are serialized on Taskflow workers,
+    // not on this caller. Schedule reconciles their marks after this join.
 
-    // End-of-iteration deferred handling.
-    auto& nodes = _data.cache->nodes;
-    switch (config.deferred) {
-        case DeferredApply::ApplyEnd:
-            for (size_t i = 0; i < nodes.size(); i++) {
-                if (nodes[i].node->system && nodes[i].node->system->is_deferred()) {
-                    nodes[i].node->system->apply_deferred(world);
-                }
-            }
-            break;
-        case DeferredApply::QueueDeferred:
-            for (size_t i = 0; i < nodes.size(); i++) {
-                if (nodes[i].node->system && nodes[i].node->system->is_deferred()) {
-                    nodes[i].node->system->queue_deferred(world);
-                }
-            }
-            break;
-        case DeferredApply::ApplyDirect:
-            break;
-        case DeferredApply::Ignore: {
-            std::vector<std::shared_ptr<Node>> to_apply;
-            for (size_t i = 0; i < nodes.size(); i++) {
-                if (nodes[i].node->system && nodes[i].node->system->is_deferred()) {
-                    to_apply.push_back(nodes[i].node);
-                }
-            }
-            _data.pending_applies = std::move(to_apply);
-        } break;
+    // Bevy's panic aborts the schedule that ran the system; surface the captured
+    // error here, before applying remaining deferred work. Earlier barriers are not rolled back.
+    if (m_impl->pending_error) {
+        std::rethrow_exception(m_impl->pending_error);
     }
 }
 

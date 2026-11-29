@@ -1,9 +1,8 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
 #include <algorithm>
+#include <epix/common.hpp>
 #include <epix/ecs.hpp>
 #include <ranges>
 #include <unordered_set>

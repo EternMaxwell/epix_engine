@@ -14,17 +14,17 @@
 #include <epix/ecs/storage/sparse_set.hpp>
 
 namespace epix::ecs {
-EPIX_EXPORT struct World;
+EPIX_EXPORT struct EPIX_API World;
 
 /** Marks the canonical entity that owns a resource component. */
-EPIX_EXPORT struct IsResource {
+EPIX_EXPORT struct EPIX_API IsResource {
    public:
     explicit IsResource(TypeId resource_component_id) noexcept : resource_component_id_(resource_component_id) {}
 
     TypeId resource_component_id() const noexcept { return resource_component_id_; }
 
     static void on_insert(World& world, HookContext context);
-    static void on_remove(World& world, HookContext context);
+    static void on_replace(World& world, HookContext context);
     static void on_despawn(World& world, HookContext context);
 
    private:
