@@ -125,16 +125,15 @@ EPIX_EXPORT namespace epix::app {
     };
     /** @brief The main application. Owns a World, schedules, sub-apps, plugins, and a runner.
      *  Provides a fluent API for configuration and execution. */
-    struct App {
+    struct EPIX_API App {
        public:
         App(const AppLabel& label                                 = AppLabel::from_type<App>(),
-            std::shared_ptr<std::atomic<std::uint32_t>> world_ids = std::make_shared<std::atomic<std::uint32_t>>(0))
-            : _label(label), _world(world_ids->fetch_add(1)), _world_ids(world_ids) {}
+            std::shared_ptr<std::atomic<std::uint32_t>> world_ids = std::make_shared<std::atomic<std::uint32_t>>(0));
         App(const App&)            = delete;
         App(App&&)                 = default;
         App& operator=(const App&) = delete;
         App& operator=(App&&)      = default;
-        ~App()                     = default;
+        ~App();
 
         /** @brief Create a default App with all core plugins. */
         static App create();
@@ -338,14 +337,21 @@ EPIX_EXPORT namespace epix::app {
             std::unordered_set<meta::type_index> registered_states;
             void attach(App& app) { app.world_mut().init_resource<Updates>(); }
             void ready(App& app) {
-                app.add_systems(StateTransition, ecs::into([](ecs::ParamSet<ecs::World&, ecs::ResMut<Updates>> params) {
-                                                     auto&& [world, updates] = params.get();
-                                                     for (auto&& sys : updates->update_system) {
-                                                         auto res = sys->run({}, world);
-                                                     }
-                                                 })
-                                                     .set_name("update states")
-                                                     .in_set(StateTransitionSet::Transit));
+                app.add_systems(StateTransition,
+                                ecs::into([](ecs::World& world) {
+                                    // Bevy takes the `Updates` resource out of
+                                    // the world for the duration of its own
+                                    // systems (`World::resource_scope`), so no
+                                    // borrow of it stays alive while they
+                                    // mutate the world.
+                                    (void)world.resource_scope([](Updates& updates, ecs::World& world) {
+                                        for (auto&& sys : updates.update_system) {
+                                            auto res = sys->run({}, world);
+                                        }
+                                    });
+                                })
+                                    .set_name("update states")
+                                    .in_set(StateTransitionSet::Transit));
             }
         };
 
@@ -463,6 +469,14 @@ EPIX_EXPORT namespace epix::app {
 
        private:
         struct DefaultCreateTag {};
+        /** Keeps the process terminate handler installed while this app and
+         * every member it owns are being
+         * destroyed. Defined in app.cpp. */
+        struct TerminateHandlerGuard;
+
+        // Must be declared first so it is destroyed last: termination during
+        // runner/plugin/world teardown is still reported by the app handler.
+        std::shared_ptr<TerminateHandlerGuard> _terminate_handler_guard;
 
         AppLabel _label;
 

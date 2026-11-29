@@ -2,11 +2,11 @@
 
 #ifndef EPIX_CXX_MODULE
 #include <cstddef>
+#include <epix/common.hpp>
 #include <epix/meta.hpp>
 #include <vector>
 #endif
 
-#include <epix/common.hpp>
 #include <epix/ecs/component/hooks.hpp>
 #include <epix/ecs/component/required_component.hpp>
 #include <epix/ecs/core/type_id.hpp>
@@ -14,8 +14,8 @@
 
 namespace epix::ecs {
 
-EPIX_EXPORT struct Components;
-EPIX_EXPORT struct ComponentsRegistrator;
+EPIX_EXPORT struct EPIX_API Components;
+EPIX_EXPORT struct EPIX_API ComponentsRegistrator;
 
 namespace internal {
 struct ComponentInfo {

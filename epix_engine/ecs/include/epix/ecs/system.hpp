@@ -20,6 +20,7 @@
 #include <epix/ecs/core/labels.hpp>
 #include <epix/ecs/system/commands.hpp>
 #include <epix/ecs/system/from_param.hpp>
+#include <epix/ecs/system/function_traits.hpp>
 #include <epix/ecs/system/input.hpp>
 #include <epix/ecs/system/param.hpp>
 #include <epix/ecs/system/removed_components.hpp>
@@ -30,8 +31,27 @@ EPIX_EXPORT struct SystemException {
     /** @brief The captured exception. */
     std::exception_ptr exception;
 };
-/** @brief Error type for system execution: either a parameter validation error or exception. */
-EPIX_EXPORT using RunSystemError = std::variant<ValidateParamError, SystemException>;
+/** @brief Error returned by a fallible system function (`std::expected<T, E>`). */
+EPIX_EXPORT struct SystemResultError {
+    /** @brief Concrete type of the function's error value. */
+    meta::type_index error_type;
+    /** @brief Human-readable message when the error is string-like. */
+    std::string message;
+
+    template <typename E>
+    static SystemResultError from(E&& error) {
+        using Error = std::decay_t<E>;
+        if constexpr (std::derived_from<Error, std::exception>) {
+            return {.error_type = meta::type_id<Error>(), .message = error.what()};
+        } else if constexpr (std::same_as<Error, std::string> || std::same_as<Error, std::string_view>) {
+            return {.error_type = meta::type_id<Error>(), .message = std::string(std::forward<E>(error))};
+        } else {
+            return {.error_type = meta::type_id<Error>(), .message = {}};
+        }
+    }
+};
+/** @brief Error type for system execution. */
+EPIX_EXPORT using RunSystemError = std::variant<ValidateParamError, SystemException, SystemResultError>;
 /** @brief Abstract base class for all systems.
  *  Owns parameter state and provides run/apply/validate interface.
  *  @tparam In System input type (default: empty tuple).
@@ -84,7 +104,8 @@ struct System {
     virtual Tick get_last_run() const = 0;
     /** @brief Get the default system sets this system belongs to. */
     virtual std::vector<SystemSetLabel> default_sets() const { return {}; }
-    /** @brief Clone this system (deep copy). */
+    /** @brief Copy the callable into a fresh, uninitialized system.
+     *  Throws std::logic_error if the callable is not copy-constructible. */
     virtual System* clone() const = 0;
     virtual ~System()             = default;
 };
@@ -92,53 +113,19 @@ EPIX_EXPORT template <typename In = std::tuple<>, typename Out = void>
 using SystemUnique = std::unique_ptr<System<In, Out>>;
 
 namespace internal {
-template <typename F>
-    requires requires {
-        typename traits::function_traits<F>;
-        typename traits::function_traits<F>::return_type;
-        typename traits::function_traits<F>::args_tuple;
-    }
-struct function_system_traits {
-    using Traits                       = traits::function_traits<F>;
-    static constexpr std::size_t arity = Traits::arity;
-    using Output                       = typename Traits::return_type;
-    using ArgsTuple                    = typename Traits::args_tuple;
-    using PaddedArgsTuple =
-        decltype(std::tuple_cat(std::declval<ArgsTuple>(), std::declval<std::tuple<std::tuple<>>>()));
-    using FirstArg = std::tuple_element_t<0, PaddedArgsTuple>;
-    // Input is the first argument of the function if it models system_input, otherwise it's std::tuple<>.
-    static constexpr bool has_input = arity != 0 && internal::system_input<FirstArg>;
-    using Input                     = std::conditional_t<has_input, FirstArg, std::tuple<>>;
-    using ParamTuple                = std::remove_pointer_t<decltype([]<std::size_t... I>(std::index_sequence<I...>) {
-        return static_cast<std::tuple<std::tuple_element_t<I + (has_input ? 1 : 0), ArgsTuple>...>*>(nullptr);
-    }(std::make_index_sequence<arity - (has_input ? 1 : 0)>{}))>;
-    // The storage type to store the function. function will be stored in pointers,
-    // lambdas or other callables will be stored in their own type.
-    using Storage = std::decay_t<F>;
-};
-
-template <typename F>
-concept valid_function_system = requires {
-    typename traits::function_traits<F>;
-    typename function_system_traits<F>::Storage;
-    typename function_system_traits<F>::Input;
-    typename function_system_traits<F>::Output;
-    // no input will have Input = std::tuple<>, which is a valid_system_input.
-    requires internal::system_input<typename function_system_traits<F>::Input>;
-    requires system_param<typename function_system_traits<F>::ParamTuple>;
-    { function_system_traits<F>::has_input } -> std::convertible_to<bool>;
-};
 
 template <valid_function_system F>
-struct FunctionSystem
-    : public System<typename function_system_traits<F>::Input, typename function_system_traits<F>::Output> {
+struct FunctionSystem : public System<typename function_system_traits<F>::Input,
+                                      system_output_t<typename function_system_traits<F>::Output>> {
    public:
     // Storage type to store the orginal function. This is to handle function pointers and lambdas uniformly.
-    using Base    = System<typename function_system_traits<F>::Input, typename function_system_traits<F>::Output>;
-    using Storage = typename function_system_traits<F>::Storage;
-    using State   = typename SystemParam<typename function_system_traits<F>::ParamTuple>::State;
-    using SInput  = internal::SystemInput<typename function_system_traits<F>::Input>;
-    using SParam  = SystemParam<typename function_system_traits<F>::ParamTuple>;
+    using RawOutput = typename function_system_traits<F>::Output;
+    using Output    = system_output_t<RawOutput>;
+    using Base      = System<typename function_system_traits<F>::Input, Output>;
+    using Storage   = typename function_system_traits<F>::Storage;
+    using State     = typename SystemParam<typename function_system_traits<F>::ParamTuple>::State;
+    using SInput    = internal::SystemInput<typename function_system_traits<F>::Input>;
+    using SParam    = SystemParam<typename function_system_traits<F>::ParamTuple>;
 
     std::string_view name() const noexcept override { return meta_.name; }
     void set_name(std::string_view new_name) noexcept override { meta_.name = new_name; }
@@ -179,17 +166,20 @@ struct FunctionSystem
         }
     }
 
-    std::expected<typename function_system_traits<F>::Output, RunSystemError> run_internal(typename SInput::Input input,
-                                                                                           World& world) override {
-        struct TickSpan {
-            Tick* tick;
-            World* world;
-            ~TickSpan() { *tick = world->change_tick(); }
-        };
-        auto call = [](auto&& f,
-                       auto&& t) -> std::expected<typename function_system_traits<F>::Output, RunSystemError> {
+    std::expected<Output, RunSystemError> run_internal(typename SInput::Input input, World& world) override {
+        auto call = [](auto&& f, auto&& t) -> std::expected<Output, RunSystemError> {
             try {
-                if constexpr (std::same_as<void, typename function_system_traits<F>::Output>) {
+                if constexpr (system_output<RawOutput>::is_fallible_expected) {
+                    auto result = std::apply(f, std::move(t));
+                    if (!result) {
+                        return std::unexpected(SystemResultError::from(std::move(result).error()));
+                    }
+                    if constexpr (std::same_as<Output, void>) {
+                        return {};
+                    } else {
+                        return std::move(*result);
+                    }
+                } else if constexpr (std::same_as<RawOutput, void>) {
                     std::apply(f, std::move(t));
                     return {};
                 } else {
@@ -201,24 +191,38 @@ struct FunctionSystem
                 });
             }
         };
-        TickSpan span{
-            .tick  = &meta_.last_run,
-            .world = &world,
-        };
+        // Match Bevy's FunctionSystem: the returned tick is the tick passed
+        // to the system parameters and therefore the system's last-run tick.
+        // Recording the post-increment world tick would make an immediate
+        // EntityWorldMut mutation share the system's last-run tick and evade
+        // Modified<T> filters on the next execution.
+        const Tick change_tick = world.increment_change_tick();
         if constexpr (function_system_traits<F>::has_input) {
-            return call(func_, std::tuple_cat(std::forward_as_tuple(SInput::wrap_input(std::move(input))),
-                                              SParam::get_param(*state_, meta_, world, world.increment_change_tick())));
+            auto params    = SParam::get_param(*state_, meta_, world, change_tick);
+            meta_.last_run = change_tick;
+            return call(func_,
+                        std::tuple_cat(std::forward_as_tuple(SInput::wrap_input(std::move(input))), std::move(params)));
         } else {
-            return call(func_, SParam::get_param(*state_, meta_, world, world.increment_change_tick()));
+            auto params    = SParam::get_param(*state_, meta_, world, change_tick);
+            meta_.last_run = change_tick;
+            return call(func_, std::move(params));
         }
     }
 
-    Base* clone() const override { return new FunctionSystem<F>(func_); }
+    Base* clone() const override {
+        if constexpr (std::is_copy_constructible_v<Storage>) {
+            return new FunctionSystem<F>(func_);
+        } else {
+            throw std::logic_error("Cannot clone a system with a noncopyable callable");
+        }
+    }
 
     template <typename U>
         requires std::constructible_from<Storage, U>
     explicit FunctionSystem(U&& func) : func_(std::forward<U>(func)), type_index_(meta::type_id<Storage>()) {
         meta_.name = type_index_.short_name();
+        if constexpr (internal::system_param_is_exclusive<typename function_system_traits<F>::ParamTuple>)
+            meta_.flags = (SystemFlagBits)(meta_.flags | SystemFlagBits::EXCLUSIVE);
     }
 
    private:
@@ -229,7 +233,8 @@ struct FunctionSystem
 };
 
 template <valid_function_system F>
-System<typename function_system_traits<F>::Input, typename function_system_traits<F>::Output>* make_system(F&& func) {
+System<typename function_system_traits<F>::Input, system_output_t<typename function_system_traits<F>::Output>>*
+make_system(F&& func) {
     return new FunctionSystem<F>(std::forward<F>(func));
 }
 }  // namespace internal
@@ -237,20 +242,22 @@ EPIX_EXPORT using internal::valid_function_system;
 EPIX_EXPORT using internal::function_system_traits;
 /** @brief Create a system from a function and return it as a unique_ptr. */
 EPIX_EXPORT template <internal::valid_function_system F>
-std::unique_ptr<
-    System<typename internal::function_system_traits<F>::Input, typename internal::function_system_traits<F>::Output>>
+std::unique_ptr<System<typename internal::function_system_traits<F>::Input,
+                       internal::system_output_t<typename internal::function_system_traits<F>::Output>>>
 make_system_unique(F&& func) {
     return std::unique_ptr<System<typename internal::function_system_traits<F>::Input,
-                                  typename internal::function_system_traits<F>::Output>>(
+                                  internal::system_output_t<typename internal::function_system_traits<F>::Output>>>(
         internal::make_system(std::forward<F>(func)));
 }
 /** @brief Create a system from a function and return it as a shared_ptr. */
 EPIX_EXPORT template <internal::valid_function_system F>
-std::shared_ptr<
-    System<typename internal::function_system_traits<F>::Input, typename internal::function_system_traits<F>::Output>>
+std::shared_ptr<System<typename internal::function_system_traits<F>::Input,
+                       internal::system_output_t<typename internal::function_system_traits<F>::Output>>>
 make_system_shared(F&& func) {
     return std::shared_ptr<System<typename internal::function_system_traits<F>::Input,
-                                  typename internal::function_system_traits<F>::Output>>(
+                                  internal::system_output_t<typename internal::function_system_traits<F>::Output>>>(
         internal::make_system(std::forward<F>(func)));
 }
 }  // namespace epix::ecs
+
+#include <epix/ecs/observer/system.hpp>

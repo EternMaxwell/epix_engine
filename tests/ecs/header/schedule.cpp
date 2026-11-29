@@ -1,11 +1,14 @@
 #include <gtest/gtest.h>
 
 #include <epix/ecs.hpp>
+#include <expected>
 #include <iostream>
 #include <memory>
 #include <print>
 #include <random>
 #include <string>
+#include <string_view>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
@@ -24,6 +27,10 @@ struct Comp3 {
 
 struct Comp4 {
     double value = 0.0;
+};
+
+struct SystemTestError : std::runtime_error {
+    using std::runtime_error::runtime_error;
 };
 }  // namespace
 template <>
@@ -141,4 +148,47 @@ TEST(ecs, schedule) {
     std::println(std::cout, "Since commands are deferred, spawned entities are not visible yet.");
     std::println(std::cout, "Second execution:");
     exec_sched.execute(world);
+}
+
+TEST(ecs, scheduled_expected_error_is_forwarded_to_the_on_error_callback) {
+    World world(WorldId(2));
+    Schedule schedule(ScheduleLabel::from_type<Comp1>());
+    schedule.add_systems(into([]() -> std::expected<void, SystemTestError> {
+        return std::unexpected(SystemTestError("expected system failure"));
+    }));
+
+    bool received = false;
+    const auto expected_error_type = epix::meta::type_id<SystemTestError>();
+    ScheduleConfig config;
+    config.executor_config.on_error = [&](const RunSystemError& error) {
+        ASSERT_TRUE((std::holds_alternative<SystemResultError>(error)));
+        const auto& result_error = std::get<SystemResultError>(error);
+        EXPECT_EQ(result_error.error_type, expected_error_type);
+        EXPECT_EQ(result_error.message, "expected system failure");
+        received = true;
+    };
+
+    schedule.execute(world, config);
+    EXPECT_TRUE(received);
+}
+
+TEST(ecs, scheduled_system_error_stops_the_schedule) {
+    World world(WorldId(3));
+    Schedule schedule(ScheduleLabel::from_type<Comp1>());
+    schedule.add_systems(into([]() -> std::expected<void, SystemTestError> {
+        return std::unexpected(SystemTestError("expected system failure"));
+    }));
+
+    // Without an `on_error` callback a failed system is a hard failure, exactly as
+    // a system error panics in Bevy (error/handler.rs:125-127); the message names
+    // the system and carries the error.
+    ScheduleConfig config;
+    bool threw = false;
+    try {
+        schedule.execute(world, config);
+    } catch (const std::runtime_error& error) {
+        threw = true;
+        EXPECT_NE(std::string_view(error.what()).find("expected system failure"), std::string_view::npos);
+    }
+    EXPECT_TRUE(threw) << "a failed system must stop the schedule";
 }

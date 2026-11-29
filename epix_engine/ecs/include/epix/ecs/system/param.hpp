@@ -59,6 +59,26 @@ EPIX_EXPORT struct SystemMeta {
     bool is_deferred() const noexcept { return (SystemFlagBits::DEFERRED & flags) != (SystemFlagBits)0; }
 };
 
+/** @brief Read-only system parameter exposing the previous and current system change ticks.
+ *
+ * `last_run()` is the change tick observed on the previous execution and
+ * `this_run()` is the tick passed to parameters for the current execution.
+ */
+EPIX_EXPORT struct SystemChangeTick {
+   public:
+    /** @brief Return the current world change tick seen by the system. */
+    Tick this_run() const noexcept { return this_run_; }
+    /** @brief Return the world change tick seen by the system on its previous run. */
+    Tick last_run() const noexcept { return last_run_; }
+
+   private:
+    Tick last_run_;
+    Tick this_run_;
+
+    SystemChangeTick(Tick last_run, Tick this_run) noexcept : last_run_(last_run), this_run_(this_run) {}
+    friend struct SystemParam<SystemChangeTick>;
+};
+
 /** @brief Concept for types usable as system parameters.
  *  Requires SystemParam specialization with State, Item, init_state, get_param, etc. */
 EPIX_EXPORT template <typename T>
@@ -89,6 +109,16 @@ concept system_param = requires(World& world, SystemMeta& meta, FilteredAccessSe
 EPIX_EXPORT template <typename T>
 concept readonly_system_param = system_param<T> && SystemParam<T>::readonly;
 
+namespace internal {
+// Optional metadata keeps existing user-defined SystemParam specializations
+// compatible. Wrappers inherit/compose this property before initialization.
+template <system_param T>
+inline constexpr bool system_param_is_exclusive = [] {
+    if constexpr (requires { SystemParam<T>::exclusive; }) return bool(SystemParam<T>::exclusive);
+    else return false;
+}();
+}  // namespace internal
+
 /** @brief SystemParam adapter for read-only parameters, accepting const World&. */
 EPIX_EXPORT template <readonly_system_param T>
 struct ROSystemParam : SystemParam<T> {
@@ -107,6 +137,7 @@ struct ROSystemParam : SystemParam<T> {
 
 /** @brief Base struct providing default no-op implementations for SystemParam static methods. */
 EPIX_EXPORT struct ParamBase {
+    static constexpr bool exclusive = false;
     static void init_access(const auto&, SystemMeta&, FilteredAccessSet&, const World&) noexcept {}
     static void new_archetype(auto&, const Archetype&, SystemMeta&) noexcept {}
     static void apply(auto&, const SystemMeta&, World&) noexcept {}
@@ -115,6 +146,19 @@ EPIX_EXPORT struct ParamBase {
         return {};
     }
 };
+
+template <>
+struct SystemParam<SystemChangeTick> : ParamBase {
+    using State                    = std::tuple<>;
+    using Item                     = SystemChangeTick;
+    static constexpr bool readonly = true;
+
+    static State init_state(World&) { return {}; }
+    static Item get_param(State&, const SystemMeta& meta, World&, Tick tick) {
+        return SystemChangeTick(meta.last_run, tick);
+    }
+};
+static_assert(readonly_system_param<SystemChangeTick>);
 
 template <>
 struct SystemParam<const World&> : ParamBase {
@@ -139,8 +183,10 @@ struct SystemParam<World&> : ParamBase {
     using State                    = std::tuple<>;
     using Item                     = World&;
     static constexpr bool readonly = false;
+    static constexpr bool exclusive = true;
     static State init_state(World&) { return {}; }
     static void init_access(const State&, SystemMeta& meta, FilteredAccessSet& access, const World&) {
+        meta.flags = (SystemFlagBits)(meta.flags | SystemFlagBits::EXCLUSIVE);
         FilteredAccess world_access = FilteredAccess::matches_everything();
         world_access.access_mut().write_all();
         //? Are we going to disallow any access to the world when this param is used?
@@ -201,6 +247,7 @@ struct SystemParam<std::tuple<T...>> {
     using State                    = std::tuple<typename SystemParam<T>::State...>;
     using Item                     = std::tuple<typename SystemParam<T>::Item...>;
     static constexpr bool readonly = (SystemParam<T>::readonly && ...);
+    static constexpr bool exclusive = (internal::system_param_is_exclusive<T> || ...);
     static State init_state(World& world) { return State(SystemParam<T>::init_state(world)...); }
     static void init_access(const State& state, SystemMeta& meta, FilteredAccessSet& access, const World& world) {
         []<std::size_t... I>(const State& state, SystemMeta& meta, FilteredAccessSet& access, const World& world,
@@ -248,21 +295,65 @@ struct SystemParam<std::tuple<T...>> {
     }
 };
 
-/** @brief Groups multiple system parameters for deferred/manual access.
- *  Use get<I>() to retrieve individual params or get() for all.
+namespace internal {
+/** @brief Fetches one `ParamSet` member through its own `SystemParam`
+ *  specialization.
+ *
+ *  The indirection exists because a member type reached through
+ *  `std::tuple_element_t` is dependent, and naming `SystemParam<dependent>`
+ *  directly makes the compiler resolve the constrained primary template instead
+ *  of the member's specialization. As a class-template parameter the type is
+ *  concrete at instantiation, exactly as it is inside `RenderCommandState`. */
+template <typename Param>
+struct ParamSetMember {
+    using param_type               = Param;
+    using state_type               = typename SystemParam<Param>::State;
+    using item_type                = typename SystemParam<Param>::Item;
+    static constexpr bool readonly = SystemParam<Param>::readonly;
+
+    static item_type fetch(state_type& state, const SystemMeta& meta, World& world, Tick tick) {
+        return SystemParam<Param>::get_param(state, meta, world, tick);
+    }
+};
+}  // namespace internal
+
+/** @brief Groups multiple system parameters for deferred access, **one at a
+ *  time**.
+ *
+ *  Bevy's `ParamSet` exists for parameters that conflict with each other, so it
+ *  deliberately exposes exactly one member per accessor: `p0()..p7()` each take
+ *  `&mut self`, and two members therefore can never be live together ("No other
+ *  parameters may be accessed while this one is active", `system_param.rs:728-744`).
+ *  C++ cannot express that with the borrow checker, so the accessor takes an
+ *  invocable instead: the member's item lives only for the duration of the
+ *  callback. There is intentionally no accessor that returns several members at
+ *  once - the previous tuple-returning `get()` allowed conflicting parameters
+ *  (including a read and a write of the same component type) to be live
+ *  simultaneously, which Bevy's design forbids.
+ *
  *  @tparam Ts System parameter types. */
 EPIX_EXPORT template <system_param... Ts>
 struct ParamSet {
    public:
     using State = std::tuple<typename SystemParam<Ts>::State...>;
 
-    template <std::size_t I>
-    typename SystemParam<std::tuple_element_t<I, std::tuple<Ts...>>>::Item get() {
-        return SystemParam<std::tuple_element_t<I, std::tuple<Ts...>>>::get_param(std::get<I>(states_), *meta_, *world_,
-                                                                                  change_tick_);
+    /** @brief Fetch member `I` and invoke `func` with it. The item is only
+     *  valid inside the callback, mirroring one `p0()`/`p1()` borrow in Bevy. */
+    template <std::size_t I, typename F>
+        requires(I < sizeof...(Ts))
+    decltype(auto) get(F&& func) {
+        using member = internal::ParamSetMember<std::tuple_element_t<I, std::tuple<Ts...>>>;
+        auto item    = member::fetch(std::get<I>(*states_), *meta_, *world_, change_tick_);
+        return std::invoke(std::forward<F>(func), item);
     }
-    typename SystemParam<std::tuple<Ts...>>::Item get() {
-        return SystemParam<std::tuple<Ts...>>::get_param(*states_, *meta_, *world_, change_tick_);
+    /** @brief Fetch member `I` of a const `ParamSet` and invoke `func` with it.
+     *  Only read-only parameters can be fetched through a const handle. */
+    template <std::size_t I, typename F>
+        requires(I < sizeof...(Ts)) && internal::ParamSetMember<std::tuple_element_t<I, std::tuple<Ts...>>>::readonly
+    decltype(auto) get(F&& func) const {
+        using member = internal::ParamSetMember<std::tuple_element_t<I, std::tuple<Ts...>>>;
+        auto item    = member::fetch(std::get<I>(*states_), *meta_, const_cast<World&>(*world_), change_tick_);
+        return std::invoke(std::forward<F>(func), item);
     }
 
    private:
