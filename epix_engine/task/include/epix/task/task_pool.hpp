@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 // ── C++23 adaptation of Bevy's task_pool.rs ────────────────────────────────
 //
@@ -9,7 +9,6 @@
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <epix/async_task.hpp>
 #include <epix/common.hpp>
@@ -156,7 +155,7 @@ EPIX_EXPORT enum class TaskPoolBackend {
 
 // ── TaskPoolBuilder ────────────────────────────────────────────────────────
 
-EPIX_EXPORT struct TaskPoolBuilder {
+EPIX_EXPORT struct EPIX_API TaskPoolBuilder {
     std::optional<size_t> m_num_threads;
     std::optional<std::string> m_thread_name;
     std::function<void()> m_on_thread_spawn;
@@ -201,7 +200,7 @@ EPIX_EXPORT struct TaskPoolBuilder {
 
 // ── TaskPool ───────────────────────────────────────────────────────────────
 
-EPIX_EXPORT struct TaskPool {
+EPIX_EXPORT struct EPIX_API TaskPool {
     TaskPool();
     explicit TaskPool(TaskPoolBuilder builder);
     ~TaskPool();
@@ -285,12 +284,12 @@ EPIX_EXPORT struct TaskPool {
     template <typename F>
         requires std::invocable<F> && std::move_constructible<F>
     [[nodiscard]] auto spawn_local(F&& work) {
-        if (!t_local_ctx) {
-            t_local_ctx = std::make_unique<asio::io_context>();
-            t_local_work.emplace(asio::make_work_guard(*t_local_ctx));
+        if (!t_local_ctx()) {
+            t_local_ctx() = std::make_unique<asio::io_context>();
+            t_local_work().emplace(asio::make_work_guard(*t_local_ctx()));
         }
         auto [runnable, task] = async_task::spawn(
-            std::forward<F>(work), [ctx = t_local_ctx.get()](async_task::Runnable r, async_task::ScheduleInfo) {
+            std::forward<F>(work), [ctx = t_local_ctx().get()](async_task::Runnable r, async_task::ScheduleInfo) {
                 auto runner = std::make_shared<async_task::Runnable>(std::move(r));
                 auto poll   = std::make_shared<std::function<void()>>();
                 *poll       = [runner, ctx, poll]() {
@@ -306,12 +305,12 @@ EPIX_EXPORT struct TaskPool {
     }
 
     void with_local_executor(std::function<void()> f) {
-        if (!t_local_ctx) {
-            t_local_ctx = std::make_unique<asio::io_context>();
-            t_local_work.emplace(asio::make_work_guard(*t_local_ctx));
+        if (!t_local_ctx()) {
+            t_local_ctx() = std::make_unique<asio::io_context>();
+            t_local_work().emplace(asio::make_work_guard(*t_local_ctx()));
         }
         f();
-        t_local_ctx->poll();
+        t_local_ctx()->poll();
     }
 
     // ── scope ─────────────────────────────────────────────────────────
@@ -333,10 +332,7 @@ EPIX_EXPORT struct TaskPool {
         return scope<T>(std::forward<F>(f));
     }
 
-    [[nodiscard]] static ThreadExecutor& get_thread_executor() {
-        static thread_local ThreadExecutor s_exec;
-        return s_exec;
-    }
+    [[nodiscard]] static ThreadExecutor& get_thread_executor();
 
    private:
     friend struct TaskPoolBuilder;
@@ -347,8 +343,10 @@ EPIX_EXPORT struct TaskPool {
     TaskPoolBackend m_backend_kind = TaskPoolBackend::AsioThreadPool;
     size_t m_thread_count          = 0;
 
-    static thread_local inline std::unique_ptr<asio::io_context> t_local_ctx;
-    static thread_local inline std::optional<asio::executor_work_guard<asio::io_context::executor_type>> t_local_work;
+    // Defined in task_pool.cpp: thread-local state cannot cross a DLL boundary
+    // (MSVC C2492), so it is reached through these accessors instead.
+    static std::unique_ptr<asio::io_context>& t_local_ctx();
+    static std::optional<asio::executor_work_guard<asio::io_context::executor_type>>& t_local_work();
 
     TaskPool(std::shared_ptr<void> backend, TaskPoolBackend kind, size_t n)
         : m_backend(std::move(backend)), m_backend_kind(kind), m_thread_count(n) {}
@@ -373,19 +371,28 @@ struct Scope {
     void spawn(F&& f) {
         size_t idx = m_index++;
         m_pending->fetch_add(1, std::memory_order_release);
-        if (idx >= m_results->size()) m_results->resize(idx + 1);
+        {
+            // Guard the resize with the same mutex the task threads hold when
+            // they write their result slot. Without this, a later spawn can
+            // reallocate the results vector while an earlier (still-running)
+            // task writes to the freed buffer, corrupting the collected value.
+            std::unique_lock lock(*m_mtx);
+            if (idx >= m_results->size()) m_results->resize(idx + 1);
+        }
 
         auto [runnable, task] = async_task::spawn(
-            [fn = std::forward<F>(f), results = m_results, pending = m_pending, mtx = m_mtx, cv = m_cv,
-             idx]() mutable -> T {
-                T val = std::invoke(std::move(fn));
-                {
+            [fn = std::forward<F>(f), results = m_results, pending = m_pending, mtx = m_mtx, exception = m_exception,
+             idx]() mutable {
+                try {
+                    T val = std::invoke(std::move(fn));
                     std::unique_lock lock(*mtx);
                     (*results)[idx] = std::move(val);
+                } catch (...) {
+                    std::unique_lock lock(*mtx);
+                    if (!*exception) *exception = std::current_exception();
                 }
-                pending->fetch_sub(1, std::memory_order_release);
-                cv->notify_one();
-                return val;
+                (void)pending->fetch_sub(1, std::memory_order_release);
+                pending->notify_one();
             },
             [backend = std::weak_ptr<void>(m_backend), kind = m_backend_kind](async_task::Runnable r,
                                                                               async_task::ScheduleInfo) {
@@ -396,8 +403,13 @@ struct Scope {
     }
 
     std::vector<T> collect_results() {
+        auto pending = m_pending->load(std::memory_order_acquire);
+        while (pending != 0) {
+            m_pending->wait(pending, std::memory_order_acquire);
+            pending = m_pending->load(std::memory_order_acquire);
+        }
         std::unique_lock lock(*m_mtx);
-        m_cv->wait(lock, [&] { return m_pending->load(std::memory_order_acquire) == 0; });
+        if (*m_exception) std::rethrow_exception(*m_exception);
         return std::move(*m_results);
     }
 
@@ -410,14 +422,14 @@ struct Scope {
           m_results(std::make_shared<std::vector<T>>()),
           m_pending(std::make_shared<std::atomic<size_t>>(0)),
           m_mtx(std::make_shared<std::mutex>()),
-          m_cv(std::make_shared<std::condition_variable>()) {}
+          m_exception(std::make_shared<std::exception_ptr>()) {}
 
     std::shared_ptr<void> m_backend;
     TaskPoolBackend m_backend_kind = TaskPoolBackend::AsioThreadPool;
     std::shared_ptr<std::vector<T>> m_results;
     std::shared_ptr<std::atomic<size_t>> m_pending;
     std::shared_ptr<std::mutex> m_mtx;
-    std::shared_ptr<std::condition_variable> m_cv;
+    std::shared_ptr<std::exception_ptr> m_exception;
     size_t m_index = 0;
 };
 

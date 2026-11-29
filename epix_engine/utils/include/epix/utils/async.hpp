@@ -1,13 +1,12 @@
 #pragma once
 
-#include <epix/common.hpp>
-
 #ifndef EPIX_CXX_MODULE
 #include <algorithm>
 #include <concepts>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
+#include <epix/common.hpp>
 #include <expected>
 #include <memory>
 #include <mutex>
